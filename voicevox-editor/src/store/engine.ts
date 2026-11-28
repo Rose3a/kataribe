@@ -185,7 +185,8 @@ export const engineStore = createPartialStore<EngineStoreTypes>({
         if (engineState == undefined)
           throw new Error(`No such engineState set: engineId == ${engineId}`);
 
-        for (let i = 0; i < 100; i++) {
+        // 初回に Rust 版が codec の plan を作ると、起動まで約 70 秒かかる。余裕をもって約 4 分待つ
+        for (let i = 0; i < 240; i++) {
           engineState = state.engineStates[engineId]; // FIXME: explicit undefined
           if (engineState == undefined)
             throw new Error(`No such engineState set: engineId == ${engineId}`);

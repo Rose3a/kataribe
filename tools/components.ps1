@@ -14,6 +14,7 @@
 # Stop the engine before install / remove of a part it uses: the editor does that, and this script refuses when it finds
 # a process running from the part.
 # Environment (development): KATARIBE_RS_SOURCE = folder with kataribe-rs.exe (or target\release\kataribe-rs.exe) and plans\,
+# KATARIBE_RS_CODEC_ONNX = codec_decoder.onnx to put in plans (a plan is built from it at install),
 # KATARIBE_TORCH_FIND_LINKS = local wheel folder used instead of download.pytorch.org.
 param(
     [Parameter(Mandatory)][ValidateSet('list', 'install', 'remove')][string]$Action,
@@ -384,19 +385,42 @@ function Fetch-Trt([int]$From, [int]$To) {
     }
 }
 
-# The Rust engine reads the model's tokenizer from the Hugging Face cache (a pinned snapshot). The foundation's
+# The Rust engine reads the text tokenizer from <rust-engine>\tokenizer (removed together with the engine). The foundation's
 # huggingface_hub downloads just those files (a few MB), without the model.
 function Fetch-RustTokenizer {
     $cfg = $null
     try { $cfg = (Get-Content -LiteralPath $sourcesFile -Raw -Encoding UTF8 | ConvertFrom-Json).rustTokenizer } catch {}
     if (!$cfg -or !(Test-Path -LiteralPath $python -PathType Leaf)) { return }
-    Emit-Progress 97 'Fetching the tokenizer'
-    $env:HF_HOME = Join-Path $box '.cache\huggingface'
+    $dir = Join-Path $rustDir 'tokenizer'
+    if (Test-Path -LiteralPath (Join-Path $dir 'tokenizer\tokenizer.json')) { return }
+    Emit-Progress 89 'Fetching the tokenizer'
     $patterns = (@($cfg.patterns) | ForEach-Object { "'" + $_ + "'" }) -join ', '
     $script = Join-Path ([IO.Path]::GetTempPath()) ('kataribe-tokenizer-' + [guid]::NewGuid().ToString('N') + '.py')
-    Set-Content -LiteralPath $script -Encoding ASCII -Value "from huggingface_hub import snapshot_download`nsnapshot_download('$($cfg.repo)', revision='$($cfg.revision)', allow_patterns=[$patterns])"
+    $escaped = $dir.Replace('\', '/')
+    Set-Content -LiteralPath $script -Encoding ASCII -Value "from huggingface_hub import snapshot_download`nsnapshot_download('$($cfg.repo)', revision='$($cfg.revision)', allow_patterns=[$patterns], local_dir='$escaped')"
     try { & $python $script | Out-Null } finally { Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue }
     if ($LASTEXITCODE -ne 0) { Fail 'install-failed' 'Could not download the tokenizer from Hugging Face.' }
+}
+
+# The codec decoder plan is built for this GPU: put codec_decoder.onnx in plans (KATARIBE_RS_CODEC_ONNX for now) and build the
+# plan now (about 70 s) instead of letting the first start sit silent for that long.
+function Build-RustCodecPlan {
+    $plan = Join-Path $rustPlans 'codec_decoder.plan'
+    if (Test-Path -LiteralPath $plan) { return }
+    $onnx = Join-Path $rustPlans 'codec_decoder.onnx'
+    if (!(Test-Path -LiteralPath $onnx) -and $env:KATARIBE_RS_CODEC_ONNX -and (Test-Path -LiteralPath $env:KATARIBE_RS_CODEC_ONNX)) {
+        Copy-Item -LiteralPath $env:KATARIBE_RS_CODEC_ONNX -Destination $onnx -Force
+    }
+    if (!(Test-Path -LiteralPath $onnx)) {
+        Emit 'LOG codec_decoder.onnx is not in the plans; the engine falls back to the Python side codec cache if there is one.'
+        return
+    }
+    $script:progressFrom = 90; $script:progressTo = 98; $script:progressText = 'Building the codec plan for this GPU (about 70 s)'
+    $script:expectedBytes = 130000000
+    Emit-Progress 90 $script:progressText
+    try { Run-Tool $rustExe @('build-plans', $rustPlans, $rustPlans, 'codec_decoder') @($rustPlans) }
+    catch { Fail 'install-failed' $_.Exception.Message }
+    if (!(Test-Path -LiteralPath $plan)) { Fail 'install-failed' 'The codec plan was not built.' }
 }
 
 function Copy-WithProgress([string]$From, [string]$To, [int]$P0, [int]$P1, [string]$Text) {
@@ -451,14 +475,15 @@ function Install-RustFrom($source) {
     foreach ($dll in Get-ChildItem -LiteralPath $source.dir -Filter '*.dll' -File -ErrorAction SilentlyContinue) {
         Copy-Item -LiteralPath $dll.FullName -Destination $rustDir -Force
     }
-    Copy-WithProgress $source.plans $rustPlans 4 80 'Copying the plans'
+    Copy-WithProgress $source.plans $rustPlans 4 75 'Copying the plans'
     if (Test-RustTrtPresent) {
-        Emit-Progress 85 'TensorRT DLLs are already available'
+        Emit-Progress 80 'TensorRT DLLs are already available'
     } else {
-        Emit-Progress 82 'Fetching the TensorRT DLLs'
-        Fetch-Trt 82 96
+        Emit-Progress 76 'Fetching the TensorRT DLLs'
+        Fetch-Trt 76 88
     }
     Fetch-RustTokenizer
+    Build-RustCodecPlan
     $version = @{ version = 'unknown'; trt = $null }
     try {
         $text = (& $rustExe version) -join ''
