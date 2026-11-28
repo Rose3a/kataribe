@@ -5,6 +5,8 @@
 //! (speaker_make.rs).
 pub mod catalog;
 pub mod context;
+pub mod models;
+pub mod storage;
 mod voices;
 
 use crate::engine::to_bf;
@@ -43,12 +45,12 @@ pub struct ServerConfig {
     pub dit: PathBuf,
     pub codec: PathBuf,
     pub tokenizer_json: PathBuf,
-    pub model_label: String,
-    pub prefix_seconds: f64,
 }
 
 struct EngineState {
     pipeline: Option<Pipeline>,
+    /// the model the pipeline was loaded for (its id)
+    model: String,
     last_used: Instant,
     released: bool,
 }
@@ -63,6 +65,16 @@ pub struct App {
     settings: Mutex<Value>,
     settings_path: PathBuf,
     logs: Mutex<Vec<String>>,
+    /// the models of the plans folder, and the one the editor selected
+    registry: RwLock<models::Registry>,
+    /// id of the selected model
+    current: RwLock<String>,
+    roots: storage::StorageRoots,
+    storage: storage::Storage,
+    /// the codec plan every model shares
+    codec: PathBuf,
+    /// recent results of this engine that a voice can be saved from (voice_design.TakeStore), newest last
+    takes: Mutex<Vec<(String, voices::Take)>>,
 }
 
 /// The editor's name of the backend this process runs (trt / cpu / radeon for DirectML).
@@ -158,6 +170,12 @@ fn query_schema(key: &str) -> Option<Value> {
         "irodori_watermark" => json!({"type": "boolean", "nullable": true}),
         _ => return None,
     })
+}
+
+/// The editor's feature flags (GET /irodori/backend) say these are missing; a client that asks anyway gets 501.
+fn unsupported_message(path: &str) -> String {
+    let what = if path.contains("speaker-train") || path.contains("pick-folder") { "話者の学習" } else { "ASR のタイムライン（口パク）" };
+    format!("{what}は、この Rust 版エンジンではまだ使えません（GET /irodori/backend の features を確認してください）")
 }
 
 fn field_error(loc: &str, msg: String, kind: &str, input: Option<&Value>) -> Value {
@@ -395,20 +413,66 @@ impl App {
                 }
             }
         }
-        // one model, on the backend chosen at start (KATARIBE_BACKEND / --backend)
+        // the backend is the one chosen at start (KATARIBE_BACKEND / --backend)
         settings["backend"] = json!(editor_backend());
-        settings["model"] = json!("rose3/Irodori-TTS-v4.1-Small-Blockwise/w8a8");
+        let cache_dir = std::env::var_os("KATARIBE_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| cfg.box_dir.join(".cache"));
+        let roots = storage::StorageRoots {
+            box_dir: cfg.box_dir.clone(),
+            models_dir: std::env::var_os("IRODORI_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|| cfg.box_dir.join("models")),
+            hf_home: std::env::var_os("IRODORI_HF_HOME").map(PathBuf::from).unwrap_or_else(|| cache_dir.join("huggingface")),
+            cache_dir,
+            plans_root: cfg.plans.clone(),
+        };
+        let registry = models::Registry::scan(&cfg.plans, &cfg.dit);
+        if registry.entries.is_empty() {
+            bail!("{} にモデルの plan がありません（plans/models/<id>/model.json か、text.plan などを直接置いてください）", cfg.plans.display());
+        }
+        // the saved model if this engine has its plans, else the default model, else the first one
+        let saved = settings.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let found = registry.find(&saved, &roots.models_dir);
+        let current = found.or_else(|| registry.find(models::LEGACY_SOURCE, &roots.models_dir)).unwrap_or(0);
+        if found != Some(current) {
+            eprintln!("[rust-engine] model {saved:?} has no plans here: using {}", registry.entries[current].label);
+            settings["model"] = json!(registry.entries[current].sources.first().cloned().unwrap_or_else(|| registry.entries[current].id.clone()));
+        }
+        let current = registry.entries[current].id.clone();
+        let codec = if cfg.plans.join(format!("codec_decoder.{}", crate::backend::current().ext())).exists() {
+            cfg.plans.join(format!("codec_decoder.{}", crate::backend::current().ext()))
+        } else {
+            cfg.codec.clone()
+        };
         Ok(Arc::new(App {
             cfg,
             token: random_token(),
             catalog: RwLock::new(catalog),
             front,
-            engine: Mutex::new(EngineState { pipeline: None, last_used: Instant::now(), released: true }),
+            engine: Mutex::new(EngineState { pipeline: None, model: current.clone(), last_used: Instant::now(), released: true }),
             context: ContextStore::default(),
             settings: Mutex::new(settings),
             settings_path,
             logs: Mutex::new(Vec::new()),
+            registry: RwLock::new(registry),
+            current: RwLock::new(current),
+            roots,
+            storage: storage::Storage::default(),
+            codec,
+            takes: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// The model the editor selected.
+    fn current_model(&self) -> models::ModelEntry {
+        let reg = self.registry.read().unwrap();
+        let id = self.current.read().unwrap().clone();
+        reg.entries.iter().find(|m| m.id == id).unwrap_or(&reg.entries[0]).clone()
+    }
+
+    /// Look at the plans folder again (a model was deleted or added).
+    fn rescan_models(&self) {
+        let fresh = models::Registry::scan(&self.cfg.plans, &self.cfg.dit);
+        if !fresh.entries.is_empty() {
+            *self.registry.write().unwrap() = fresh;
+        }
     }
 
     /// third_party_licenses.dependency_licenses: licenses.json + runtime-licenses(.local).json of the editor
@@ -445,13 +509,19 @@ impl App {
             self.engine.clear_poison();
             e.into_inner()
         });
+        let m = self.current_model();
+        if st.pipeline.is_some() && st.model != m.id {
+            st.pipeline = None; // another model was selected since the plans were loaded
+        }
         if st.pipeline.is_none() {
             let t = Instant::now();
-            let mut p = Pipeline::load(&self.cfg.plans, &self.cfg.dit, &self.cfg.codec)?;
+            let mut p = Pipeline::load_with(&m.dir, &self.cfg.plans, &m.dit, &self.codec)
+                .with_context(|| format!("モデル {} の plan を読み込めませんでした", m.label))?;
+            st.model = m.id.clone();
             if self.setting_bool("low_vram") {
                 p.chunk_frames = Some(150);
             }
-            self.log(format!("plans loaded in {:.2}s", t.elapsed().as_secs_f64()));
+            self.log(format!("plans loaded in {:.2}s ({})", t.elapsed().as_secs_f64(), m.id));
             st.pipeline = Some(p);
         }
         let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(st.pipeline.as_mut().unwrap()))) {
@@ -509,7 +579,9 @@ impl App {
     /// voicevox_engine.VoicevoxAdapter.synthesize + _synthesize + tts_cli.IrodoriTTS.synthesize.
     /// Returns the WAV and, when streaming, hands decoded windows to `sink`.
     fn synthesize(&self, query: &Value, speaker_id: i64, sink: Option<&mut dyn FnMut(&[f32])>) -> Result<(Vec<u8>, Vec<f32>)> {
-        self.synthesize_with(query, speaker_id, sink, None)
+        let out = self.synthesize_with(query, speaker_id, sink, None)?;
+        self.remember_take(query, speaker_id, &out.0);
+        Ok(out)
     }
 
     /// `override_embedding`: a speaker embedding instead of the style's speaker (the mix preview,
@@ -546,7 +618,9 @@ impl App {
         if self.front.normalized(&text).is_empty() {
             bail!("text became empty after normalization.");
         }
-        let supports_prefix = self.cfg.prefix_seconds > 0.0;
+        let model = self.current_model();
+        let supports_prefix = model.blockwise;
+        let prefix_seconds = model.prefix_seconds;
         // editor_engine: 「前のセリフから続けて生成」(blockwise) off -> no context audio;
         // 「次のセリフも読んで生成」(blockwise_lookahead) off -> no next text
         let blockwise = self.setting_bool("blockwise");
@@ -645,7 +719,7 @@ impl App {
                     None => {
                         // not made by this run: encode its tail again; such audio is watermarked like a reference
                         self.log("previous line was not generated by this engine run; encoded it again (watermarked)");
-                        let tail = self.cfg.prefix_seconds + 0.5;
+                        let tail = prefix_seconds + 0.5;
                         let t = Instant::now();
                         let latent = self.with_pipeline(|p| p.encode_context(&raw, tail))?;
                         audio_in_ms += t.elapsed().as_secs_f64() * 1e3;
@@ -661,7 +735,7 @@ impl App {
                             latent,
                             tail_seconds: context::trailing_silence_seconds(&raw),
                             lead_frames: blockwise_lead_frames(prev.as_deref()),
-                            seconds: self.cfg.prefix_seconds,
+                            seconds: prefix_seconds,
                             gap_scale: 1.0,
                             gap_max: None,
                         });
@@ -1159,23 +1233,136 @@ impl App {
     }
 }
 
+// ---- voice design: save the engine's own takes as voices (editor_engine.voice_* / _line_take)
+const TAKE_LIMIT: usize = 24;
+
 impl App {
+    /// speakers/声づくり/ of every speaker folder the catalog reads (the first one a voice is found in wins)
+    fn voice_roots(&self) -> Vec<PathBuf> {
+        speaker_dirs(&self.cfg.box_dir)
+    }
+
+    /// where a new voice is written (the speaker folder: the save folder if one is named, else <box>/speakers)
+    fn voice_save_root(&self) -> PathBuf {
+        self.speaker_folder()
+    }
+
+    fn take_key(query: &Value, speaker_id: i64) -> String {
+        // json.dumps(sort_keys=True): serde_json maps are sorted too
+        catalog::sha256_hex(serde_json::to_string(&json!({"speaker": speaker_id, "query": query})).unwrap_or_default().as_bytes())
+    }
+
+    /// _remember_take: a result made without reference audio can be saved as a voice later
+    fn remember_take(&self, query: &Value, speaker_id: i64, wav: &[u8]) {
+        if query.get("irodori_reference_audio").map(|v| !v.is_null()).unwrap_or(false) {
+            return;
+        }
+        let text = query.get("irodori_text").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            .or_else(|| query.get("kana").and_then(|v| v.as_str())).unwrap_or("").to_string();
+        let take = voices::Take {
+            wav: wav.to_vec(), text,
+            caption: query.get("irodori_caption").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            seed: query.get("irodori_seed").cloned().unwrap_or(Value::Null),
+            steps: query.get("irodori_steps").cloned().unwrap_or(Value::Null),
+            model: self.settings.lock().unwrap().get("model").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            speaker: self.catalog.read().unwrap().id_to_name.get(&speaker_id).cloned().unwrap_or_default(),
+        };
+        let key = Self::take_key(query, speaker_id);
+        let mut takes = self.takes.lock().unwrap();
+        takes.retain(|(k, _)| *k != key);
+        takes.push((key, take));
+        let n = takes.len();
+        if n > TAKE_LIMIT {
+            takes.drain(..n - TAKE_LIMIT);
+        }
+    }
+
+    /// _line_take: the take of a line from its conditions (the engine's last result, or made again from a fixed seed)
+    fn line_take(&self, payload: &Value) -> Result<voices::Take> {
+        let query = payload.get("query").filter(|q| q.is_object());
+        let speaker = payload.get("speaker").filter(|s| !s.is_boolean()).and_then(|s| s.as_i64());
+        let (Some(query), Some(speaker)) = (query, speaker) else { bail!("セリフの合成条件（query と speaker）を指定してください") };
+        if query.get("irodori_reference_audio").map(|v| !v.is_null()).unwrap_or(false) {
+            bail!("音声参照を使ったセリフの声は保存できません");
+        }
+        let key = Self::take_key(query, speaker);
+        let find = || self.takes.lock().unwrap().iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone());
+        if let Some(t) = find() {
+            return Ok(t);
+        }
+        if query.get("irodori_seed").map(|v| v.is_null()).unwrap_or(true) {
+            bail!("このセリフで生成した音声が見つかりません。もう一度生成してから保存してください（シードを固定しておくと、エンジンを再起動した後でも保存できます）");
+        }
+        validate_query(query)?;
+        self.synthesize(query, speaker, None)?;
+        find().ok_or_else(|| anyhow!("このセリフで生成した音声が見つかりません。もう一度生成してください"))
+    }
+
+    /// the voice's latent with the loaded model's codec (GPU)
+    fn encode_voice(&self, wav: &[u8]) -> Result<Vec<f32>> {
+        let (channels, rate) = crate::audio::decode_audio(wav)?;
+        self.with_pipeline(|p| p.encode_audio(&channels, rate))
+    }
+
+    fn latent_dir(&self) -> PathBuf {
+        self.cfg.plans.join("voice_latents")
+    }
+
+    fn voice_save(&self, payload: &Value) -> Result<Value> {
+        let payload = payload.as_object().map(|_| payload).ok_or_else(|| anyhow!("request must be an object"))?;
+        let take = self.line_take(payload)?;
+        let id = voices::create(&self.voice_save_root(), &self.voice_roots(), &self.latent_dir(), &take, payload.get("name"), payload.get("icon"),
+                                &mut |wav| self.encode_voice(wav))?;
+        self.refresh_catalog()?;
+        self.log(format!("voice saved: {id}"));
+        Ok(json!({"id": id, "speakerUuid": catalog::uuid5(&id)}))
+    }
+
+    fn voice_update(&self, payload: &Value) -> Result<Value> {
+        let payload = payload.as_object().map(|_| payload).ok_or_else(|| anyhow!("request must be an object"))?;
+        let take = if payload.get("query").map(|q| !q.is_null()).unwrap_or(false) { Some(self.line_take(payload)?) } else { None };
+        let id = voices::update(&self.voice_roots(), &self.latent_dir(), payload.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                                payload.get("name"), take.as_ref(), payload.get("icon"), &mut |wav| self.encode_voice(wav))?;
+        self.refresh_catalog()?;
+        Ok(json!({"id": id}))
+    }
+
+    fn voice_delete(&self, payload: &Value) -> Result<Value> {
+        let payload = payload.as_object().map(|_| payload).ok_or_else(|| anyhow!("request must be an object"))?;
+        voices::delete(&self.voice_roots(), &self.latent_dir(), payload.get("id").and_then(|v| v.as_str()).unwrap_or(""))?;
+        self.refresh_catalog()?;
+        Ok(json!({"deleted": true}))
+    }
+}
+
+impl App {
+    /// The .safetensors under the models folder that this engine has plans for (relative paths, like Python's list).
+    fn local_models(&self) -> Vec<String> {
+        let dir = &self.roots.models_dir;
+        let reg = self.registry.read().unwrap();
+        let mut out: Vec<String> = reg.entries.iter().flat_map(|m| m.sources.iter())
+            .filter(|src| dir.join(src.as_str()).is_file()).cloned().collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     fn status(&self) -> Value {
         let settings = self.settings.lock().unwrap().clone();
         let loaded = self.engine.lock().map(|s| s.pipeline.is_some()).unwrap_or(true);
         let threshold = settings.get("token_split_threshold").and_then(|v| v.as_str()).unwrap_or("-13").to_string();
+        let model = self.current_model();
+        let source = settings.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let info = model.info(&source, settings.get("default_steps").cloned().unwrap_or(json!(16)));
         json!({
             "settings": settings, "loaded": loaded,
-            "models": [], "modelFolder": self.cfg.box_dir.join("models").to_string_lossy(),
-            "speakerFolder": self.cfg.box_dir.join("speakers").to_string_lossy(),
+            "models": self.local_models(), "modelFolder": self.roots.models_dir.to_string_lossy(),
+            "speakerFolder": self.speaker_folder().to_string_lossy(),
+            // this engine's own list: every model it has plans for, and the strings that select each
+            "engineModels": self.registry.read().unwrap().entries.iter().map(|m| m.summary()).collect::<Vec<_>>(),
             "asr": {"available": false, "reason": "Rust 版のエンジンでは口パクの ASR はまだ使えません"},
-            "modelInfo": {
-                "source": self.cfg.model_label, "kind": "hf", "downloaded": true, "flowParameterization": "rf_velocity",
-                "meanflow": false, "defaultSteps": settings.get("default_steps").cloned().unwrap_or(json!(16)),
-                "modelDefaultSteps": 16, "quantization": "w8a8", "blockwise": self.cfg.prefix_seconds > 0.0,
-                "textTokenizerRepo": "sbintuitions/modernbert-ja-310m",
-            },
-            "tokenSplit": {"threshold": threshold, "applies": threshold != "none", "modelTokenizer": "sbintuitions/modernbert-ja-310m",
+            "modelInfo": info,
+            "tokenSplit": {"threshold": threshold, "applies": threshold != "none", "modelTokenizer": model.tokenizer_repo,
                            "bunsetsu": settings.get("token_split_bunsetsu").cloned().unwrap_or(json!(false)),
                            "bunsetsuAvailable": self.front.bunsetsu_available()},
             "availableBackends": {"trt": editor_backend() == "trt", "cpu": editor_backend() == "cpu", "cuda": false,
@@ -1185,16 +1372,88 @@ impl App {
         })
     }
 
+    /// GET /irodori/storage
+    fn storage_status(&self) -> Value {
+        let busy = matches!(self.engine.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        let source = self.settings.lock().unwrap().get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let model = self.current_model();
+        let usage = storage::Usage { selected_model: &source, current: Some(&model), active_plans: vec![&model.dit, &self.codec], busy };
+        let reg = self.registry.read().unwrap();
+        self.storage.scan(&self.roots, &reg.entries, &usage)
+    }
+
+    /// POST /irodori/storage/delete: Err(409) while a line is being made, Err(400) for a bad request or a failed delete
+    fn storage_delete(&self, payload: &Value) -> std::result::Result<Value, (u16, String)> {
+        let ids: Option<Vec<String>> = payload.get("ids").and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty()).and_then(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect());
+        let Some(ids) = ids else { return Err((400, "削除する項目を指定してください".into())) };
+        if matches!(self.engine.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            return Err((409, "生成やモデルの読み込み中です。終わってから削除してください".into()));
+        }
+        // the list is made again right before deleting, so "in use" is judged on the current state
+        self.storage_status();
+        let deleted = self.storage.delete(&self.roots, &ids);
+        self.rescan_models();
+        let freed = deleted.map_err(|m| (400, m))?;
+        self.log(format!("storage: deleted {} item(s), {freed} bytes", ids.len()));
+        let mut out = self.storage_status();
+        out["freedBytes"] = json!(freed);
+        Ok(out)
+    }
+
+    /// POST /irodori/open-models | open-speakers: show the folder in Explorer
+    fn open_folder(&self, speakers: bool) -> std::result::Result<Value, String> {
+        let folder = if speakers { self.speaker_folder() } else { self.roots.models_dir.clone() };
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        // KATARIBE_NO_OPEN=1: answer without opening a window (tests)
+        if std::env::var_os("KATARIBE_NO_OPEN").is_none() {
+            std::process::Command::new("explorer").arg(&folder).spawn().map_err(|e| e.to_string())?;
+        }
+        Ok(json!({"opened": folder.to_string_lossy()}))
+    }
+
+    /// POST /irodori/shutdown: answer, return the GPU memory and leave the process
+    fn shutdown_soon(self: &Arc<Self>) {
+        let app = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300)); // the answer is on its way out
+            app.log("shutdown requested");
+            let mut st = app.engine.lock().unwrap_or_else(|e| e.into_inner());
+            st.pipeline = None; // frees the plans, buffers and the CUDA context's allocations
+            drop(st);
+            std::process::exit(0);
+        });
+    }
+
+    /// Where speakers live: the folder new speakers are saved to if one is named, else <box>/speakers.
+    fn speaker_folder(&self) -> PathBuf {
+        save_root().unwrap_or_else(|_| self.cfg.box_dir.join("speakers"))
+    }
+
+    /// POST /irodori/settings: check everything first, then apply (a bad value changes nothing).
     fn configure(&self, value: &Value) -> Result<()> {
         let obj = value.as_object().ok_or_else(|| anyhow!("設定はオブジェクトで指定してください"))?;
-        let mut s = self.settings.lock().unwrap();
-        let before_low = s.get("low_vram").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut next = self.settings.lock().unwrap().clone();
+        let before_low = next.get("low_vram").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut chosen: Option<String> = None;
         for (k, v) in obj {
             if ["caption", "cfg", "steps", "t_schedule_mode", "seconds", "token_split_scope"].contains(&k.as_str()) {
                 continue;
             }
             if k == "backend" && v.as_str() != Some(editor_backend()) {
                 bail!("Rust 版のエンジンは起動時に選んだエンジン（{}）だけに対応しています", editor_backend());
+            }
+            if k == "model" {
+                let source = v.as_str().map(str::trim).filter(|t| !t.is_empty())
+                    .ok_or_else(|| anyhow!("モデルを指定してください"))?;
+                let reg = self.registry.read().unwrap();
+                match reg.find(source, &self.roots.models_dir) {
+                    Some(i) => chosen = Some(reg.entries[i].id.clone()),
+                    None => {
+                        let known: Vec<String> = reg.entries.iter().flat_map(|m| m.sources.iter().cloned()).collect();
+                        bail!("この Rust 版エンジンには「{source}」の plan がありません。使えるモデル: {}", known.join(" / "));
+                    }
+                }
             }
             if k == "token_split_threshold" && !["-10", "-11", "-12", "-13", "none"].contains(&v.as_str().unwrap_or("")) {
                 bail!("token_split_threshold must be one of -10, -11, -12, -13, none");
@@ -1208,17 +1467,27 @@ impl App {
             if k == "seed" && !v.as_i64().map(|n| (0..1i64 << 31).contains(&n)).unwrap_or(false) {
                 bail!("seed は 0 以上 2^31 未満の整数で指定してください");
             }
-            s[k.as_str()] = v.clone();
+            next[k.as_str()] = v.clone();
         }
+        let low = next.get("low_vram").and_then(|v| v.as_bool()).unwrap_or(false);
+        let changed_model = chosen.as_ref().map(|i| *i != *self.current.read().unwrap()).unwrap_or(false);
+        // a running synthesis holds the engine: wait for it, then drop the plans of the old model / decode windows
+        let mut st = self.engine.lock().unwrap_or_else(|e| {
+            self.engine.clear_poison();
+            e.into_inner()
+        });
         let tmp = self.settings_path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&*s)?)?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
         std::fs::rename(&tmp, &self.settings_path)?;
-        let low = s.get("low_vram").and_then(|v| v.as_bool()).unwrap_or(false);
-        drop(s);
-        if low != before_low {
-            if let Ok(mut st) = self.engine.lock() {
-                st.pipeline = None; // reload with the new decode windows
-            }
+        *self.settings.lock().unwrap() = next;
+        if let (true, Some(i)) = (changed_model, chosen) {
+            *self.current.write().unwrap() = i;
+            st.pipeline = None;
+            st.released = true;
+            drop(st);
+            self.log(format!("model: {}", self.current_model().label));
+        } else if low != before_low {
+            st.pipeline = None; // reload with the new decode windows
         }
         Ok(())
     }
@@ -1238,6 +1507,8 @@ impl App {
                 }
                 (Method::Get, "/version") => Reply::json(200, &json!(ENGINE_VERSION)),
                 (Method::Get, "/core_versions") => Reply::json(200, &json!([ENGINE_VERSION])),
+                // voicevox_engine._openapi_document(), written out once (the schema table is the same as validate_query's)
+                (Method::Get, "/openapi.json") => Reply::data(200, include_bytes!("openapi.json").to_vec(), "application/json; charset=utf-8", vec![]),
                 (Method::Get, "/speakers") => Reply::json(200, &self.catalog.read().unwrap().speakers_payload()),
                 (Method::Get, "/irodori/speaker_bundle") => {
                     if !authorized { return Ok(Reply::json(403, &json!({"detail": "invalid local origin/session"}))); }
@@ -1252,7 +1523,7 @@ impl App {
                     let steps = self.settings.lock().unwrap().get("default_steps").cloned().unwrap_or(json!(16));
                     Reply::json(200, &json!({
                         "manifest_version": "0.13.1", "name": "Irodori (editor)", "brand_name": "Irodori-TTS",
-                        "irodori_checkpoint": self.cfg.model_label, "uuid": catalog::uuid5("editor"),
+                        "irodori_checkpoint": self.current_model().label, "uuid": catalog::uuid5("editor"),
                         "url": "https://github.com/Rose3a/kataribe", "icon": TINY_PNG, "default_sampling_rate": 48000,
                         "frame_rate": 93.75, "terms_of_service": "", "update_infos": [], "dependency_licenses": self.dependency_licenses(),
                         "supported_features": {"adjust_mora_pitch": false, "adjust_phoneme_length": false, "adjust_speed_scale": true,
@@ -1299,7 +1570,7 @@ impl App {
                 }
                 (Method::Get, "/irodori/voices") | (Method::Get, "/irodori/voices/audio") | (Method::Get, "/irodori/voices/icon") => {
                     if !authorized { return Ok(Reply::json(403, &json!({"detail": "invalid local origin/session"}))); }
-                    let dir = self.cfg.box_dir.join("speakers");
+                    let dir = self.voice_roots();
                     if path == "/irodori/voices" {
                         return Ok(Reply::json(200, &voices::list(&dir)));
                     }
@@ -1323,6 +1594,19 @@ impl App {
                     if !authorized { return Ok(Reply::json(403, &json!({"detail": "invalid local origin/session"}))); }
                     Reply::json(200, &if path.ends_with("/speakers") { self.mix_speakers() } else { self.mix_recipes() })
                 }
+                (Method::Get, "/irodori/backend") => Reply::json(200, &json!({
+                    "backend": "rust", "version": ENGINE_VERSION,
+                    "features": {"speaker_train": false, "timeline": false, "model_storage": true, "model_switch": true},
+                })),
+                (Method::Get, "/irodori/storage") => {
+                    if !authorized { return Ok(Reply::json(403, &json!({"detail": "invalid local origin/session"}))); }
+                    Reply::json(200, &self.storage_status())
+                }
+                (Method::Get, "/irodori/speaker-train") | (Method::Get, "/irodori/speaker-train/options")
+                | (Method::Get, "/irodori/speaker-train/record") | (Method::Get, "/irodori/timeline") => {
+                    if !authorized { return Ok(Reply::json(403, &json!({"detail": "invalid local origin/session"}))); }
+                    Reply::json(501, &json!({"detail": unsupported_message(&path)}))
+                }
                 (Method::Get, _) => Reply::json(404, &json!({"detail": "Not Found"})),
                 (_, _) if !authorized => Reply::json(403, &json!({"detail": "invalid local origin/session"})),
                 (Method::Post, "/irodori/mix/preview") | (Method::Post, "/irodori/mix/save") | (Method::Post, "/irodori/line-mix/save")
@@ -1340,6 +1624,41 @@ impl App {
                         Err(e) => Reply::json(400, &json!({"detail": format!("{e:#}")})),
                     }
                 }
+                (Method::Post, "/irodori/voices/save") | (Method::Post, "/irodori/voices/update") | (Method::Post, "/irodori/voices/delete") => {
+                    let body: Value = serde_json::from_slice(&read_body(req, MAX_BODY_BYTES)?)?;
+                    let result = match path.as_str() {
+                        "/irodori/voices/save" => self.voice_save(&body),
+                        "/irodori/voices/update" => self.voice_update(&body),
+                        _ => self.voice_delete(&body),
+                    };
+                    match result {
+                        Ok(v) => Reply::json(200, &v),
+                        Err(e) => Reply::json(400, &json!({"detail": format!("{e:#}")})),
+                    }
+                }
+                (Method::Post, "/irodori/storage/delete") => {
+                    let body: Value = serde_json::from_slice(&read_body(req, MAX_BODY_BYTES)?)?;
+                    match self.storage_delete(&body) {
+                        Ok(v) => Reply::json(200, &v),
+                        Err((status, msg)) => Reply::json(status, &json!({"detail": msg})),
+                    }
+                }
+                (Method::Post, "/irodori/open-models") | (Method::Post, "/irodori/open-speakers") => {
+                    match self.open_folder(path.ends_with("-speakers")) {
+                        Ok(v) => Reply::json(200, &v),
+                        Err(m) => Reply::json(500, &json!({"detail": m})),
+                    }
+                }
+                (Method::Post, "/irodori/shutdown") => {
+                    if !req.remote_addr().map(|a| a.ip().is_loopback()).unwrap_or(false) {
+                        return Ok(Reply::json(403, &json!({"detail": "shutdown is local-only"})));
+                    }
+                    self.shutdown_soon();
+                    Reply::json(200, &json!({"shutdown": true}))
+                }
+                (Method::Post, "/irodori/speaker-train/start") | (Method::Post, "/irodori/speaker-train/cancel")
+                | (Method::Post, "/irodori/speaker-train/stop") | (Method::Post, "/irodori/pick-folder")
+                | (Method::Post, "/irodori/timeline") => Reply::json(501, &json!({"detail": unsupported_message(&path)})),
                 (Method::Post, "/irodori/settings") => {
                     let body: Value = serde_json::from_slice(&read_body(req, MAX_BODY_BYTES)?)?;
                     self.configure(&body)?;

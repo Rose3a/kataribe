@@ -197,6 +197,8 @@ pub struct Pipeline {
     speaker_cache: Option<(u64, DevBuf, usize)>,
     prefix_stride: usize,
     plans_dir: std::path::PathBuf,
+    /// codec encoder / watermark plans (the same for every model)
+    shared_dir: std::path::PathBuf,
     /// reference audio/latent cap (the DiT plan's speaker axis: 192 tokens = 30.54 s)
     pub max_ref_seconds: f64,
     pub load_times: Vec<(String, f64)>,
@@ -276,7 +278,14 @@ fn lookahead_cut_frame(audio: &[f32], rate: usize, hop: usize, ratio: f64, total
 }
 
 impl Pipeline {
+    /// One folder holding every plan (the layout before per-model folders).
     pub fn load(plans: &Path, dit_path: &Path, codec_path: &Path) -> Result<Self> {
+        Self::load_with(plans, plans, dit_path, codec_path)
+    }
+
+    /// `plans`: the model's own plans (text, duration, K/V, adaLN, prefix, caption, speaker, assets, model.json);
+    /// `shared`: what every model uses (codec encoder, watermark, voice latents).
+    pub fn load_with(plans: &Path, shared: &Path, dit_path: &Path, codec_path: &Path) -> Result<Self> {
         let mut load_times = Vec::new();
         let t = Instant::now();
         let gpu = if crate::backend::current().is_ort() {
@@ -348,13 +357,15 @@ impl Pipeline {
         let assets = crate::tensors::Capture::open(&plans.join("assets.safetensors"))?;
         let rope_cos = gpu.upload(&assets.get("rope_cos")?.data)?;
         let rope_sin = gpu.upload(&assets.get("rope_sin")?.data)?;
-        let (enc_rope, prefix_rope) = if assets.has("enc_rope") {
-            (Some(gpu.upload(&assets.get("enc_rope")?.data)?), Some(gpu.upload(&assets.get("prefix_rope")?.data)?))
-        } else {
-            (None, None)
-        };
-        // speaker_patch_size: the prefix plan's smallest latent length
-        let prefix_patch = prefix.as_ref().and_then(|p| p.min_dim("latent", 1)).map(|v| v as usize).unwrap_or(1);
+        let enc_rope = if assets.has("enc_rope") { Some(gpu.upload(&assets.get("enc_rope")?.data)?) } else { None };
+        // a model without the blockwise prefix has no prefix RoPE table
+        let prefix_rope = if assets.has("prefix_rope") { Some(gpu.upload(&assets.get("prefix_rope")?.data)?) } else { None };
+        // speaker_patch_size (latent frames per speaker token): model.json, else the prefix plan's smallest latent length
+        let prefix_patch = std::fs::read_to_string(plans.join("model.json")).ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("speaker_patch_size").and_then(|n| n.as_u64())).map(|n| n as usize)
+            .or_else(|| prefix.as_ref().and_then(|p| p.min_dim("latent", 1)).map(|v| v as usize))
+            .unwrap_or(4);
         // zeros for unconditional branches, the empty caption and the missing speaker
         let zeros = gpu.alloc(CAPTION_LEN * CAPTION_DIM * 2 * 4)?;
         let rng = crate::rng::TorchRandn::new(&gpu)?;
@@ -363,12 +374,12 @@ impl Pipeline {
                       rope_cos, rope_sin, enc_rope, prefix_rope, prefix_patch, zeros, adaln_cache: HashMap::new(), adaln_last: None, rng,
                       caption: None, speaker_plan: None, codec_encoder: None, watermarker: None, ref_cache: None,
                       speaker_cache: None, text_dyn, text_cache: Vec::new(), caption_cache: Vec::new(), prefix_stride: 0,
-                      plans_dir: plans.to_path_buf(), max_ref_seconds: 30.54, load_times, chunk_frames: None })
+                      plans_dir: plans.to_path_buf(), shared_dir: shared.to_path_buf(), max_ref_seconds: 30.54, load_times, chunk_frames: None })
     }
 
     fn codec_encoder(&mut self) -> Result<&mut crate::reference::CodecEncoder> {
         if self.codec_encoder.is_none() {
-            self.codec_encoder = Some(crate::reference::CodecEncoder::load(&self.plans_dir)?);
+            self.codec_encoder = Some(crate::reference::CodecEncoder::load(&self.shared_dir)?);
         }
         Ok(self.codec_encoder.as_mut().unwrap())
     }
@@ -1032,7 +1043,7 @@ impl Pipeline {
         if req.watermark {
             let t = Instant::now();
             if self.watermarker.is_none() {
-                self.watermarker = Some(crate::watermark::Watermarker::load(&self.plans_dir)?);
+                self.watermarker = Some(crate::watermark::Watermarker::load(&self.shared_dir)?);
             }
             audio = self.watermarker.as_mut().unwrap().encode(&self.gpu, &audio, SAMPLE_RATE as u32, &mut self.scratch)?;
             times.watermark += t.elapsed().as_secs_f64() * 1e3;

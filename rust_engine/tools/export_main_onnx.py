@@ -2,7 +2,10 @@
 Rust build can make every plan on the user's PC (`kataribe-rs build-plans`). Uses the same export
 code as the Python TensorRT setup (bf16-fallback/adaln_builder.py, wrapper/trt_codec.py).
 
-    python -I -X utf8 export_main_onnx.py OUT_DIR
+    [KATARIBE_CKPT=<model.safetensors>] python -I -X utf8 export_main_onnx.py OUT_DIR [--dit-only]
+
+--dit-only: the DiT of one checkpoint (bf16 or W8A8, blockwise or not) without the codec decoder, which every
+model shares (make it once). KATARIBE_CKPT picks the checkpoint (default: the Blockwise W8A8 one).
 """
 import os
 import shutil
@@ -14,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 
 common.setup_env()
-out = Path(sys.argv[1]).resolve()
+out = Path([a for a in sys.argv[1:] if not a.startswith("--")][0]).resolve()
 out.mkdir(parents=True, exist_ok=True)
 box = common.BOX
 work = out / "dit_work"
@@ -35,6 +38,9 @@ for extra in work.glob(f"{label}.onnx.*"):  # external weight data keeps its ref
     shutil.copy2(extra, out / extra.name)
 for data in work.glob("*.data"):
     shutil.copy2(data, out / data.name)
+
+if "--dit-only" in sys.argv:
+    sys.exit(0)
 
 # codec decoder, as trt_codec.build exports it (FP16 module, weight norm removed)
 sys.path.insert(0, str(box / "irodori-tts" / "wrapper"))

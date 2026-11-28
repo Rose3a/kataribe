@@ -18,3 +18,4 @@
 /load/py/
 /rust-settings.json
 __pycache__/
+/onnx_models/

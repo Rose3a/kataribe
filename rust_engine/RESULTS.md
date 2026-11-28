@@ -96,8 +96,8 @@ kataribe の TRT 経路（Blockwise w8a8・16 ステップ・CFG 3/3/3・cfg_min
   連続再生では2行目が1行目の 99 フレームを頭に付けて作られた（作り直しなし）。
 
 ## まだ無いもの
-- ASR のタイムライン（口パク）、話者の学習（torch が要る。Python に残す）、モデルの保存場所の管理、声づくりの試聴・保存
-  （一覧・音声・アイコンの読み出しはある）、モデルの切り替え（今は v4.1 Small Blockwise W8A8 の1つだけ）。
+- ASR のタイムライン（口パク）、話者の学習（torch が要る。Python に残す）。モデルの切り替え・保存場所の管理・声づくりの保存は 2026-11-29 に追加（下の節）。
+- v4.1 Small 系統以外のモデル（Large・500M v3・MeanFlow の v4.1 Small MF）。
 - 話者マージ（/irodori/mix/*）と音声から話者を作る API は 2026-11-28 に追加（下の「取り込み」）。エディタの画面はまだ。
 - CPU / DirectML は動くが遅い（DirectML 1 行 1.6〜3.6 秒、CPU 4〜30 秒）。Radeon の実機は未確認。
 - ONNX を作るのは開発側で一度だけ torch が要る（`tools/export_*.py`）。利用者は ONNX から plan を作るだけ。
@@ -197,3 +197,69 @@ source env.sh && cargo build --release --features server
 ../../.local/venv/Scripts/python.exe -I tools/gpu_lock.py run --who merge --minutes 60 -- bash server_check.sh
 ./target/release/kataribe-rs.exe synth capture ../rust_engine_ort/onnx_dml 1 --backend dml   # DirectML
 ```
+
+
+## モデルの切り替えとエディタとの約束の API（2026-11-29）
+エディタが Python 版と Rust 版を見分けて画面を出し分けられるようにし、v4.1 Small 系統のモデルをエディタの設定から切り替えられるようにした。
+
+### 足した API（Python の editor_engine と同じ形・同じメッセージ）
+| API | 中身 |
+|---|---|
+| `GET /irodori/backend` | `{"backend":"rust","version":"0.1.3","features":{"speaker_train":false,"timeline":false,"model_storage":true,"model_switch":true}}`（Python 版は `backend:"python"`・全部 true） |
+| `POST /irodori/settings` の `model` | plan のあるモデルへ切り替え（plan を読み直す。設定は検査してから保存。無いモデルは 400 で使えるモデルの一覧）。応答の `models` は plan のある models/ 下の .safetensors、`engineModels` に全モデル、`modelInfo`・`tokenSplit` は選択中のモデルの値 |
+| `GET /irodori/storage`・`POST /irodori/storage/delete` | モデル（HF キャッシュ・models/）・ASR・TensorRT plan（Rust のモデルごとの plan、Python 版が作った .cache/trt）の一覧と削除。id・状態（in_use / unused / stale / required）・文言は model_storage.py と同じ。使用中・必須は消せない（400）、生成中は 409、一覧に無い id は 400。削除後はモデルの一覧を取り直す |
+| `POST /irodori/open-models`・`open-speakers` | フォルダを Explorer で開き `{"opened": パス}`（`KATARIBE_NO_OPEN=1` で開かずに答えだけ返す、試験用） |
+| `POST /irodori/shutdown` | `{"shutdown": true}` を返し、plan を解放して（VRAM を返して）プロセスを終了。ループバック以外は 403 |
+| `POST /irodori/voices/save`・`update`・`delete` | 声づくり。エンジンが作った音声（または同じ条件・固定シードで作り直した音声）から保存、名前・アイコン・声の差し替え、削除。latent は plans/voice_latents に safetensors で持つ（Python 版は wav から作り直すので互換） |
+| `GET /openapi.json` | Python 版の `_openapi_document()` をそのまま書き出したもの |
+| 話者の学習（`/irodori/speaker-train*`・`/irodori/pick-folder`）、`/irodori/timeline` | 501 `{"detail": "…この Rust 版エンジンではまだ使えません…"}` |
+
+### 対応モデルと plan の置き方（README の「モデルと plan の置き方」）
+- `plans/models/<id>/model.json` のあるフォルダを自動で見つける。`sources` がエディタの `model` 設定の文字列。model.json の無い従来の並び（plans 直置き）は Blockwise W8A8 として扱う。
+- Blockwise でないモデルは prefix.plan が無く、続き生成・先読み・末尾の無音処理を使わない（コードは prefix の有無・model.json の blockwise で分岐）。
+- plan は `tools/export_model.py` で 1 モデルずつ作る。checkpoint のメタデータから bf16 / W8A8・Blockwise を読み、encoders → dit（ONNX）→ build（`build-plans`）→ model.json。
+
+| id | model 設定 | 重み | plan を作った / 確認 |
+|---|---|---|---|
+| blockwise-w8a8（直置き） | rose3/Irodori-TTS-v4.1-Small-Blockwise/w8a8 | W8A8 | 以前から。API の答え・WAV が変更前とビット一致 |
+| blockwise-v2-bf16 | rose3/Irodori-TTS-v4.1-Small-Blockwise/bf16 | bf16 | 作った（所要：encoders 約 5 分、DiT ONNX 約 3 分、dit plan 45 秒） |
+| small | model.safetensors、Aratako/Irodori-TTS-v4.1-Small | FP32→bf16 | 作った（Blockwise でない。plan は prefix 無し） |
+
+作れなかった・作っていないもの：v4.1 Small MF（MeanFlow：サンプラーが別物）、Yomi Tech・Anime（この PC に重みが無く未確認。同じ構造なので export_model.py で作れるはず）、
+Large・500M v3（別の構造）、Blockwise v1（HF の名前は v2 で上書きされ、`model` の文字列で区別できない）。
+Blockwise の F32 版（models/Irodori-TTS-v4.1-Small-Blockwise-v2/）は bf16 版と同じ重みのはずだが、plan を共有する宣言はしていない（sources に入れていない）。
+
+### 読みと長さ（tools/model_eval.py、小規模）
+JSUT 60 文（80 文おきに同じ文）× 話者なし・つくよみちゃん（seed 1001・16 ステップ）＋続き 20 文×2。Haas-ASR（TRT）＋jacer の Kana-CER。
+Python は同じ model 設定で editor_engine（TensorRT、plan は作業フォルダの .cache に作る）。
+
+| モデル | 条件 | CER Python | CER Rust | 同じ長さ（±1 フレーム） | 2% 以内 | 最大の違い |
+|---|---|---|---|---|---|---|
+| Blockwise bf16 | 話者なし | 1.148% | 1.148% | 53/60 | 60/60 | 1.3% |
+| | つくよみ | 1.048% | 0.999% | 52/60 | 59/60 | 10.2% |
+| | 続き・話者なし | 0.686% | 0.686% | 17/20 | 19/20 | 11.5% |
+| | 続き・つくよみ | 1.544% | 1.029% | 18/20 | 19/20 | 22.2% |
+| 通常の v4.1 Small | 話者なし | 0.949% | 0.999% | 56/60 | 60/60 | 0.9% |
+| | つくよみ | 1.348% | 1.348% | 51/60 | 60/60 | 1.1% |
+| | 続き・話者なし | 0.343% | 0.343% | 19/20 | 20/20 | 0.9% |
+| | 続き・つくよみ | 0.858% | 0.686% | 19/20 | 20/20 | 0.6% |
+| （参考）Blockwise W8A8、Rust のみ | 全条件 | | 0.967%（全体） | | | |
+
+- 全体の Kana-CER（5,172 文字）は Blockwise bf16 が Python 1.102% / Rust 1.025%、通常の Small は 1.025% / 1.025%。60 文ずつなので差はぶれの範囲。
+  Blockwise の続き（2 行目以降）は両エンジンとも前の行の音声を使い、通常の Small は続き用の音声を無視して 1 行ずつ作る。
+- 通常の Small は 98〜100% の行が 2% 以内の長さ。Blockwise で 2% を超えて違ったのは 3 行だけ（3.84→4.28 秒、3.92→3.52 秒、4.32→3.36 秒）。
+  どれも長さの測り直し（作り直し・縮める）の判断が Python と分かれたもので、その 3 行の読みは同じか、Python 側に末尾の余り（「じゃあ」）が付いたほうだった。
+  以前の W8A8 の評価にも同じ種類の違いがあった。
+- 速さは Python の側にプラン変換・他の GPU 処理が混ざったので比べない。
+
+### 変更前との確認
+- W8A8（直置きの plans）の `tools/compare_api.py` の答え（tokenize の source 以外）と、4 文×2 話者の WAV 8 本が、この変更の前のビルドとバイト単位で一致。
+- `load/validation_merged.py` 23/23、`load/robust.py` 99 件でサーバーは落ちない・止まらない。失敗扱いの 3 件は以前と同じ（steps 1000 が意図どおり 422、スクリプト側の 2 件）。
+- storage の削除は、models/・HF キャッシュ・.cache/trt・plans/models を模した作業フォルダ（`IRODORI_MODEL_DIR`・`IRODORI_HF_HOME`・`KATARIBE_CACHE_DIR` で向ける）で試した。
+  使用中・必須が消えない、一覧に無い id・空の指定が 400、消した後にモデルの一覧が更新されることを確認。
+- 声づくり：保存（アイコン付き）→ 一覧・音声・アイコン → 話者一覧に出る → その声で合成 → 名前変更 → 声の差し替え → 削除、同名・不正な名前・不正なアイコン・
+  固定シード無しで未生成の文は 400。作業用の話者保存先（`KATARIBE_SPEAKER_SAVE_DIR`）で試し、ユーザーの声には触れていない。
+
+### 環境変数（追加）
+`KATARIBE_NO_OPEN=1`（フォルダを開かない）、`IRODORI_MODEL_DIR`・`IRODORI_HF_HOME`・`KATARIBE_CACHE_DIR`（モデル・HF キャッシュ・.cache の場所。
+未指定なら KATARIBE_HOME の models・.cache/huggingface・.cache）、`KATARIBE_CKPT`（tools/ が plan を作る checkpoint）。

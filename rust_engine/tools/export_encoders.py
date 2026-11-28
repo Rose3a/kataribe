@@ -1,7 +1,9 @@
 """Stage 2: export what still runs in PyTorch on the TRT path to TensorRT plans, so the Rust engine
 needs no PyTorch at all. One-time build step (like trt_setup); the runtime only loads the plans.
 
-    python -I export_encoders.py OUT_DIR [--capture CAPTURE_DIR] [--only text,dur,kv,adaln]
+    [KATARIBE_CKPT=<model.safetensors>] python -I export_encoders.py OUT_DIR [--capture CAPTURE_DIR] [--only text,dur,kv,adaln]
+      (KATARIBE_CKPT: make the plans of another v4.1 Small family checkpoint; the capture folders only give example
+       inputs, so their "vs_capture" comparisons are meaningful just for the checkpoint they were captured with)
 
 Plans (STRONGLY_TYPED, ONNX opset 18, like bf16-fallback/fallback_bf16.py):
   text.plan  : ids (1,256) i64, mask (1,256) bool -> text_state (1,256,512) bf16
@@ -30,6 +32,7 @@ ap.add_argument("--only", default="text,dur,kv,adaln,prefix,caption,speaker")
 ap.add_argument("--caption-capture", type=Path, default=common.HERE / "cap_caption")
 ap.add_argument("--voice-capture", type=Path, default=common.HERE / "cap_voice")
 ap.add_argument("--chain-capture", type=Path, default=common.HERE / "capture_chain")
+ap.add_argument("--voice-latents", type=Path, default=None, help="where the voice-design latents are converted to (default OUT/voice_latents)")
 args = ap.parse_args()
 args.out.mkdir(parents=True, exist_ok=True)
 only = set(args.only.split(","))
@@ -287,6 +290,11 @@ with torch.inference_mode():
     assert torch.equal(short.real, freq.real[:96]) and torch.equal(short.imag, freq.imag[:96]), \
         "RoPE table is not prefix-consistent"
     assets = {"rope_cos": freq.real.float().contiguous().cpu(), "rope_sin": freq.imag.float().contiguous().cpu()}
+    if model.latent_prefix_encoder is None and model.speaker_encoder is not None:
+        # no blockwise prefix: only the speaker encoder's RoPE table (reference audio / voice-design latents)
+        enc = model.speaker_encoder._rope_freqs(PREFIX_MAX, torch.device("cuda"))
+        assets["enc_rope"] = torch.stack((enc.real, enc.imag), -1).float().contiguous().cpu()
+        print("no prefix encoder: enc rope", tuple(assets["enc_rope"].shape), flush=True)
     if model.latent_prefix_encoder is not None:
         # encoder RoPE for positions 0.. and the prefix positions of encode_prefix for the longest prefix
         # (a shorter prefix uses the last n rows: positions (k - n) * patch + (patch - 1) / 2)
@@ -478,7 +486,7 @@ with torch.inference_mode():
 
     # voice-design latents are torch pickles; the Rust build reads safetensors copies kept OUTSIDE speakers/
     # (SpeakerCassette lists every *.safetensors there as a speaker, which would shift the style ids)
-    latent_dir = args.out / "voice_latents"
+    latent_dir = args.voice_latents or args.out / "voice_latents"
     latent_dir.mkdir(exist_ok=True)
     for pt in (common.BOX / "speakers").rglob("*.latent.pt"):
         out = latent_dir / (pt.name[: -len(".pt")] + ".safetensors")

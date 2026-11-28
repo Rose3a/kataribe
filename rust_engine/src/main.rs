@@ -222,8 +222,6 @@ fn main() -> Result<()> {
                 codec: codec_for(&plans),
                 plans,
                 tokenizer_json,
-                model_label: "Irodori-TTS v4.1 Small Blockwise (W8A8, Rust)".into(),
-                prefix_seconds: 15.0,
             })?;
         }
         Some("make-speaker") | Some("mix") => speaker_cmd::run(&args[1..], &default_dit(), &default_codec())?,

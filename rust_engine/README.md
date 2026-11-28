@@ -5,7 +5,7 @@ kataribe の音声合成エンジン（Python の `irodori-tts/wrapper/editor_en
 
 - 元にした版：**kataribe 0.1.3**（Python 版。main の `c4af646`「0.1.3 の更新情報に…」の時点）。Rust 版の `/version` も 0.1.3 を返します。
 - 開発は git 管理外の `work/rust_engine` で行いました。このフォルダはその写しです。報告書の中の `work/rust_engine_ort` などは、当時の作業フォルダの名前です。
-- 対象のモデルは v4.1 Small Blockwise の W8A8（TensorRT）だけです。
+- 対象のモデルは Irodori-TTS の v4.1 Small 系統（通常の v4.1 Small、Blockwise の bf16 / W8A8）です。モデルごとに plan を作っておけば、エディタの設定からの切り替えで使えます（下の「モデルと plan の置き方」）。
 - フロントエンド（`voicevox-editor`）はそのまま使います。Rust 版は同じ API（127.0.0.1:50125）を話すエンジンとして差し替えます。
 
 ## できていること
@@ -13,6 +13,13 @@ kataribe の音声合成エンジン（Python の `irodori-tts/wrapper/editor_en
   キャプション、声のデザイン、参照音声（codec エンコーダ）、透かし、省VRAM モード。
 - **エンジンの API**：`/speakers`・`/audio_query`・`/synthesis`・`/irodori/synthesis_stream`・ユーザー辞書・設定・tokenize・声づくりの一覧など、
   エディタが使うものは Python と同じ答え（話者 ID も同じ作り方）。ブラウザ版エディタで 1 行生成・連続再生まで確認。
+- **エンジンの種類と機能**：`GET /irodori/backend` が `{"backend":"rust","version":…,"features":{"speaker_train":false,"timeline":false,"model_storage":true,"model_switch":true}}` を返す。
+  エディタはこれで画面の出し分けをする（Python 版は `backend:"python"`、全部 true）。
+- **モデルの切り替え・保存場所の管理**：`POST /irodori/settings` の `model` で plan のあるモデルへ切り替え（plan を読み直す）、
+  `GET /irodori/storage`・`POST /irodori/storage/delete`（モデル・TensorRT plan の一覧と削除）、`POST /irodori/open-models`・`open-speakers`、
+  `POST /irodori/shutdown`（VRAM を返してプロセスを終える）、`GET /openapi.json`。
+- **声づくりの保存**：`POST /irodori/voices/save`・`update`・`delete`（エンジンが作った音声から声を保存。latent は plan 側に safetensors で持つ）。
+- **使えない機能**：話者の学習（`/irodori/speaker-train*`・`/irodori/pick-folder`）と ASR のタイムライン（`/irodori/timeline`）は 501 と理由を返す。
 - **話者**：マージ 2 種類（Python とビット一致）、音声から話者ファイルを作る API（学習の 0 ステップ目と一致）。
 - **CPU / DirectML**：onnxruntime で TensorRT なしでも合成できる（`--backend cpu|dml`）。
 - **堅牢さ**：問い合わせの検査は Python と同じ（422）。壊れた WAV・止まった通信・大量の同時接続で落ちない・止まらない。
@@ -33,8 +40,8 @@ kataribe の音声合成エンジン（Python の `irodori-tts/wrapper/editor_en
 ## まだできていないこと
 - **エディタ側**：Rust 版エンジンを選ぶ仕組み、話者マージ・音声から話者を作る画面、配布物（bat・インストーラ）への組み込み。
 - **話者の学習**：勾配が要るので torch なしでは無理と判断（Python に残す前提）。
-- **未移植の機能**：ASR のタイムライン（口パク）、モデルの切り替え（Large・MeanFlow・ほかのチェックポイント）、モデルの保存場所の管理、
-  声づくりの試聴・保存（一覧・音声・アイコンの読み出しだけある）。
+- **未移植の機能**：ASR のタイムライン（口パク）、v4.1 Small 系統以外のモデル（Large・500M v3・MeanFlow の v4.1 Small MF）。
+  モデルの取得（Hugging Face からのダウンロード）はしない（plan だけで動く。重みは plan を作る開発側にだけ要る）。
 - **CPU / DirectML の速さ**：DirectML は 1 行 1.6〜3.6 秒、CPU は 4〜30 秒（TensorRT の 10〜100 倍）。DirectML は待機中も VRAM 3.2 GB を持ったまま。
   Radeon の実機では未確認。
 - **Python とのずれ**：参照音声を使うと長さが 1〜2% 短い（codec エンコーダが FP32、Python は bf16）。
@@ -64,9 +71,28 @@ cargo build --release --features server
 kataribe のフォルダ（venv・モデルのキャッシュ・speakers）は、exe かこのフォルダから上にたどって `irodori-tts/` があるところを使います。
 別の場所なら `KATARIBE_HOME` で指定します。
 
+## モデルと plan の置き方
+```
+plans/                         全モデル共通：codec_encoder.*・watermark.*・voice_latents/・（あれば）codec_decoder.plan
+  models/<id>/                 モデル 1 つ分。model.json があるフォルダを自動で見つける
+    model.json                 id・label・sources（エディタの model 設定の文字列）・precision・blockwise・prefix_seconds ほか
+    text dur kv adaln dit caption speaker .plan   重みから作った plan（assets.safetensors も）
+    prefix.plan                Blockwise のときだけ（前の行から続けて生成）
+  text.plan など直置き          model.json の無い従来の並び。v4.1 Small Blockwise W8A8 の 1 つとして扱う（DiT・codec は Python の .cache から）
+```
+- エディタの `model` 設定が `sources` のどれかと一致したモデルに切り替わる（Hugging Face の repo id・サブフォルダ付き、または models/ 下の相対パス。
+  大文字小文字・`\` と `/` の違いは無視）。無ければ 400 で、使えるモデルの一覧を返す。`GET /irodori/settings` の `engineModels` が一覧。
+- Blockwise でないモデルは prefix.plan が無く、続き生成・先読み・末尾の無音処理（Blockwise 専用）を使わない。
+- plan の作り方（開発側、torch・TensorRT のある kataribe の venv で。元のフォルダは読むだけ）：
+```
+../../kataribe/.local/venv/Scripts/python.exe -I -X utf8 tools/export_model.py --checkpoint <model.safetensors> --id <id> --label <表示名> --source <model 設定の文字列>
+```
+  encoders（text/dur/kv/adaln/caption/speaker/prefix の ONNX と plan）→ dit（adaLN 事前計算の DiT の ONNX）→ build（`kataribe-rs build-plans` で dit.plan）→ json の順。
+  checkpoint のメタデータから bf16 / W8A8・Blockwise かどうかを読む。利用者の PC では ONNX から `build-plans <onnx> <plans/models/id>` で plan を作る。
+
 ## フォルダ
 - `src/`：エンジン本体（`server/` が HTTP、`pipeline.rs` が合成、`engine.rs` が DiT と codec、`model.rs` が TensorRT / onnxruntime の切り替え）
 - `crates/frontend/`：テキスト前処理（Python の wrapper と同じ結果）
 - `shim/`：TensorRT の C++ API を Rust から呼ぶ薄い層、`kernels/`：torch と同じ乱数（Philox）
-- `tools/`：Python との比較・plan の書き出し・速さの測定、`eval/`：品質評価、`load/`：負荷と異常入力、`bench/`：速さの比較
+- `tools/`：Python との比較・plan の書き出し（`export_model.py` が 1 モデル分）・速さの測定・小規模な読みと長さの確認（`model_eval.py`）・比較用の Python エンジン（`py_engine.py`）、`eval/`：品質評価、`load/`：負荷と異常入力、`bench/`：速さの比較
 - `merge_check.sh` / `server_check.sh`：取り込み後の確認（出力のビット一致、サーバーの検査）

@@ -1,0 +1,481 @@
+{
+ "openapi": "3.0.3",
+ "info": {
+  "title": "Irodori-TTS VOICEVOX compatible engine",
+  "version": "0.1.3",
+  "description": "VOICEVOX エンジン互換の API。ブラウザ以外のローカルクライアント（Origin ヘッダーなし）はトークン不要で使える。ブラウザからは許可された Origin と /irodori/session のトークン（X-Irodori-Session）が必要。"
+ },
+ "paths": {
+  "/version": {
+   "get": {
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {}
+      }
+     }
+    }
+   }
+  },
+  "/core_versions": {
+   "get": {
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {}
+      }
+     }
+    }
+   }
+  },
+  "/speakers": {
+   "get": {
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {}
+      }
+     }
+    }
+   }
+  },
+  "/speaker_info": {
+   "get": {
+    "parameters": [
+     {
+      "name": "speaker_uuid",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {}
+      }
+     },
+     "404": {
+      "description": "OK",
+      "content": {
+       "application/json": {}
+      }
+     }
+    }
+   }
+  },
+  "/engine_manifest": {
+   "get": {
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {}
+      }
+     }
+    }
+   }
+  },
+  "/user_dict": {
+   "get": {
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {}
+      }
+     }
+    }
+   }
+  },
+  "/audio_query": {
+   "post": {
+    "parameters": [
+     {
+      "name": "text",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "最大256文字"
+     },
+     {
+      "name": "speaker",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "integer"
+      },
+      "description": "/speakers の styles[].id"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/AudioQuery"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "入力エラー（VOICEVOX と同じ FastAPI 形式）",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/synthesis": {
+   "post": {
+    "parameters": [
+     {
+      "name": "speaker",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "integer"
+      },
+      "description": "/speakers の styles[].id"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/AudioQuery"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "WAV",
+      "content": {
+       "audio/wav": {}
+      }
+     },
+     "400": {
+      "description": "OK",
+      "content": {
+       "application/json": {}
+      }
+     },
+     "422": {
+      "description": "入力エラー（VOICEVOX と同じ FastAPI 形式）",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     },
+     "429": {
+      "description": "合成の待ち行列が一杯。Retry-After 秒後に再試行"
+     }
+    }
+   }
+  }
+ },
+ "components": {
+  "schemas": {
+   "AudioQuery": {
+    "type": "object",
+    "description": "VOICEVOX の AudioQuery。accent_phrases などの韻律フィールドは互換のため受け付けるが、Irodori は文章から直接合成するため使わない",
+    "properties": {
+     "accent_phrases": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     },
+     "speedScale": {
+      "type": "number",
+      "minimum": 0.25,
+      "maximum": 4.0,
+      "default": 1.0
+     },
+     "pitchScale": {
+      "type": "number"
+     },
+     "intonationScale": {
+      "type": "number"
+     },
+     "volumeScale": {
+      "type": "number"
+     },
+     "prePhonemeLength": {
+      "type": "number"
+     },
+     "postPhonemeLength": {
+      "type": "number"
+     },
+     "outputSamplingRate": {
+      "type": "integer"
+     },
+     "outputStereo": {
+      "type": "boolean"
+     },
+     "kana": {
+      "type": "string"
+     },
+     "irodori_text": {
+      "type": "string",
+      "description": "元の文章。合成時に読み辞書を再適用する。省略時は kana を使う"
+     },
+     "irodori_seed": {
+      "type": "integer",
+      "nullable": true,
+      "default": 4763674,
+      "minimum": 0,
+      "maximum": 9223372036854775807,
+      "description": "シード（0〜2^63-1）。null でランダム"
+     },
+     "irodori_steps": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 80,
+      "description": "ステップ数。省略時はモデル既定（RF は8、MeanFlow は4）"
+     },
+     "irodori_schedule": {
+      "type": "string",
+      "enum": [
+       "sway",
+       "linear"
+      ],
+      "default": "sway",
+      "description": "ステップの刻み方。MeanFlow モデルでは無視される"
+     },
+     "irodori_seconds": {
+      "type": "number",
+      "nullable": true,
+      "minimum": 0.1,
+      "maximum": 60.0,
+      "description": "音声長（秒）。null で自動"
+     },
+     "irodori_caption": {
+      "type": "string",
+      "nullable": true,
+      "maxLength": 2000,
+      "description": "場面・話し方・感情などの指示"
+     },
+     "irodori_caption_strength": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 1.0
+     },
+     "irodori_reference_strength": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 1.0
+     },
+     "irodori_speaker_strength": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 1.0
+     },
+     "irodori_cfg_text": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 20.0,
+      "default": 3.0,
+      "description": "MeanFlow モデルでは無視される"
+     },
+     "irodori_cfg_caption": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 20.0,
+      "default": 3.0,
+      "description": "MeanFlow モデルでは無視される"
+     },
+     "irodori_cfg_speaker": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 20.0,
+      "default": 3.0,
+      "description": "前のセリフの続きとして作る行（irodori_context_audio が使われたとき）は、既定の 3 なら 2 にする（3 以外を指定すればその値）。MeanFlow モデルでは無視される"
+     },
+     "irodori_cfg_range": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 0.75,
+      "description": "CFG をかけるステップの範囲。1 で従来どおり、下げるとノイズ側の数ステップだけになり、0 で CFG なし。MeanFlow モデルでは無視される"
+     },
+     "irodori_additional_speakers": {
+      "type": "array",
+      "nullable": true,
+      "maxItems": 3,
+      "items": {
+       "type": "object",
+       "required": [
+        "style_id"
+       ],
+       "properties": {
+        "style_id": {
+         "type": "integer"
+        },
+        "strength": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "default": 0.5
+        }
+       }
+      },
+      "description": "混ぜる話者（最大3人）。音声参照とは同時に使えない"
+     },
+     "irodori_reference_audio": {
+      "type": "object",
+      "nullable": true,
+      "required": [
+       "dataUrl"
+      ],
+      "properties": {
+       "dataUrl": {
+        "type": "string",
+        "description": "data:audio/...;base64,...（最大10MB）"
+       },
+       "mime": {
+        "type": "string"
+       },
+       "name": {
+        "type": "string"
+       }
+      },
+      "description": "話者・声質の参考音声"
+     },
+     "irodori_context_audio": {
+      "type": "object",
+      "nullable": true,
+      "required": [
+       "dataUrl"
+      ],
+      "properties": {
+       "dataUrl": {
+        "type": "string",
+        "description": "data:audio/wav;base64,...（最大10MB）"
+       }
+      },
+      "description": "前のセリフの音声（このエンジンが返した WAV）。blockwise 対応モデル（use_latent_prefix）を PyTorch か TensorRT で動かしているときだけ、その続きとして生成する。それ以外のモデル・エンジンでは無視する"
+     },
+     "irodori_next_text": {
+      "type": "string",
+      "nullable": true,
+      "description": "次のセリフの文（同じ話者）。blockwise 対応モデルでは「この行＋次の行」をまとめて作り、この行の話し終わりで切って返す（行末が言い切りにならない）。それ以外のモデル・エンジンでは無視する"
+     },
+     "irodori_prev_text": {
+      "type": "string",
+      "nullable": true,
+      "description": "前のセリフの文。blockwise 対応モデルで、前のセリフが句点などで言い切っていれば行頭の余白を長く、言い切らず続く形（読点や句読点なし）で終わっていれば短くする。それ以外のモデル・エンジンでは無視する"
+     },
+     "irodori_sway_coeff": {
+      "type": "number",
+      "description": "エディタ経由では共通設定の値が優先される"
+     },
+     "irodori_english_reading": {
+      "type": "string",
+      "enum": [
+       "off",
+       "katakana",
+       "hiragana"
+      ],
+      "default": "katakana",
+      "description": "英単語・英文の読み（セリフごと）。off は変換しない、katakana / hiragana はその表記に変換してから合成する"
+     },
+     "irodori_english_spacing": {
+      "type": "string",
+      "enum": [
+       "keep",
+       "join"
+      ],
+      "default": "keep",
+      "description": "変換した英語の前後の空白（セリフごと）。keep は残して語ごとに区切り、join は詰めてつなげて読む"
+     },
+     "irodori_kana_style": {
+      "type": "string",
+      "enum": [
+       "katakana",
+       "hiragana"
+      ],
+      "default": "katakana",
+      "description": "hiragana なら文中のカタカナをひらがなにして読ませる（セリフごと）"
+     },
+     "irodori_token_split": {
+      "type": "string",
+      "enum": [
+       "on",
+       "off"
+      ],
+      "default": "on",
+      "description": "語彙分割（セリフごと）。on なら、4文字以上で出現度が境目以下のまとまりトークン（浦和レッズ など）を使わず、細かいトークンに分けて読ませる。境目は全体の設定（token_split_threshold、既定 -13。none ならどのセリフにも当たらない）。v4 Small 系（modernbert-ja のトークナイザ）のモデルにだけ当たる"
+     },
+     "irodori_length_check": {
+      "type": "string",
+      "enum": [
+       "on",
+       "off"
+      ],
+      "default": "on",
+      "description": "長さの測り直し（セリフごと）。on なら、時間予測が長すぎたとき（末尾の余計な発話・ループの原因）に、1 回目の合成の注意から読み終えた位置を測って短く作り直す。PyTorch の CUDA / CPU で、v4.1 Small 系の RF モデルのときだけ効く（TensorRT・MeanFlow・Large では何もしない）。音声長（irodori_seconds）を指定したときも何もしない"
+     },
+     "irodori_secondary_speaker_style_id": {
+      "type": "integer",
+      "nullable": true,
+      "deprecated": true,
+      "description": "旧形式。irodori_additional_speakers を使う"
+     },
+     "irodori_secondary_speaker_strength": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "deprecated": true
+     }
+    }
+   },
+   "HTTPValidationError": {
+    "type": "object",
+    "properties": {
+     "detail": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string"
+        },
+        "loc": {
+         "type": "array",
+         "items": {}
+        },
+        "msg": {
+         "type": "string"
+        },
+        "input": {}
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}
