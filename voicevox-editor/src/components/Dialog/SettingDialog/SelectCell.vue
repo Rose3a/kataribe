@@ -22,6 +22,7 @@
           :key="option.value"
           :value="option.value"
           :label="option.label"
+          :disabled="option.disabled"
         />
       </BaseSelect>
     </div>
@@ -38,7 +39,7 @@ defineProps<{
   title: string;
   description: string;
   disable?: boolean;
-  options: { label: string; value: string }[];
+  options: { label: string; value: string; disabled?: boolean }[];
 }>();
 
 const model = defineModel<string>();

@@ -5,8 +5,10 @@
  * セッショントークンを要求するので、取得・保持・エンジン再起動時の取り直し・
  * タイムアウトをここに集めてある。
  */
+import { IRODORI_ALL_FEATURES, irodoriBackendInfo } from "@/domain/irodori";
 import type {
   AsrTimelineResponse,
+  IrodoriBackendInfo,
   IrodoriSession,
   IrodoriSettings,
   IrodoriSpeakerTrainOptions,
@@ -95,6 +97,35 @@ async function readStatus(response: Response): Promise<IrodoriStatus> {
     );
   }
   return (await response.json()) as IrodoriStatus;
+}
+
+/**
+ * /irodori/backend からエンジンの種類と機能を取って irodoriBackendInfo に反映する。
+ * 古いエンジン（API なし・404）や通信失敗は、全部の機能が使えるものとして扱う。
+ */
+export async function refreshIrodoriBackend(endpoint: string): Promise<void> {
+  let info: IrodoriBackendInfo = {
+    backend: "python",
+    version: "",
+    features: { ...IRODORI_ALL_FEATURES },
+  };
+  try {
+    const response = await irodoriRequest(endpoint, "/irodori/backend", {
+      timeoutMs: SESSION_TIMEOUT_MS,
+    });
+    if (response.ok) {
+      const body = (await response.json()) as Partial<IrodoriBackendInfo>;
+      info = {
+        backend: body.backend === "rust" ? "rust" : "python",
+        version: typeof body.version === "string" ? body.version : "",
+        // 書かれていない機能は使えるものとして扱う
+        features: { ...IRODORI_ALL_FEATURES, ...body.features },
+      };
+    }
+  } catch {
+    // 通信できないときも全部使えるまま
+  }
+  irodoriBackendInfo.value = info;
 }
 
 /** /irodori/settings から現在の状態を取る。 */

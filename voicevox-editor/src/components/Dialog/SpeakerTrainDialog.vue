@@ -28,8 +28,11 @@
         <QPage>
           <div class="container">
             <BaseScrollArea>
+              <div v-if="!speakerTrainAvailable" class="train-card">
+                {{ IRODORI_FEATURE_UNAVAILABLE_REASON }}
+              </div>
               <div
-                v-for="engine in engines"
+                v-for="engine in speakerTrainAvailable ? engines : []"
                 :key="engine.engineId"
                 class="train-card"
               >
@@ -56,12 +59,19 @@ import { computed, ref, watch } from "vue";
 import BaseScrollArea from "@/components/Base/BaseScrollArea.vue";
 import IrodoriSpeakerTraining from "@/components/Talk/IrodoriSpeakerTraining.vue";
 import { createEngineUrl } from "@/domain/url";
+import {
+  IRODORI_FEATURE_UNAVAILABLE_REASON,
+  irodoriBackendInfo,
+} from "@/domain/irodori";
 import { fetchIrodoriStatusQuietly } from "@/helpers/irodoriEngine";
 import { useStore } from "@/store";
 import type { EngineId } from "@/type/preload";
 
 const dialogOpened = defineModel<boolean>("dialogOpened");
 const store = useStore();
+const speakerTrainAvailable = computed(
+  () => irodoriBackendInfo.value.features.speaker_train,
+);
 
 const engines = computed(() =>
   store.state.engineIds.map((engineId) => {

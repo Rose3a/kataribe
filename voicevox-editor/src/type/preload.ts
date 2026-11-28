@@ -13,6 +13,16 @@ export const UrlString = (url: string): UrlString => urlStringSchema.parse(url);
 
 export const engineIdSchema = z.string().brand<"EngineId">();
 export type EngineId = z.infer<typeof engineIdSchema>;
+
+/** 使うエンジンの種類。Python は安定版、Rust は Nightly 版。 */
+export type EngineBackend = "python" | "rust";
+
+export type EngineBackendInfo = {
+  /** 保存されている選択。 */
+  backend: EngineBackend;
+  /** Rust 版（exe と plans）が置かれているか。 */
+  rustAvailable: boolean;
+};
 export const EngineId = (id: string): EngineId => engineIdSchema.parse(id);
 
 export const speakerIdSchema = z.string().brand<"SpeakerId">();
@@ -113,6 +123,10 @@ export interface Sandbox {
   restartEngine(engineId: EngineId): Promise<void>;
   openEngineDirectory(engineId: EngineId): void;
   hotkeySettings(newData?: HotkeySettingType): Promise<HotkeySettingType[]>;
+  /** 使うエンジン（Python 版 / Rust 版）の選択と、Rust 版が置かれているか。 */
+  getEngineBackend(): Promise<EngineBackendInfo>;
+  /** 選択を保存する（反映にはエンジンの再起動が要る）。 */
+  setEngineBackend(backend: EngineBackend): Promise<void>;
   checkFileExists(file: string): Promise<boolean>;
   changePinWindow(): void;
   getDefaultToolbarSetting(): Promise<ToolbarSettingType>;

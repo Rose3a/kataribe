@@ -7,6 +7,7 @@
  * 失敗（ASR モデルの取得中など）は覚えず、次の再生でもう一度取りに行く。
  */
 import { fetchAsrTimeline } from "@/helpers/irodoriEngine";
+import { irodoriBackendInfo } from "@/domain/irodori";
 import type { AsrTimelineResponse } from "@/domain/irodori";
 import { createEngineUrl } from "@/domain/url";
 import type { EngineId, EngineInfo } from "@/type/preload";
@@ -21,6 +22,8 @@ export function getAsrTimelineCached(
   text: string,
   audio: Blob,
 ): Promise<AsrTimelineResponse | null> {
+  // ASR のタイムラインを持たないエンジン（Rust 版）では、取りに行かず「なし」にする
+  if (!irodoriBackendInfo.value.features.timeline) return Promise.resolve(null);
   let byText = timelines.get(audio);
   if (byText == undefined) {
     byText = new Map();

@@ -184,6 +184,14 @@ const api: Sandbox = {
     return ipcRendererInvokeProxy.OPEN_ENGINE_DIRECTORY({ engineId });
   },
 
+  getEngineBackend: () => {
+    return ipcRendererInvokeProxy.GET_ENGINE_BACKEND();
+  },
+
+  setEngineBackend: (backend) => {
+    return ipcRendererInvokeProxy.SET_ENGINE_BACKEND({ backend });
+  },
+
   checkFileExists: (file) => {
     return ipcRendererInvokeProxy.CHECK_FILE_EXISTS({ file });
   },

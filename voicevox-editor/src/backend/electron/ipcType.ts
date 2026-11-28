@@ -1,5 +1,7 @@
 import type {
   ConfigType,
+  EngineBackend,
+  EngineBackendInfo,
   EngineDirValidationResult,
   EngineId,
   EngineInfo,
@@ -147,6 +149,16 @@ export type IpcIHData = {
 
   OPEN_ENGINE_DIRECTORY: {
     args: [obj: { engineId: EngineId }];
+    return: void;
+  };
+
+  GET_ENGINE_BACKEND: {
+    args: [];
+    return: EngineBackendInfo;
+  };
+
+  SET_ENGINE_BACKEND: {
+    args: [obj: { backend: EngineBackend }];
     return: void;
   };
 

@@ -1404,6 +1404,12 @@ class EditorAdapter:
 class EditorHandler(Handler):
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/irodori/backend":
+            if not self._authorized():
+                return self._json(403, {"detail": "invalid local origin/session"})
+            # エディタが UI を出し分けるための、エンジン種別と機能の約束。
+            return self._json(200, {"backend": "python", "version": "python", "features": {
+                "speaker_train": True, "timeline": True, "model_storage": True, "model_switch": True}})
         if path == "/irodori/mix/speakers":
             if not self._authorized():
                 return self._json(403, {"detail": "invalid local origin/session"})

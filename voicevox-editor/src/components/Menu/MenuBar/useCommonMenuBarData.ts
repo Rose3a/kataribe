@@ -4,10 +4,17 @@ import type { MaybeComputedMenuBarContent } from "./menuBarData";
 import { ensureNotNullish } from "@/type/utility";
 import { useHotkeyManager, type HotkeyAction } from "@/plugins/hotkeyPlugin";
 import type { Store } from "@/store";
+import {
+  IRODORI_FEATURE_UNAVAILABLE_REASON,
+  irodoriBackendInfo,
+} from "@/domain/irodori";
 import { isProduction } from "@/helpers/platform";
 
 export const useCommonMenuBarData = (store: Store) => {
   const uiLocked = computed(() => store.getters.UI_LOCKED);
+  const speakerTrainAvailable = computed(
+    () => irodoriBackendInfo.value.features.speaker_train,
+  );
 
   const editor = computed(() => store.state.openedEditor);
   const canUndo = computed(
@@ -359,7 +366,10 @@ export const useCommonMenuBarData = (store: Store) => {
         },
         {
           type: "button",
-          label: "話者学習（音声から話者を作る）",
+          label: speakerTrainAvailable.value
+            ? "話者学習（音声から話者を作る）"
+            : `話者学習（${IRODORI_FEATURE_UNAVAILABLE_REASON}）`,
+          disabled: !speakerTrainAvailable.value,
           onClick() {
             void store.actions.SET_DIALOG_OPEN({
               isSpeakerTrainDialogOpen: true,

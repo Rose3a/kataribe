@@ -160,6 +160,16 @@ export const api: Sandbox = {
     }
     return this.getSetting("hotkeySettings");
   },
+  getEngineBackend() {
+    // ブラウザ版のエンジンは bat が起動する。選択は engine-backend.json を直接書き換える。
+    return Promise.resolve({
+      backend: "python" as const,
+      rustAvailable: false,
+    });
+  },
+  setEngineBackend() {
+    throw new Error(`Not supported on Browser version: setEngineBackend`);
+  },
   checkFileExists(file: string) {
     return checkFileExistsImpl(file);
   },

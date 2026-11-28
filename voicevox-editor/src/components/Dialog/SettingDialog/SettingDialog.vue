@@ -54,13 +54,27 @@
                 <SelectCell
                   v-model="lipSyncTimelineComputed"
                   title="口パクのタイムライン"
-                  description="推定はセリフの文字数から発話時刻を割り振ります（ASR不要・即時）。ASRは生成した音声から実際の発話時刻を測るので、間の取り方や伸ばしまで口が追従します（エンジン側にASRモデルが必要・再生する音声を使います）。"
+                  :description="
+                    lipSyncTimelineDescription +
+                    '推定はセリフの文字数から発話時刻を割り振ります（ASR不要・即時）。ASRは生成した音声から実際の発話時刻を測るので、間の取り方や伸ばしまで口が追従します（エンジン側にASRモデルが必要・再生する音声を使います）。'
+                  "
                   :disable="lipSyncModeComputed === 'off'"
                   :options="lipSyncTimelineOptions"
                 />
                 <BaseRowCard
                   title="母音パーツの置き方"
                   description="話者フォルダに『&lt;名前&gt;_mouth_a.png』〜『_mouth_o.png』と『&lt;名前&gt;_mouth_n.png』を置くと、母音モードで個別の口に切り替わります。無い場合は『&lt;名前&gt;_open.png』を使います。"
+                />
+              </div>
+              <!-- エンジンの種類 -->
+              <div class="setting-card">
+                <h5 class="headline">エンジン</h5>
+                <SelectCell
+                  v-model="engineBackendComputed"
+                  title="使うエンジン"
+                  :description="engineBackendDescription"
+                  :disable="engineBackendBusy"
+                  :options="engineBackendOptions"
                 />
               </div>
               <!-- Irodori runtime card -->
@@ -531,13 +545,79 @@ import type {
   ActivePointScrollMode,
   RootMiscSettingType,
   EditorFontType,
+  EngineBackend,
 } from "@/type/preload";
 import { createLogger } from "@/helpers/log";
+import {
+  hideAllLoadingScreen,
+  showAlertDialog,
+  showLoadingScreen,
+} from "@/components/Dialog/Dialog";
+import {
+  IRODORI_FEATURE_UNAVAILABLE_REASON,
+  irodoriBackendInfo,
+} from "@/domain/irodori";
 import { useRootMiscSetting } from "@/composables/useRootMiscSetting";
 import { isProduction } from "@/helpers/platform";
 import { ExhaustiveError } from "@/type/utility";
 
 const dialogOpened = defineModel<boolean>("dialogOpened");
+
+// 使うエンジン（Python 版 / Rust 版）。選択はファイルに保存され、エンジンの再起動で反映される。
+const engineBackend = ref<EngineBackend>("python");
+const rustAvailable = ref(false);
+const engineBackendBusy = ref(false);
+const loadEngineBackend = async () => {
+  try {
+    const info = await window.backend.getEngineBackend();
+    engineBackend.value = info.backend;
+    rustAvailable.value = info.rustAvailable;
+  } catch (e) {
+    warn(`Failed to read the engine backend: ${String(e)}`);
+  }
+};
+void loadEngineBackend();
+const engineBackendOptions = computed(() => [
+  { label: "Python（安定版）", value: "python" },
+  {
+    label: rustAvailable.value
+      ? "Rust（Nightly 版）"
+      : "Rust（Nightly 版・未インストール）",
+    value: "rust",
+    disabled: !rustAvailable.value,
+  },
+]);
+const engineBackendDescription = computed(
+  () =>
+    "Rust（Nightly 版）は開発中の高速なエンジンです。話者学習・ASR タイムラインなど使えない機能があります。切り替えるとエンジンを再起動します。" +
+    (rustAvailable.value ? "" : "Rust 版はまだインストールされていません。"),
+);
+const engineBackendComputed = computed({
+  get: () => engineBackend.value,
+  set: (value: string) => {
+    void changeEngineBackend(value as EngineBackend);
+  },
+});
+const changeEngineBackend = async (value: EngineBackend) => {
+  if (value === engineBackend.value || engineBackendBusy.value) return;
+  engineBackendBusy.value = true;
+  showLoadingScreen({ message: "エンジンを切り替え中です" });
+  try {
+    await window.backend.setEngineBackend(value);
+    engineBackend.value = value;
+    await store.actions.RESTART_ENGINES({ engineIds: store.state.engineIds });
+  } catch (e) {
+    warn(`Failed to change the engine backend: ${String(e)}`);
+    await showAlertDialog({
+      title: "エンジンを切り替えられませんでした",
+      message: String(e),
+    });
+  } finally {
+    hideAllLoadingScreen();
+    engineBackendBusy.value = false;
+    await loadEngineBackend();
+  }
+};
 
 const store = useStore();
 const { warn } = createLogger("SettingDialog");
@@ -726,12 +806,27 @@ const [lipSyncTimeline, setLipSyncTimeline] = useRootMiscSetting(
   store,
   "lipSyncTimeline",
 );
-const lipSyncTimelineOptions = [
+const timelineAvailable = computed(
+  () => irodoriBackendInfo.value.features.timeline,
+);
+const lipSyncTimelineOptions = computed(() => [
   { label: "推定（文字数から）", value: "mora" },
-  { label: "ASR（発話時刻から）", value: "asr" },
-];
+  {
+    label: timelineAvailable.value
+      ? "ASR（発話時刻から）"
+      : "ASR（Rust 版エンジンでは使えません）",
+    value: "asr",
+    disabled: !timelineAvailable.value,
+  },
+]);
+const lipSyncTimelineDescription = computed(() =>
+  timelineAvailable.value
+    ? ""
+    : `ASR は${IRODORI_FEATURE_UNAVAILABLE_REASON}。`,
+);
 const lipSyncTimelineComputed = computed({
-  get: () => lipSyncTimeline.value,
+  // 使えないエンジンでは、保存されている値が asr でも推定として扱う
+  get: () => (timelineAvailable.value ? lipSyncTimeline.value : "mora"),
   set: (value: string) => setLipSyncTimeline(value as "mora" | "asr"),
 });
 const lipSyncModeComputed = computed({

@@ -20,16 +20,16 @@
         dense
         label="モデル（ファイル名 または Hugging Face repo_id）"
         :options="modelOptions"
-        emit-value
-        map-options
-        use-input
-        fill-input
-        hide-selected
-        new-value-mode="add-unique"
+        emitValue
+        mapOptions
+        useInput
+        fillInput
+        hideSelected
+        newValueMode="add-unique"
         hint="一覧から選択（models フォルダのモデルも出ます）、または .safetensors かモデルフォルダの絶対パスを入力"
         :disable="locked"
         class="q-mb-sm"
-        @new-value="setCustomModel"
+        @newValue="setCustomModel"
       >
         <template #option="scope">
           <QItemLabel
@@ -184,9 +184,9 @@
         に載せ、使っていない VRAM をすぐ返します。TensorRT では、30
         秒使わないとエンジンも解放します（次の最初の1行だけ約1秒遅れます）。v4.1
         Small 系・RTX 3060 では、生成を続けたときの VRAM が TensorRT で 4.4GB →
-        約1.4GB（解放後は約0.3GB）、CUDA で 5.2GB →
-        約1.6GB になり、生成は1行あたり 0.05〜0.2 秒遅くなります。TensorRT
-        では CUDA Graph
+        約1.4GB（解放後は約0.3GB）、CUDA で 5.2GB → 約1.6GB
+        になり、生成は1行あたり 0.05〜0.2 秒遅くなります。TensorRT では CUDA
+        Graph
         も使いません。音声は変わらないか、聞き分けられない程度の差です。「設定を適用」でエンジンを読み込み直します。{{
           lowVramNote
         }}
@@ -240,7 +240,12 @@
       </div>
       <QExpansionItem
         v-model="storageOpen"
-        label="モデル・キャッシュの容量（確認 / 削除）"
+        :label="
+          storageAvailable
+            ? 'モデル・キャッシュの容量（確認 / 削除）'
+            : `モデル・キャッシュの容量（${IRODORI_FEATURE_UNAVAILABLE_REASON}）`
+        "
+        :disable="!storageAvailable"
         dense
         class="q-mt-sm"
       >
@@ -259,12 +264,18 @@
           noCaps
           icon="school"
           label="話者学習（音声から話者を作る）を開く"
-          :disable="locked"
+          :disable="locked || !speakerTrainAvailable"
           @click="openSpeakerTrain"
-        />
-        <span class="text-caption q-ml-sm"
-          >メニューの「設定」からも開けます。</span
         >
+          <QTooltip v-if="!speakerTrainAvailable">{{
+            IRODORI_FEATURE_UNAVAILABLE_REASON
+          }}</QTooltip>
+        </QBtn>
+        <span class="text-caption q-ml-sm">{{
+          speakerTrainAvailable
+            ? "メニューの「設定」からも開けます。"
+            : IRODORI_FEATURE_UNAVAILABLE_REASON
+        }}</span>
       </div>
       <QExpansionItem
         label="モデル・話者の追加 / セットアップ"
@@ -320,6 +331,8 @@ import { clearAudioCache, setAudioCacheLimitMb } from "@/store/audioGenerate";
 import {
   IRODORI_BLOCKWISE_BACKENDS,
   IRODORI_DEFAULT_AUDIO_CACHE_MB,
+  IRODORI_FEATURE_UNAVAILABLE_REASON,
+  irodoriBackendInfo,
   IRODORI_DEFAULT_STEPS,
   IRODORI_DEFAULT_TOKEN_SPLIT_THRESHOLD,
   IRODORI_MAX_STEPS,
@@ -582,6 +595,12 @@ const tokenSplitNote = computed(() => {
 const modelFolder = ref("");
 // 開いたときだけ一覧を取る（フォルダサイズの集計に数秒かかる）。
 const storageOpen = ref(false);
+const speakerTrainAvailable = computed(
+  () => irodoriBackendInfo.value.features.speaker_train,
+);
+const storageAvailable = computed(
+  () => irodoriBackendInfo.value.features.model_storage,
+);
 // 話者学習は専用の画面（SpeakerTrainDialog）で行う
 function openSpeakerTrain() {
   void store.actions.SET_DIALOG_OPEN({

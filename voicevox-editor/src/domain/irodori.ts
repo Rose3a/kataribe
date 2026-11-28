@@ -88,6 +88,42 @@ export function irodoriBlockwiseFromStatus(status: IrodoriStatus): boolean {
   );
 }
 
+/** エンジンが持つ機能（/irodori/backend の features）。 */
+export type IrodoriEngineFeatures = {
+  speaker_train: boolean;
+  timeline: boolean;
+  model_storage: boolean;
+  model_switch: boolean;
+};
+
+export type IrodoriBackendInfo = {
+  backend: "python" | "rust";
+  version: string;
+  features: IrodoriEngineFeatures;
+};
+
+/** /irodori/backend が無い古いエンジンは、全部使えるものとして扱う。 */
+export const IRODORI_ALL_FEATURES: IrodoriEngineFeatures = {
+  speaker_train: true,
+  timeline: true,
+  model_storage: true,
+  model_switch: true,
+};
+
+/**
+ * 接続中のエンジンの種類と機能。エンジンが READY になるたびに更新する（refreshIrodoriBackend）。
+ * UI はこれを見て、使えない機能を無効にする。
+ */
+export const irodoriBackendInfo = ref<IrodoriBackendInfo>({
+  backend: "python",
+  version: "",
+  features: { ...IRODORI_ALL_FEATURES },
+});
+
+/** Rust 版で使えない機能に付ける理由。 */
+export const IRODORI_FEATURE_UNAVAILABLE_REASON =
+  "Rust 版エンジンでは使えません。設定で Python 版に切り替えてください";
+
 /** 生成済み音声をメモリに持っておく量の既定（MB）。エンジンの DEFAULT_AUDIO_CACHE_MB と同じ。 */
 export const IRODORI_DEFAULT_AUDIO_CACHE_MB = 25;
 

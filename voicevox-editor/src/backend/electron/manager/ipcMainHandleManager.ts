@@ -3,6 +3,11 @@ import path from "node:path";
 import { app, BrowserWindow, nativeTheme, shell } from "electron";
 import { hasSupportedGpu } from "../device";
 import { getConfigManager } from "../electronConfig";
+import {
+  getEngineBackendInfo,
+  kataribeHome,
+  writeEngineBackend,
+} from "../engineBackend";
 import { getEngineAndVvppController } from "../engineAndVvppController";
 import { writeFileSafely } from "../fileHelper";
 import { type IpcMainHandle, registerIpcMainHandle } from "../ipc";
@@ -301,6 +306,14 @@ class IpcMainHandleManager {
       ON_VUEX_READY: () => {
         const windowManager = getMainWindowManager();
         windowManager.show();
+      },
+
+      GET_ENGINE_BACKEND: () => {
+        return getEngineBackendInfo(kataribeHome(appDirPath));
+      },
+
+      SET_ENGINE_BACKEND: (_, { backend }) => {
+        writeEngineBackend(kataribeHome(appDirPath), backend);
       },
 
       CHECK_FILE_EXISTS: (_, { file }) => {

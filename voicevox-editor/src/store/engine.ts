@@ -2,6 +2,8 @@ import type { EngineState, EngineStoreState, EngineStoreTypes } from "./type";
 import { createUILockAction } from "./ui";
 import { createPartialStore } from "./vuex";
 import { createLogger } from "@/helpers/log";
+import { engineEndpoint } from "@/helpers/asrTimelineCache";
+import { refreshIrodoriBackend } from "@/helpers/irodoriEngine";
 import type { EngineManifest } from "@/openapi";
 import type { EngineId, EngineInfo } from "@/type/preload";
 
@@ -255,6 +257,9 @@ export const engineStore = createPartialStore<EngineStoreTypes>({
           if (state.engineStates[engineId] === "STARTING") {
             await actions.START_WAITING_ENGINE({ engineId });
             await actions.FETCH_AND_SET_ENGINE_MANIFEST({ engineId });
+            // エンジンの種類と機能（Rust 版では話者学習などが使えない）を読む
+            const endpoint = engineEndpoint(state, engineId);
+            if (endpoint != undefined) await refreshIrodoriBackend(endpoint);
             await actions.FETCH_AND_SET_ENGINE_SUPPORTED_DEVICES({
               engineId,
             });
