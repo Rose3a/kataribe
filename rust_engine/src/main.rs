@@ -91,11 +91,79 @@ fn default_dit() -> PathBuf {
     kataribe_home().join(r".cache\trt\638b83788e4bc84becf6f8cefafc2c809346af10f487a7ff1660d54b5c1e9a63\fallback_adaln.plan")
 }
 
-fn default_codec() -> PathBuf {
+/// `<box>\.local\rust-engine`: where the engine's own exe, plans, trt and tokenizer live.
+pub fn rust_dir() -> PathBuf {
+    kataribe_home().join(r".local\rust-engine")
+}
+
+/// The codec decoder plan, first existing of: KATARIBE_CODEC_PLAN, `<plans>\codec_decoder.plan`,
+/// `<box>\.local\rust-engine\plans\codec_decoder.plan`, the Python engine's cache (`.cache\trt-codec\*\codec_fp16.plan`,
+/// a fallback only). When none exists the first candidate is returned (the server then builds it from the ONNX).
+pub fn codec_search(plans: Option<&std::path::Path>) -> PathBuf {
     if let Some(p) = std::env::var_os("KATARIBE_CODEC_PLAN") {
         return PathBuf::from(p);
     }
-    kataribe_home().join(r".cache\trt-codec\88dbebc75e11f9c0ba1baa01f9f1f6d0a62fc22389c412d32de6ade46993bbe7\codec_fp16.plan")
+    let mut c: Vec<PathBuf> = Vec::new();
+    if let Some(p) = plans {
+        c.push(p.join("codec_decoder.plan"));
+    }
+    c.push(rust_dir().join("plans").join("codec_decoder.plan"));
+    if let Some(found) = c.iter().find(|p| p.exists()) {
+        return found.clone();
+    }
+    let cache = std::env::var_os("KATARIBE_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| kataribe_home().join(".cache")).join("trt-codec");
+    if let Ok(rd) = std::fs::read_dir(cache) {
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("codec_fp16.plan")).filter(|p| p.exists()).collect();
+        dirs.sort();
+        if let Some(p) = dirs.pop() {
+            return p;
+        }
+    }
+    c.swap_remove(0)
+}
+
+fn default_codec() -> PathBuf {
+    codec_search(None)
+}
+
+/// The text tokenizer (tokenizer.json). First existing of: KATARIBE_TOKENIZER, `<plans>\tokenizer`,
+/// `<plans>\models\<id>\tokenizer`, `<box>\.local\rust-engine\tokenizer`, `tokenizer` next to the exe, then the
+/// Hugging Face cache (the pinned snapshot first, else any snapshot of the model). A folder counts when it holds
+/// tokenizer.json directly or in a `tokenizer` subfolder (what snapshot_download(local_dir=...) writes).
+pub fn tokenizer_search(plans: &std::path::Path) -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("KATARIBE_TOKENIZER") {
+        return Ok(PathBuf::from(p));
+    }
+    let mut dirs: Vec<PathBuf> = vec![plans.join("tokenizer")];
+    if let Ok(rd) = std::fs::read_dir(plans.join("models")) {
+        let mut ids: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        ids.sort();
+        dirs.extend(ids.into_iter().map(|p| p.join("tokenizer")));
+    }
+    dirs.push(rust_dir().join("tokenizer"));
+    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        dirs.push(d.join("tokenizer"));
+    }
+    let hf = std::env::var_os("IRODORI_HF_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        std::env::var_os("KATARIBE_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| kataribe_home().join(".cache")).join("huggingface")
+    });
+    let snaps = hf.join("hub").join("models--rose3--Irodori-TTS-v4.1-Small-Blockwise").join("snapshots");
+    dirs.push(snaps.join("4bf7635c28a4f0da34e011e0ef8990a748904304"));
+    if let Ok(rd) = std::fs::read_dir(&snaps) {
+        let mut others: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        others.sort();
+        dirs.extend(others);
+    }
+    let mut tried = Vec::new();
+    for d in &dirs {
+        for f in [d.join("tokenizer.json"), d.join("tokenizer").join("tokenizer.json")] {
+            if f.is_file() {
+                return Ok(f);
+            }
+        }
+        tried.push(d.display().to_string());
+    }
+    anyhow::bail!("トークナイザー（tokenizer.json）が見つかりません。次のどれかに置いてください（Hugging Face の rose3/Irodori-TTS-v4.1-Small-Blockwise の tokenizer/）：{}", tried.join(" / "))
 }
 
 /// The DiT / codec model for `models` (a plans dir, or an ONNX dir with an ONNX Runtime backend).
@@ -236,10 +304,12 @@ fn main() -> Result<()> {
         Some("serve") => {
             // kataribe-rs serve [plans_dir] [port]: the editor's engine API (VOICEVOX-compatible + /irodori/*)
             let box_dir = kataribe_home();
-            let plans = args.get(2).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("plans"));
+            let plans = args.get(2).map(PathBuf::from).unwrap_or_else(|| {
+                let own = rust_dir().join("plans");
+                if own.is_dir() { own } else { PathBuf::from("plans") }
+            });
             let port = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(50125);
-            let tokenizer_json = std::env::var_os("KATARIBE_TOKENIZER").map(PathBuf::from).unwrap_or_else(|| box_dir.join(
-                r".cache\huggingface\hub\models--rose3--Irodori-TTS-v4.1-Small-Blockwise\snapshots\4bf7635c28a4f0da34e011e0ef8990a748904304\tokenizer\tokenizer.json"));
+            let tokenizer_json = tokenizer_search(&plans)?;
             server::run(server::ServerConfig {
                 host: std::env::var("KATARIBE_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
                 port,

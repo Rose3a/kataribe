@@ -402,7 +402,12 @@ impl App {
         let catalog = Catalog::scan(&speaker_dirs(&cfg.box_dir), &cfg.box_dir.join(r"speakers\thumbnails\default-speaker.png"), 768)?;
         // KATARIBE_SETTINGS: tests use their own settings file
         let settings_path = std::env::var_os("KATARIBE_SETTINGS").map(PathBuf::from)
-            .unwrap_or_else(|| cfg.box_dir.join("work").join("rust_engine").join("rust-settings.json"));
+            .unwrap_or_else(|| {
+                // the dev checkout keeps it in work/rust_engine; an installed engine keeps it next to its exe's folder
+                let dev = cfg.box_dir.join("work").join("rust_engine").join("rust-settings.json");
+                let own = crate::rust_dir();
+                if !dev.exists() && own.is_dir() { own.join("rust-settings.json") } else { dev }
+            });
         let mut settings = default_settings();
         // first run: carry over the Python editor's settings (seed, split, steps ...); later runs keep our own file
         let source = if settings_path.exists() { settings_path.clone() } else { cfg.box_dir.join(r"irodori-tts\editor-settings.json") };
@@ -441,6 +446,8 @@ impl App {
         } else {
             cfg.codec.clone()
         };
+        // no codec plan yet (a fresh install without the Python engine's cache): build it from its ONNX once
+        let codec = if crate::backend::current().is_ort() { codec } else { crate::build::ensure_codec(&cfg.plans, &codec)? };
         Ok(Arc::new(App {
             cfg,
             token: random_token(),
@@ -1476,6 +1483,9 @@ impl App {
             self.engine.clear_poison();
             e.into_inner()
         });
+        if let Some(dir) = self.settings_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let tmp = self.settings_path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
         std::fs::rename(&tmp, &self.settings_path)?;

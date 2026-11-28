@@ -49,6 +49,7 @@ kataribe の音声合成エンジン（Python の `irodori-tts/wrapper/editor_en
 - **配布の形**：ONNX を作る部分（`tools/export_*.py`）は開発側で torch が要る。利用者の PC では `build-plans` で ONNX から plan を作る。
   TensorRT の DLL は `kataribe-rs fetch-trt <フォルダ>` で NVIDIA のパッケージ置き場から必要な分だけ取得（約 550 MB の通信、展開後 約 830 MB）。
   DLL の探し順：`KATARIBE_NVINFER` → Python 版の venv の `tensorrt_libs`（共有）→ `<kataribe>\.localust-engine	rt` → exe の隣の `trt`。`kataribe-rs version` は `{"version":…,"trt":…}` を出す。
+- **Python 版の部品なしで動かすとき**：音声デコーダは `<plans>\codec_decoder.plan`（無ければ同じ場所の `codec_decoder.onnx` から初回起動時に作る。`kataribe-rs build-plans <plans> <plans> codec_decoder` で先に作ってもよい。Python 版の `.cache	rt-codec` は最後の代わり）。トークナイザーは `<plans>	okenizer` → `<plans>\models\<id>	okenizer` → `<box>\.localust-engine	okenizer` → exe 隣の `tokenizer` → HF キャッシュの順（`tokenizer.json` が直下か `tokenizer\` の下にあればよい）。MeCab は `<box>\.localenv` の fugashi・unidic-lite、辞書データは `<box>\irodori-tts\wrapper\data` を読む。
 - **設定**：Python 版の設定（`irodori-tts/editor-settings.json`）は初回だけ写す。その後は別々（`work/rust_engine/rust-settings.json`）。
 
 ## 含めていないもの

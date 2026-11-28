@@ -79,3 +79,24 @@ pub fn run(onnx_dir: &Path, out_dir: &Path, only: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
+
+/// The codec decoder plan for the server: `codec` when it exists, else built once from `codec_decoder.onnx`
+/// (next to the plans, or in the engine's own plans folder) into `<plans>/codec_decoder.plan`.
+/// Without either, say what is missing instead of failing later with a file error.
+pub fn ensure_codec(plans: &Path, codec: &Path) -> Result<std::path::PathBuf> {
+    if codec.exists() {
+        return Ok(codec.to_path_buf());
+    }
+    let onnx_dir = [plans.to_path_buf(), crate::rust_dir().join("plans")].into_iter()
+        .find(|d| d.join("codec_decoder.onnx").exists());
+    let Some(onnx_dir) = onnx_dir else {
+        anyhow::bail!("音声デコーダの plan（codec_decoder.plan）がありません。{} に codec_decoder.plan を置くか、作る材料の codec_decoder.onnx を置いてください（起動時に plan を作ります）。Python 版の .cache/trt-codec 内の codec_fp16.plan があればそれも使えます", plans.display());
+    };
+    eprintln!("[rust-engine] codec_decoder.plan がないため、codec_decoder.onnx から作ります（初回だけ、数十秒〜数分）");
+    let out = plans.join("codec_decoder.plan");
+    run(&onnx_dir, plans, Some("codec_decoder"))?;
+    if !out.exists() {
+        anyhow::bail!("codec_decoder.plan を作れませんでした");
+    }
+    Ok(out)
+}
