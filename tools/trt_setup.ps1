@@ -1,5 +1,6 @@
 param([switch]$Force)
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'components-lib.ps1')
 $box = Split-Path $PSScriptRoot -Parent
 $state = Join-Path $box '.local\setup.json'
 $python = Join-Path $box '.local\venv\Scripts\python.exe'
@@ -30,6 +31,8 @@ try {
   if (!(Test-Path -LiteralPath $uv -PathType Leaf)) {
     throw 'Project-local uv is missing. Run first_setup.bat first.'
   }
+  # TensorRT comes from NVIDIA: ask for agreement to its license first (remembered per version in .local\components.json).
+  if (!(Confirm-TrtLicenseConsole (Join-Path $box '.local'))) { throw 'The NVIDIA TensorRT license was not agreed to. Nothing was downloaded.' }
   Write-Host '[2/4] Installing TensorRT Python package (progress is shown)...' -ForegroundColor Cyan
   & $uv pip install --python $python -r (Join-Path $box 'irodori-tts\requirements-trt.txt')
   if ($LASTEXITCODE -ne 0) { throw "TensorRT install failed ($LASTEXITCODE)." }

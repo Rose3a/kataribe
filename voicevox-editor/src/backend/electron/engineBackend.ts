@@ -3,12 +3,17 @@
  *
  * 選択は `<kataribeフォルダ>\.local\engine-backend.json` に保存する。エンジンを起動する
  * irodori-engine.exe（IrodoriEngineBootstrap.cs）が同じファイルを読んで起動を切り替える。
- * Rust 版が置かれていない（exe か plans が無い）ときは選べない。
+ * Rust 版が導入されていない（exe か plans が無い、導入の途中）ときは選べない。
+ * 導入・削除は components.ts（tools\components.ps1）が行う。
  */
 import fs from "node:fs";
 import path from "node:path";
 
-import type { EngineBackend, EngineBackendInfo } from "@/type/preload";
+import type {
+  EngineBackend,
+  EngineBackendInfo,
+  EngineFallbackNotice,
+} from "@/type/preload";
 
 /** kataribe のフォルダ（エディタのフォルダの 1 つ上）。 */
 export function kataribeHome(appDirPath: string): string {
@@ -39,20 +44,105 @@ export function readEngineBackend(home: string): EngineBackend {
   }
 }
 
-export function getEngineBackendInfo(home: string): EngineBackendInfo {
+/** PyTorch が入っているか（消してあれば Python 版エンジンは動かない）。 */
+export function pytorchPresent(home: string): boolean {
+  return fs.existsSync(
+    path.join(
+      home,
+      ".local",
+      "venv",
+      "Lib",
+      "site-packages",
+      "torch",
+      "__init__.py",
+    ),
+  );
+}
+
+function fallbackFile(home: string): string {
+  return path.join(home, ".local", "engine-fallback.json");
+}
+
+export function readFallbackNotice(
+  home: string,
+): EngineFallbackNotice | undefined {
+  try {
+    const value = JSON.parse(
+      fs.readFileSync(fallbackFile(home), "utf8"),
+    ) as Partial<EngineFallbackNotice>;
+    if (typeof value.reason !== "string") return undefined;
+    return {
+      reason: value.reason,
+      switchedToPython: value.switchedToPython === true,
+      at: typeof value.at === "string" ? value.at : "",
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeFallbackNotice(
+  home: string,
+  notice: EngineFallbackNotice,
+) {
+  const file = fallbackFile(home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(notice), "utf8");
+}
+
+export function clearFallbackNotice(home: string) {
+  fs.rmSync(fallbackFile(home), { force: true });
+}
+
+/** Rust 版が導入済みか。導入の途中（install.partial がある）は未導入として扱う。 */
+export function rustInstalled(home: string): boolean {
   const { exe, plans } = rustEnginePaths(home);
+  return (
+    fs.existsSync(exe) &&
+    fs.existsSync(plans) &&
+    !fs.existsSync(path.join(path.dirname(exe), "install.partial"))
+  );
+}
+
+/**
+ * エンジンが 1 つも導入されていない（初回セットアップは土台だけで、PyTorch も Rust 版も未導入）。
+ * すでに PyTorch が入っている既存の環境は対象外（何も変わらない）。
+ */
+export function needsEngineChoice(home: string): boolean {
+  return !pytorchPresent(home) && !rustInstalled(home);
+}
+
+export function getEngineBackendInfo(home: string): EngineBackendInfo {
   return {
+    needsChoice: needsEngineChoice(home),
     backend: readEngineBackend(home),
-    rustAvailable: fs.existsSync(exe) && fs.existsSync(plans),
+    rustAvailable: rustInstalled(home),
+    pytorchPresent: pytorchPresent(home),
+    fallbackNotice: readFallbackNotice(home),
   };
 }
 
 export function writeEngineBackend(home: string, backend: EngineBackend) {
   if (backend !== "python" && backend !== "rust")
     throw new Error(`unknown engine backend: ${String(backend)}`);
-  if (backend === "rust" && !getEngineBackendInfo(home).rustAvailable)
-    throw new Error("Rust 版エンジンが見つかりません");
+  if (backend === "rust" && !rustInstalled(home))
+    throw new Error("Rust 版エンジンが導入されていません");
   const file = selectionFile(home);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ backend }), "utf8");
+}
+
+/**
+ * Rust 版エンジンが落ちたときの後始末。PyTorch が残っていれば選択を Python に戻して知らせを残す。
+ * 戻したら true（呼び出し側がエンジンを起動し直す）。PyTorch が無ければ選択はそのまま（false）。
+ */
+export function handleRustEngineFailure(home: string, reason: string): boolean {
+  const switchedToPython = pytorchPresent(home);
+  if (switchedToPython) writeEngineBackend(home, "python");
+  writeFallbackNotice(home, {
+    reason,
+    switchedToPython,
+    at: new Date().toISOString(),
+  });
+  return switchedToPython;
 }

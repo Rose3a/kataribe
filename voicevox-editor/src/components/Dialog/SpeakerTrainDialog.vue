@@ -30,6 +30,7 @@
             <BaseScrollArea>
               <div v-if="!speakerTrainAvailable" class="train-card">
                 {{ IRODORI_FEATURE_UNAVAILABLE_REASON }}
+                <div class="q-mt-sm"><SwitchToPythonButton /></div>
               </div>
               <div
                 v-for="engine in speakerTrainAvailable ? engines : []"
@@ -57,6 +58,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import BaseScrollArea from "@/components/Base/BaseScrollArea.vue";
+import SwitchToPythonButton from "@/components/Dialog/EngineFlow/SwitchToPythonButton.vue";
 import IrodoriSpeakerTraining from "@/components/Talk/IrodoriSpeakerTraining.vue";
 import { createEngineUrl } from "@/domain/url";
 import {

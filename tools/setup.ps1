@@ -1,5 +1,6 @@
-param([ValidateSet('auto','cuda','cpu','radeon')][string]$Backend='auto', [switch]$Check, [switch]$Force, [switch]$Quick)
+param([ValidateSet('auto','cuda','cpu','radeon')][string]$Backend='auto', [switch]$Check, [switch]$Force, [switch]$Quick, [switch]$All)
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'components-lib.ps1')
 $box = Split-Path $PSScriptRoot -Parent
 $stateDir = Join-Path $box '.local'
 $python = Join-Path $stateDir 'venv\Scripts\python.exe'
@@ -60,6 +61,9 @@ try {
     if (!$Force -and (Test-Path $stateFile) -and (Test-Path $python) -and (Test-FrontendInstall)) {
         $saved = Get-Content $stateFile -Raw | ConvertFrom-Json
         if ($saved.identity -eq $identity) {
+            # PyTorch was removed from the editor on purpose (Rust engine only): the Python-side checks below
+            # need torch, so leave the environment as it is. Reinstall it from the editor's settings.
+            if (Test-PytorchRemovedOnPurpose $stateDir) { exit 0 }
             # Setups from before the bunsetsu token split option lack fugashi / unidic-lite
             # (irodori-tts\wrapper\bunsetsu.py). Add them without rebuilding; if this fails,
             # only that optional, off-by-default setting stays unavailable.
@@ -99,22 +103,7 @@ try {
     $env:UV_CACHE_DIR = Join-Path $stateDir 'uv-cache'
     $env:HF_HOME = Join-Path $box '.cache\huggingface'
     $env:PYTHONUTF8 = '1'
-    $uvVersion = '0.9.7'
-    if (!(Test-Path -LiteralPath $uv -PathType Leaf)) {
-        Write-Host "[UV] Installing uv $uvVersion into $uvInstallDir..." -ForegroundColor Cyan
-        $env:UV_INSTALL_DIR = $uvInstallDir
-        $env:UV_NO_MODIFY_PATH = '1'
-        $installerUrl = "https://astral.sh/uv/$uvVersion/install.ps1"
-        try {
-            Invoke-Expression (Invoke-RestMethod -Uri $installerUrl -ErrorAction Stop)
-        }
-        catch {
-            throw "Failed to install uv $uvVersion from $installerUrl. Install uv manually from https://docs.astral.sh/uv/ and run setup again. $($_.Exception.Message)"
-        }
-        if (!(Test-Path -LiteralPath $uv -PathType Leaf)) {
-            throw "uv installer completed but $uv was not created."
-        }
-    }
+    $uv = Ensure-Uv $stateDir
     $script:step = 0
     function Run-Uv([string[]]$Arguments) {
         $script:step++
@@ -152,6 +141,8 @@ try {
         Remove-Item -LiteralPath $extractDir -Recurse -Force
         return $nodeDir
     }
+    $hadTorch = Test-Path -LiteralPath (Join-Path $stateDir 'venv\Lib\site-packages\torch\__init__.py')
+    $withPytorch = [bool]($All -or $hadTorch -or $Backend -eq 'radeon')
     # A moved venv has absolute interpreter paths. Preserve it instead of reusing it.
     if (Test-Path (Join-Path $stateDir 'venv')) {
         $target = [IO.Path]::GetFullPath((Join-Path $stateDir 'venv'))
@@ -161,16 +152,15 @@ try {
     if (Test-Path $stateFile) { Remove-Item -LiteralPath $stateFile }
     Run-Uv @('python','install','3.11.9')
     Run-Uv @('venv','--python','3.11.9', (Join-Path $stateDir 'venv'))
-    $index = if ($Backend -eq 'cuda') { 'cu128' } else { 'cpu' }
-    Run-Uv @('pip','install','--python',$python,'torch==2.10.0','torchaudio==2.10.0','torchvision==0.25.0','--index-url',"https://download.pytorch.org/whl/$index")
-    Run-Uv @('pip','install','--python',$python,'-r',(Join-Path $PSScriptRoot 'requirements-app.txt'))
-    # descript-audiotools pins protobuf below 3.20, while modern ONNX needs
-    # protobuf 3.20.2+; install the audio stack first, then the ONNX stack
-    # without asking the resolver to reconcile those incompatible metadata.
-    # ONNX 1.23 needs protobuf 6.31+ and fails to import on protobuf 5, which
-    # --no-deps would not catch; keep it below 1.23 to match the protobuf cap.
-    Run-Uv @('pip','install','--python',$python,'--upgrade','protobuf>=4.25.1,<6','ml_dtypes>=0.5.4','flatbuffers==25.12.19','coloredlogs','packaging','sympy')
-    Run-Uv @('pip','install','--python',$python,'--no-deps','onnx>=1.16,<1.23','onnxruntime>=1.24,<2','onnxscript>=0.2','onnx_ir>=0.1')
+    # A fresh setup installs only the foundation (Python, uv, MeCab, tokenizers ...) that the Rust engine shares.
+    # PyTorch and TensorRT are added from the editor for the engine the user chooses.
+    # Radeon (DirectML) and -All keep the full setup, and so does a box that already had torch.
+    if ($withPytorch) {
+        Install-PytorchPart $python $Backend $PSScriptRoot
+    } else {
+        Write-Host '[FOUNDATION] Installing the shared foundation only (PyTorch is added when the PyTorch engine is chosen)...' -ForegroundColor Cyan
+    }
+    Install-Foundation $python $PSScriptRoot
     if (Test-Path -LiteralPath $prebuiltEditor -PathType Leaf) {
         Write-Host '[EDITOR] Using the bundled Electron editor.' -ForegroundColor Cyan
     } else {
@@ -197,26 +187,25 @@ try {
         $radeonPython = Join-Path $radeonVenv 'Scripts\python.exe'
         Run-Uv @('pip','install','--python',$radeonPython,'torch-directml','onnxruntime-directml','numpy','safetensors','einops')
     }
-    # Install a pinned DACVAE revision: this package comes from a git archive
-    # rather than a release, so a moving branch would silently change the
-    # exported codec. Bump the commit hash deliberately.
-    Run-Uv @('pip','install','--python',$python,'--no-deps','dacvae @ https://github.com/facebookresearch/dacvae/archive/414c20785fc3a28373073ea8ef7a1316eeeaca6e.zip')
-    Run-Uv @('pip','install','--python',$python,'--no-deps',$silentcipherSpec)
-    Write-Host '[MODEL] Downloading Irodori checkpoint from Hugging Face into models\ ...' -ForegroundColor Cyan
-    & $python (Join-Path $PSScriptRoot 'prepare.py') --backend $Backend
-    if ($LASTEXITCODE -ne 0) { throw 'Model preparation / runtime check failed. See logs/first-setup.log.' }
-    if ($Backend -eq 'radeon') {
-        Write-Host '[RADEON] Exporting the model-compatible DACVAE decoder to ONNX...' -ForegroundColor Cyan
-        & $python (Join-Path $PSScriptRoot 'export_radeon_codec.py')
-        if ($LASTEXITCODE -ne 0) { throw 'Radeon ONNX codec export failed. See logs/first-setup.log.' }
+    if ($withPytorch) {
+        Write-Host '[MODEL] Downloading Irodori checkpoint from Hugging Face into models\ ...' -ForegroundColor Cyan
+        & $python (Join-Path $PSScriptRoot 'prepare.py') --backend $Backend
+        if ($LASTEXITCODE -ne 0) { throw 'Model preparation / runtime check failed. See logs/first-setup.log.' }
+        if ($Backend -eq 'radeon') {
+            Write-Host '[RADEON] Exporting the model-compatible DACVAE decoder to ONNX...' -ForegroundColor Cyan
+            & $python (Join-Path $PSScriptRoot 'export_radeon_codec.py')
+            if ($LASTEXITCODE -ne 0) { throw 'Radeon ONNX codec export failed. See logs/first-setup.log.' }
+        }
+        Write-Host '[LICENSES] Collecting installed runtime notices...'
+        $licenseArgs = @((Join-Path $PSScriptRoot 'generate_runtime_licenses.py'))
+        if ($Backend -eq 'radeon') { $licenseArgs += @('--site-packages', (Join-Path $radeonVenv 'Lib\site-packages')) }
+        & $python @licenseArgs
+        if ($LASTEXITCODE -ne 0) { throw 'Runtime license collection failed.' }
     }
-    Write-Host '[LICENSES] Collecting installed runtime notices...'
-    $licenseArgs = @((Join-Path $PSScriptRoot 'generate_runtime_licenses.py'))
-    if ($Backend -eq 'radeon') { $licenseArgs += @('--site-packages', (Join-Path $radeonVenv 'Lib\site-packages')) }
-    & $python @licenseArgs
-    if ($LASTEXITCODE -ne 0) { throw 'Runtime license collection failed.' }
     @{identity=$identity;backend=$Backend;gpu=$gpu;python=$python;completed=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -Encoding UTF8 ($stateFile + '.tmp')
     Move-Item -LiteralPath ($stateFile + '.tmp') -Destination $stateFile -Force
+    # Foundation only: remember that PyTorch is absent on purpose, so the launcher's check leaves it alone.
+    Set-ComponentStateValue $stateDir 'pytorch' @{ removed = (-not $withPytorch) }
     Write-Host 'Setup complete. Starting the editor.'
 } catch {
     Write-Host "SETUP FAILED: $_" -ForegroundColor Red

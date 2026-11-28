@@ -1,4 +1,8 @@
 import type {
+  ComponentActionRequest,
+  ComponentJobResult,
+  ComponentJobState,
+  ComponentsList,
   ConfigType,
   EngineBackend,
   EngineBackendInfo,
@@ -160,6 +164,26 @@ export type IpcIHData = {
   SET_ENGINE_BACKEND: {
     args: [obj: { backend: EngineBackend }];
     return: void;
+  };
+
+  ACK_ENGINE_FALLBACK: {
+    args: [];
+    return: void;
+  };
+
+  LIST_COMPONENTS: {
+    args: [];
+    return: ComponentsList;
+  };
+
+  RUN_COMPONENT_ACTION: {
+    args: [obj: { request: ComponentActionRequest }];
+    return: ComponentJobResult;
+  };
+
+  GET_COMPONENT_JOB: {
+    args: [];
+    return: ComponentJobState;
   };
 
   CHECK_FILE_EXISTS: {

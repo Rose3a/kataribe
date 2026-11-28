@@ -1,0 +1,8 @@
+{
+  "rustReleaseUrl": "",
+  "rustTokenizer": {
+    "repo": "rose3/Irodori-TTS-v4.1-Small-Blockwise",
+    "revision": "4bf7635c28a4f0da34e011e0ef8990a748904304",
+    "patterns": ["tokenizer/*"]
+  }
+}

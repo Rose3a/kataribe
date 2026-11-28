@@ -1,5 +1,6 @@
 import type { Plugin } from "vue";
 import { debounce } from "quasar";
+import { handleEngineFallback } from "@/components/Dialog/EngineFlow/flows";
 import type { Store } from "@/store/vuex";
 import type { AllActions, AllGetters, AllMutations, State } from "@/store/type";
 
@@ -19,8 +20,11 @@ export const ipcMessageReceiver: Plugin = {
 
       detectUnmaximized: () => options.store.actions.DETECT_UNMAXIMIZED(),
 
-      detectedEngineError: ({ engineId }) =>
-        options.store.actions.DETECTED_ENGINE_ERROR({ engineId }),
+      detectedEngineError: ({ engineId }) => {
+        void options.store.actions.DETECTED_ENGINE_ERROR({ engineId });
+        // Rust 版エンジンが落ちたのなら、Python 版へ戻した知らせを出す
+        void handleEngineFallback(options.store);
+      },
 
       detectPinned: () => {
         void options.store.actions.DETECT_PINNED();

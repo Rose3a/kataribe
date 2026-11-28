@@ -3,9 +3,12 @@ import path from "node:path";
 import { app, BrowserWindow, nativeTheme, shell } from "electron";
 import { hasSupportedGpu } from "../device";
 import { getConfigManager } from "../electronConfig";
+import { ComponentJob, listComponents } from "../components";
 import {
+  clearFallbackNotice,
   getEngineBackendInfo,
   kataribeHome,
+  readEngineBackend,
   writeEngineBackend,
 } from "../engineBackend";
 import { getEngineAndVvppController } from "../engineAndVvppController";
@@ -89,6 +92,15 @@ async function retryShowSaveDialogWhileSafeDir<
     return result; // 安全なパスが選択された場合
   }
 }
+
+/** いま動いているエンジンが使っている部品。導入・削除の前にエンジンを止める。 */
+function enginePartsInUse(backend: "python" | "rust"): string[] {
+  return backend === "rust"
+    ? ["rust", "rust-plan", "trt-python"]
+    : ["pytorch", "trt-python"];
+}
+
+const componentJob = new ComponentJob();
 
 class IpcMainHandleManager {
   private staticDirPath: string;
@@ -314,6 +326,31 @@ class IpcMainHandleManager {
 
       SET_ENGINE_BACKEND: (_, { backend }) => {
         writeEngineBackend(kataribeHome(appDirPath), backend);
+      },
+
+      ACK_ENGINE_FALLBACK: () => {
+        clearFallbackNotice(kataribeHome(appDirPath));
+      },
+
+      LIST_COMPONENTS: () => {
+        return listComponents(kataribeHome(appDirPath));
+      },
+
+      RUN_COMPONENT_ACTION: async (_, { request }) => {
+        const home = kataribeHome(appDirPath);
+        const stopEngine = enginePartsInUse(readEngineBackend(home)).includes(
+          request.component,
+        );
+        if (stopEngine)
+          await Promise.all(
+            Object.values(engineProcessManager.killEngineAll()),
+          );
+        const result = await componentJob.run(home, request);
+        return { ...result, engineStopped: stopEngine };
+      },
+
+      GET_COMPONENT_JOB: () => {
+        return componentJob.current;
       },
 
       CHECK_FILE_EXISTS: (_, { file }) => {

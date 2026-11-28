@@ -48,6 +48,8 @@ class EngineBootstrap {
   start.WorkingDirectory=workDir; start.UseShellExecute=false; start.CreateNoWindow=true;
   if (rust) {
    start.EnvironmentVariables["KATARIBE_HOME"]=box;
+   start.EnvironmentVariables["KATARIBE_SETTINGS"]=Path.Combine(box,".local","rust-engine","rust-settings.json");
+   start.EnvironmentVariables["KATARIBE_SPEAKER_SAVE_DIR"]=Path.Combine(box,"speakers");
   } else {
    start.EnvironmentVariables["PYTHONIOENCODING"]="utf-8";
    start.EnvironmentVariables["PYTHONUTF8"]="1";

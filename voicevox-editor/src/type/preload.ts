@@ -20,8 +20,86 @@ export type EngineBackend = "python" | "rust";
 export type EngineBackendInfo = {
   /** 保存されている選択。 */
   backend: EngineBackend;
-  /** Rust 版（exe と plans）が置かれているか。 */
+  /** Rust 版（exe と plans）が導入済みか。 */
   rustAvailable: boolean;
+  /** Python 版の部品（PyTorch）が残っているか。消してあれば Python 版は動かせない。 */
+  pytorchPresent: boolean;
+  /** エンジンが 1 つも導入されていない（初回）。エンジンを選ぶ画面を先に出す。 */
+  needsChoice: boolean;
+  /** Rust 版が起動に失敗して自動で戻した（または戻せなかった）ときの知らせ。見たら ackEngineFallback で消す。 */
+  fallbackNotice?: EngineFallbackNotice;
+};
+
+export type EngineFallbackNotice = {
+  /** 失敗の理由（エンジンのエラーメッセージ）。 */
+  reason: string;
+  /** true なら Python 版へ自動で戻した。false は PyTorch が無くて戻せなかった。 */
+  switchedToPython: boolean;
+  at: string;
+};
+
+/** エディタから入れる／消せる部品。 */
+export type ComponentId = "pytorch" | "trt-python" | "rust";
+export type ComponentActionTarget = ComponentId | "rust-plan" | "uv-cache";
+
+export type ComponentRow = {
+  id: ComponentId;
+  installed: boolean;
+  /** 今ディスクで使っている量（バイト）。 */
+  bytes: number;
+  /** 入れるときのおおよその量（バイト）。分からなければ 0。 */
+  approxInstallBytes: number;
+  canInstall: boolean;
+  /** pytorch: setup が選んだ CPU/CUDA。rust: no-distribution（配布物なし）/ release。 */
+  note: string;
+  removedOnPurpose?: boolean;
+};
+
+export type ComponentsList = {
+  box: string;
+  backend: string;
+  venvPresent: boolean;
+  components: ComponentRow[];
+  /** Rust 版の plan（shared は共通分）。 */
+  rustPlans: { id: string; label: string; bytes: number }[];
+  rustPlansBytes: number;
+  rustVersion: { version?: string; trt?: string | null } | null;
+  uvCacheBytes: number;
+  /** Rust 版が、TensorRT の DLL をこれからダウンロードする必要があるか（Python 側の TensorRT も無いとき）。 */
+  rustNeedsTrtDownload: boolean;
+  /** Rust 版が自分用の TensorRT の DLL を持っていないか。 */
+  rustOwnTrtMissing: boolean;
+  /** NVIDIA TensorRT の使用許諾（同意した版かどうか）。 */
+  trtLicense: { version: string; url: string; accepted: boolean };
+  nvidiaGpu: boolean;
+};
+
+export type ComponentActionRequest = {
+  action: "install" | "remove";
+  component: ComponentActionTarget;
+  /** rust-plan の plan id。 */
+  name?: string;
+  /** pytorch を消すとき uv のキャッシュに残った wheel も消す。 */
+  purgeCache?: boolean;
+  /** NVIDIA TensorRT の使用許諾に同意したうえでの呼び出し（同意した版と日時が記録される）。 */
+  acceptTrtLicense?: boolean;
+};
+
+export type ComponentJobResult = {
+  ok: boolean;
+  /** components.ps1 のエラーコード（rust-source-missing など）。 */
+  errorCode?: string;
+  errorMessage?: string;
+  bytes?: number;
+  /** 処理のためにエンジンを止めたか（呼び出し側が再起動する）。 */
+  engineStopped: boolean;
+};
+
+export type ComponentJobState = {
+  running: boolean;
+  percent: number;
+  text: string;
+  log: string;
 };
 export const EngineId = (id: string): EngineId => engineIdSchema.parse(id);
 
@@ -127,6 +205,15 @@ export interface Sandbox {
   getEngineBackend(): Promise<EngineBackendInfo>;
   /** 選択を保存する（反映にはエンジンの再起動が要る）。 */
   setEngineBackend(backend: EngineBackend): Promise<void>;
+  /** 「Rust 版が起動できなかった」知らせを見たことにする。 */
+  ackEngineFallback(): Promise<void>;
+  /** 部品（PyTorch・TensorRT・Rust 版）の有無と容量。 */
+  listComponents(): Promise<ComponentsList>;
+  /** 部品を入れる／消す。終わるまで返らない（進み具合は getComponentJob で読む）。使うエンジンは先に止める。 */
+  runComponentAction(
+    request: ComponentActionRequest,
+  ): Promise<ComponentJobResult>;
+  getComponentJob(): Promise<ComponentJobState>;
   checkFileExists(file: string): Promise<boolean>;
   changePinWindow(): void;
   getDefaultToolbarSetting(): Promise<ToolbarSettingType>;

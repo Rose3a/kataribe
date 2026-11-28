@@ -192,6 +192,22 @@ const api: Sandbox = {
     return ipcRendererInvokeProxy.SET_ENGINE_BACKEND({ backend });
   },
 
+  ackEngineFallback: () => {
+    return ipcRendererInvokeProxy.ACK_ENGINE_FALLBACK();
+  },
+
+  listComponents: () => {
+    return ipcRendererInvokeProxy.LIST_COMPONENTS();
+  },
+
+  runComponentAction: (request) => {
+    return ipcRendererInvokeProxy.RUN_COMPONENT_ACTION({ request });
+  },
+
+  getComponentJob: () => {
+    return ipcRendererInvokeProxy.GET_COMPONENT_JOB();
+  },
+
   checkFileExists: (file) => {
     return ipcRendererInvokeProxy.CHECK_FILE_EXISTS({ file });
   },

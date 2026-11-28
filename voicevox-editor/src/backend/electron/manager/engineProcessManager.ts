@@ -31,6 +31,8 @@ type EngineProcessContainer = {
 /** エンジンプロセスを管理するクラス */
 export class EngineProcessManager {
   onEngineProcessError: (engineInfo: EngineInfo, error: Error) => void;
+  /** true の間はエンジンを起動しない（初回、使うエンジンをエディタで選ぶ前）。 */
+  shouldSkipStart: () => boolean;
 
   defaultEngineInfos: EngineInfo[] = [];
   additionalEngineInfos: EngineInfo[] = [];
@@ -38,8 +40,10 @@ export class EngineProcessManager {
 
   constructor(payload: {
     onEngineProcessError: (engineInfo: EngineInfo, error: Error) => void;
+    shouldSkipStart?: () => boolean;
   }) {
     this.onEngineProcessError = payload.onEngineProcessError;
+    this.shouldSkipStart = payload.shouldSkipStart ?? (() => false);
   }
 
   private get configManager() {
@@ -82,6 +86,13 @@ export class EngineProcessManager {
     if (!engineInfo.executionFilePath) {
       log.info(
         `ENGINE ${engineId}: Skipped engineInfo execution: empty executionFilePath`,
+      );
+      return;
+    }
+
+    if (this.shouldSkipStart()) {
+      log.info(
+        `ENGINE ${engineId}: Skipped: the engine has not been chosen yet`,
       );
       return;
     }
@@ -321,6 +332,14 @@ export class EngineProcessManager {
         `ENGINE ${engineId}: Restarting process (last exit code: ${engineProcess?.exitCode}, signal: ${engineProcess?.signalCode})`,
       );
 
+      // まだ一度も起動していない（初回、使うエンジンの選択を待っていた）場合は、そのまま起動する
+      if (engineProcess == undefined) {
+        log.info(`ENGINE ${engineId}: Not started yet. Starting process...`);
+        void this.runEngine(engineId);
+        resolve();
+        return;
+      }
+
       // エンジンのプロセスがすでに終了している、またはkillされている場合
       const engineExited = engineProcess?.exitCode != undefined;
       const engineKilled = engineProcess?.signalCode != undefined;
@@ -382,6 +401,7 @@ let manager: EngineProcessManager | undefined;
 
 export function initializeEngineProcessManager(payload: {
   onEngineProcessError: (engineInfo: EngineInfo, error: Error) => void;
+  shouldSkipStart?: () => boolean;
 }) {
   manager = new EngineProcessManager(payload);
 }

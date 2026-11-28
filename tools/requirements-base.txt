@@ -1,0 +1,13 @@
+# Foundation shared by the PyTorch engine and the Rust engine: nothing here needs torch.
+# The first setup installs only this; PyTorch and everything that depends on it (requirements-app.txt) come
+# later, when the PyTorch engine is chosen (tools/components.ps1 -Action install -Component pytorch).
+tokenizers==0.23.2
+huggingface-hub==1.30.0
+safetensors==0.8.0
+sentencepiece==0.1.99
+soundfile==0.14.0
+pyyaml==6.0.3
+numpy==2.4.6
+# Bunsetsu token split (irodori-tts/wrapper/bunsetsu.py): MeCab and the light UniDic.
+fugashi==1.5.2
+unidic-lite==1.0.8

@@ -59,6 +59,10 @@ import { useMenuBarData as useSingMenuBarData } from "@/components/Sing/menuBarD
 import { setFontToCss, setThemeToCss } from "@/domain/dom";
 import { concatMenuBarData } from "@/components/Menu/MenuBar/menuBarData";
 import { isElectron } from "@/helpers/platform";
+import {
+  chooseEngineIfNeeded,
+  handleEngineFallback,
+} from "@/components/Dialog/EngineFlow/flows";
 import { useElectronMenuBarData } from "@/backend/electron/renderer/menuBarData";
 import { removeNullableAndBoolean } from "@/helpers/arrayHelper";
 
@@ -281,6 +285,8 @@ onMounted(async () => {
       engineIds = store.state.engineIds;
     }
     await store.actions.LOAD_USER_CHARACTER_ORDER();
+    // 初回は、エンジンを起動する前に使うエンジンを選んで導入してもらう
+    if (isElectron) await chooseEngineIfNeeded(store);
     startupStage.value = "話者情報を読み込み中・・・";
     const engineStart = await store.actions.POST_ENGINE_START({
       engineIds,
@@ -288,6 +294,8 @@ onMounted(async () => {
         startupStage.value = `話者情報を読み込み中・・・ ${completed}/${total}`;
       },
     });
+    // Rust 版エンジンが起動できず Python 版に戻っていたら、その知らせを出す
+    void handleEngineFallback(store);
     if (!engineStart.success) {
       throw new Error("エンジンの準備が完了しませんでした");
     }

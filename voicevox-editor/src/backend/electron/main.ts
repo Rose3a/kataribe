@@ -5,7 +5,10 @@ import { app, dialog, Menu, net, protocol, session, shell } from "electron";
 import electronLog from "electron-log/main";
 import dayjs from "dayjs";
 import { initializeEngineInfoManager } from "./manager/engineInfoManager";
-import { initializeEngineProcessManager } from "./manager/engineProcessManager";
+import {
+  getEngineProcessManager,
+  initializeEngineProcessManager,
+} from "./manager/engineProcessManager";
 import { initializeVvppManager, isVvppFile } from "./manager/vvppManager";
 import {
   getMainWindowManager,
@@ -15,6 +18,12 @@ import configMigration014 from "./configMigration014";
 import { initializeRuntimeInfoManager } from "./manager/RuntimeInfoManager";
 import { getConfigManager } from "./electronConfig";
 import { getEngineAndVvppController } from "./engineAndVvppController";
+import {
+  handleRustEngineFailure,
+  kataribeHome,
+  needsEngineChoice,
+  readEngineBackend,
+} from "./engineBackend";
 import {
   getAppStateController,
   initializeAppStateController,
@@ -219,6 +228,25 @@ const onEngineProcessError = (engineInfo: EngineInfo, error: Error) => {
   const engineId = engineInfo.uuid;
   log.error(`ENGINE ${engineId} ERROR:`, error);
 
+  // Rust 版が落ちたときは、PyTorch が残っていれば選択を Python 版に戻し、知らせを残す。
+  // Python 版の起動し直しはここでやり、知らせの表示は DETECTED_ENGINE_ERROR を受けたエディタ（起動直後ならエディタの起動処理）がやる。
+  // ダイアログは出さない。
+  let rustFailure = false;
+  try {
+    const home = kataribeHome(appDirPath);
+    if (readEngineBackend(home) === "rust") {
+      rustFailure = true;
+      const switched = handleRustEngineFailure(home, error.message);
+      log.warn(
+        `Rust engine failed (${error.message}); ${switched ? "switched to Python" : "PyTorch is not installed"}`,
+      );
+      // 戻した Python 版は main が起動し直す（ウィンドウがまだ無い起動直後でも動くように）
+      if (switched) void getEngineProcessManager().restartEngine(engineId);
+    }
+  } catch (e) {
+    log.error("Failed to handle the Rust engine failure", e);
+  }
+
   // winが作られる前にエラーが発生した場合はwinへの通知を諦める
   // FIXME: winが作られた後にエンジンを起動させる
   const win = mainWindowManager.win;
@@ -228,7 +256,8 @@ const onEngineProcessError = (engineInfo: EngineInfo, error: Error) => {
     log.error(`onEngineProcessError: win is undefined`);
   }
 
-  dialog.showErrorBox("音声合成エンジンエラー", error.message);
+  if (!rustFailure)
+    dialog.showErrorBox("音声合成エンジンエラー", error.message);
 };
 
 initializeRuntimeInfoManager({
@@ -239,7 +268,11 @@ initializeEngineInfoManager({
   defaultEngineDir: appDirPath,
   vvppEngineDir,
 });
-initializeEngineProcessManager({ onEngineProcessError });
+initializeEngineProcessManager({
+  onEngineProcessError,
+  // 初回（PyTorch も Rust 版も未導入）は、エディタが使うエンジンを選んで導入するまで起動しない
+  shouldSkipStart: () => needsEngineChoice(kataribeHome(appDirPath)),
+});
 initializeVvppManager({ vvppEngineDir, tmpDir: app.getPath("temp") });
 
 initializeAppStateController();

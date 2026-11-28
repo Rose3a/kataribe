@@ -1,0 +1,538 @@
+# Install / remove the heavy parts of the kataribe folder from the editor (settings > capacity).
+#
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\components.ps1 -Action list
+#   ... -Action install -Component pytorch|trt-python|rust [-Backend cuda|cpu]
+#   ... -Action remove  -Component pytorch|trt-python|rust|rust-plan|uv-cache [-Name <plan id>] [-PurgeCache]
+#   Anything that downloads TensorRT (install trt-python, install rust, remove trt-python while Rust needs its own copy) needs the
+#   NVIDIA TensorRT license agreed first: pass -AcceptTrtLicense once the user agreed (recorded in .local\components.json).
+#
+# list prints one JSON line. install / remove print one line each:
+#   PROGRESS <0-100> <text>   LOG <text>   DONE <bytes>   ERROR <code>: <reason>
+# (messages are English on purpose; the editor shows its own Japanese text for each code.)
+# Error codes: engine-running, rust-source-missing, rust-plans-missing, uv-missing, venv-missing,
+#              trt-fetch-unsupported, trt-fetch-failed, trt-license-required, install-failed, remove-failed, bad-argument.
+# Stop the engine before install / remove of a part it uses: the editor does that, and this script refuses when it finds
+# a process running from the part.
+# Environment (development): KATARIBE_RS_SOURCE = folder with kataribe-rs.exe (or target\release\kataribe-rs.exe) and plans\,
+# KATARIBE_TORCH_FIND_LINKS = local wheel folder used instead of download.pytorch.org.
+param(
+    [Parameter(Mandatory)][ValidateSet('list', 'install', 'remove')][string]$Action,
+    [ValidateSet('pytorch', 'trt-python', 'rust', 'rust-plan', 'uv-cache')][string]$Component,
+    [string]$Name,
+    [ValidateSet('auto', 'cuda', 'cpu')][string]$Backend = 'auto',
+    [switch]$PurgeCache,
+    [switch]$AcceptTrtLicense,
+    [switch]$DryRun
+)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'components-lib.ps1')
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+$box = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$stateDir = Join-Path $box '.local'
+$venv = Join-Path $stateDir 'venv'
+$python = Join-Path $venv 'Scripts\python.exe'
+$sitePackages = Join-Path $venv 'Lib\site-packages'
+$rustDir = Join-Path $stateDir 'rust-engine'
+$rustExe = Join-Path $rustDir 'kataribe-rs.exe'
+$rustPlans = Join-Path $rustDir 'plans'
+$rustTrt = Join-Path $rustDir 'trt'
+$uvCache = Join-Path $stateDir 'uv-cache'
+$partialMarker = Join-Path $rustDir 'install.partial'
+$sourcesFile = Join-Path $PSScriptRoot 'components.json'
+
+function Emit([string]$Line) { [Console]::Out.WriteLine($Line); [Console]::Out.Flush() }
+$script:lastPercent = 0
+# Never goes backwards (uv runs several times; each one measures its own growth).
+function Emit-Progress([int]$Percent, [string]$Text) {
+    $p = [Math]::Max($script:lastPercent, [Math]::Max(0, [Math]::Min(100, $Percent)))
+    $script:lastPercent = $p
+    Emit ("PROGRESS {0} {1}" -f $p, $Text)
+}
+function Fail([string]$Code, [string]$Reason) { Emit "ERROR ${Code}: $Reason"; exit 1 }
+
+function Get-SetupBackend {
+    if ($Backend -ne 'auto') { return $Backend }
+    try {
+        $saved = Get-Content (Join-Path $stateDir 'setup.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($saved.backend -eq 'cuda') { return 'cuda' }
+    } catch {}
+    return 'cpu'
+}
+
+function Get-SitePackageDirs([string[]]$Names) {
+    # <name> and <name>-<version>.dist-info, case-insensitive, '-' and '_' are the same
+    $result = @()
+    if (!(Test-Path -LiteralPath $sitePackages)) { return $result }
+    foreach ($entry in Get-ChildItem -LiteralPath $sitePackages -Force -Directory -ErrorAction SilentlyContinue) {
+        $n = $entry.Name.ToLowerInvariant()
+        foreach ($want in $Names) {
+            $w = $want.ToLowerInvariant()
+            if ($n -eq $w -or $n -match ('^' + [regex]::Escape($w) + '-[0-9][^-]*\.(dist|egg)-info$')) { $result += $entry.FullName; break }
+        }
+    }
+    return $result
+}
+
+function Get-InstalledDistNames([string]$Pattern) {
+    $names = @()
+    if (!(Test-Path -LiteralPath $sitePackages)) { return $names }
+    foreach ($entry in Get-ChildItem -LiteralPath $sitePackages -Force -Directory -Filter '*.dist-info' -ErrorAction SilentlyContinue) {
+        if ($entry.Name -match $Pattern) { $names += (($Matches[1]) -replace '_', '-') }
+    }
+    return $names
+}
+
+function Get-TrtDirs {
+    $dirs = @()
+    foreach ($entry in Get-ChildItem -LiteralPath $sitePackages -Force -Directory -ErrorAction SilentlyContinue) {
+        if ($entry.Name -match '^tensorrt') { $dirs += $entry.FullName }
+    }
+    return $dirs
+}
+
+function Get-RustSource {
+    $source = $env:KATARIBE_RS_SOURCE
+    if ($source -and (Test-Path -LiteralPath $source -PathType Container)) {
+        $exe = Join-Path $source 'kataribe-rs.exe'
+        if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { $exe = Join-Path $source 'target\release\kataribe-rs.exe' }
+        $plans = Join-Path $source 'plans'
+        if (Test-Path -LiteralPath $exe -PathType Leaf) {
+            return [pscustomobject]@{ kind = 'env'; exe = $exe; plans = $plans; dir = (Split-Path $exe -Parent) }
+        }
+    }
+    $url = ''
+    try { $url = [string]((Get-Content -LiteralPath $sourcesFile -Raw -Encoding UTF8 | ConvertFrom-Json).rustReleaseUrl) } catch {}
+    if ($url) { return [pscustomobject]@{ kind = 'release'; url = $url } }
+    return $null
+}
+
+function Test-RustTrtPresent {
+    if (Test-Path -LiteralPath (Join-Path $sitePackages 'tensorrt_libs\nvinfer_11.dll')) { return $true }
+    if ($env:KATARIBE_NVINFER -and (Test-Path -LiteralPath $env:KATARIBE_NVINFER)) { return $true }
+    return (Test-Path -LiteralPath (Join-Path $rustTrt 'nvinfer_11.dll'))
+}
+
+function Get-RunningFrom([string]$Needle, [string[]]$ProcessNames) {
+    # Processes whose executable lives under $Needle (the engine is still using the part).
+    $hits = @()
+    try {
+        foreach ($p in Get-CimInstance Win32_Process -ErrorAction Stop) {
+            if ($ProcessNames -contains $p.Name.ToLowerInvariant() -and $p.ExecutablePath -and
+                $p.ExecutablePath.StartsWith($Needle, [StringComparison]::OrdinalIgnoreCase)) { $hits += $p.ProcessId }
+        }
+    } catch {}
+    return $hits
+}
+
+function Assert-NotRunning([string]$Component) {
+    $hits = @()
+    if ($Component -in @('pytorch', 'trt-python')) { $hits = Get-RunningFrom $venv @('python.exe', 'pythonw.exe') }
+    if ($Component -in @('rust', 'rust-plan')) { $hits = Get-RunningFrom $rustDir @('kataribe-rs.exe') }
+    if ($hits.Count -gt 0) { Fail 'engine-running' "The engine is still running (PID $($hits -join ', ')). Stop it first." }
+}
+
+# ---- uv ------------------------------------------------------------------------------------------------------------
+$script:uv = $null
+$script:progressFrom = 0
+$script:progressTo = 100
+$script:expectedBytes = [int64]0
+function Prepare-Uv {
+    $env:UV_PYTHON_INSTALL_DIR = Join-Path $stateDir 'python'
+    $env:UV_CACHE_DIR = $uvCache
+    $env:PYTHONUTF8 = '1'
+    $uvPath = Join-Path $stateDir 'bin\uv.exe'
+    if (!(Test-Path -LiteralPath $uvPath -PathType Leaf)) {
+        if ($DryRun) { $script:uv = $uvPath; return }
+        Emit-Progress 1 'Installing uv'
+        try { $uvPath = Ensure-Uv $stateDir } catch { Fail 'uv-missing' $_.Exception.Message }
+    }
+    $script:uv = $uvPath
+}
+
+function Quote-Arg([string]$a) { if ($a -match '[\s"]') { return '"' + ($a -replace '"', '\"') + '"' } return $a }
+
+# Runs a tool and reports progress by watching how much the given folders grew (uv and prepare.py print no progress to a pipe).
+function Run-Tool([string]$Exe, [string[]]$Arguments, [string[]]$Watch) {
+    if ($DryRun) { Emit ("CMD " + (Split-Path $Exe -Leaf) + " " + ($Arguments -join ' ')); return }
+    $out = [IO.Path]::GetTempFileName(); $err = [IO.Path]::GetTempFileName()
+    $start = @{}
+    foreach ($w in $Watch) { $start[$w] = Get-DirBytes $w }
+    try {
+        $p = Start-Process -FilePath $Exe -ArgumentList (($Arguments | ForEach-Object { Quote-Arg $_ }) -join ' ') `
+            -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+        $null = $p.Handle  # without this, ExitCode can come back empty after the process ends
+        $lastLog = ''
+        while (!$p.HasExited) {
+            Start-Sleep -Milliseconds 1500
+            if ($script:expectedBytes -gt 0) {
+                [int64]$grown = 0
+                foreach ($w in $Watch) { $grown = [Math]::Max($grown, (Get-DirBytes $w) - $start[$w]) }
+                $ratio = [Math]::Min(1.0, [double]$grown / [double]$script:expectedBytes)
+                Emit-Progress ([int]($script:progressFrom + ($script:progressTo - $script:progressFrom) * $ratio)) $script:progressText
+            }
+            $tail = @(Get-Content -LiteralPath $err -Tail 1 -ErrorAction SilentlyContinue) -join ''
+            if (!$tail) { $tail = @(Get-Content -LiteralPath $out -Tail 1 -ErrorAction SilentlyContinue) -join '' }
+            if ($tail -and $tail -ne $lastLog) { $lastLog = $tail; Emit ("LOG " + $tail.Trim()) }
+        }
+        $p.WaitForExit()
+        if ($p.ExitCode -ne 0) {
+            $msg = (@(Get-Content -LiteralPath $err -Tail 6 -ErrorAction SilentlyContinue) -join ' | ')
+            throw "$(Split-Path $Exe -Leaf) failed ($($p.ExitCode)): $($Arguments[0..1] -join ' '): $msg"
+        }
+    } finally { Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue }
+}
+$script:progressText = 'Downloading and installing packages'
+function Run-Uv([string[]]$Arguments) { Run-Tool $script:uv $Arguments @($uvCache, $sitePackages) }
+
+# ---- list ------------------------------------------------------------------------------------------------------------
+function Get-DefaultInstallBytes([string]$Id, [string]$Backend) {
+    $state = Read-ComponentState $stateDir
+    if ($state.PSObject.Properties[$Id] -and $state.$Id.lastBytes) { return [int64]$state.$Id.lastBytes }
+    # Measured on the Windows wheels (torch 2.10: cu128 about 4.6 GB on disk, cpu about 0.5 GB).
+    if ($Id -eq 'pytorch') { if ($Backend -eq 'cuda') { return [int64]4600000000 } else { return [int64]500000000 } }
+    if ($Id -eq 'trt-python') { return [int64]2400000000 }
+    return [int64]0
+}
+
+function Do-List {
+    $backend = Get-SetupBackend
+    $torchDirs = @(Get-SitePackageDirs $script:PytorchDirs) + @(Get-SitePackageDirs $script:PytorchPackageNames)
+    $torchInstalled = Test-Path -LiteralPath (Join-Path $sitePackages 'torch\__init__.py')
+    [int64]$torchBytes = 0
+    foreach ($d in ($torchDirs | Select-Object -Unique)) { $torchBytes += Get-DirBytes $d }
+    $trtDirs = @(Get-TrtDirs)
+    $trtInstalled = Test-Path -LiteralPath (Join-Path $sitePackages 'tensorrt_libs')
+    [int64]$trtBytes = 0
+    foreach ($d in $trtDirs) { $trtBytes += Get-DirBytes $d }
+    $source = Get-RustSource
+    $rustInstalled = (Test-Path -LiteralPath $rustExe -PathType Leaf) -and !(Test-Path -LiteralPath $partialMarker)
+    [int64]$rustBytes = 0
+    if (Test-Path -LiteralPath $rustDir) {
+        foreach ($e in Get-ChildItem -LiteralPath $rustDir -Force) { if ($e.Name -ne 'plans') { $rustBytes += Get-DirBytes $e.FullName } }
+    }
+    [int64]$rustInstallBytes = 0
+    $rustNote = ''
+    if ($source -and $source.kind -eq 'env') {
+        $rustInstallBytes = (Get-Item -LiteralPath $source.exe).Length + (Get-DirBytes $source.plans)
+        if (!(Test-RustTrtPresent)) { $rustInstallBytes += 800000000 }
+    } elseif ($source) {
+        $rustNote = 'release'
+    } else { $rustNote = 'no-distribution' }
+    $plans = @()
+    if (Test-Path -LiteralPath $rustPlans) {
+        [int64]$shared = 0
+        foreach ($e in Get-ChildItem -LiteralPath $rustPlans -Force) { if ($e.Name -ne 'models') { $shared += Get-DirBytes $e.FullName } }
+        $plans += [pscustomobject]@{ id = 'shared'; label = 'shared'; bytes = $shared }
+        $models = Join-Path $rustPlans 'models'
+        if (Test-Path -LiteralPath $models) {
+            foreach ($m in Get-ChildItem -LiteralPath $models -Force -Directory) {
+                $label = $m.Name
+                try { $label = [string](Get-Content -LiteralPath (Join-Path $m.FullName 'model.json') -Raw -Encoding UTF8 | ConvertFrom-Json).label } catch {}
+                $plans += [pscustomobject]@{ id = $m.Name; label = $label; bytes = (Get-DirBytes $m.FullName) }
+            }
+        }
+    }
+    [int64]$plansBytes = 0
+    foreach ($p in $plans) { $plansBytes += $p.bytes }
+    $components = @(
+        [pscustomobject]@{ id = 'pytorch'; installed = [bool]$torchInstalled; bytes = $torchBytes
+            approxInstallBytes = (Get-DefaultInstallBytes 'pytorch' $backend); canInstall = $true; note = $backend
+            removedOnPurpose = (Test-PytorchRemovedOnPurpose $stateDir) },
+        [pscustomobject]@{ id = 'trt-python'; installed = [bool]$trtInstalled; bytes = $trtBytes
+            approxInstallBytes = (Get-DefaultInstallBytes 'trt-python' $backend); canInstall = $torchInstalled; note = '' },
+        [pscustomobject]@{ id = 'rust'; installed = [bool]$rustInstalled; bytes = $rustBytes
+            approxInstallBytes = $rustInstallBytes; canInstall = [bool]$source; note = $rustNote }
+    )
+    $version = $null
+    try { $version = Get-Content -LiteralPath (Join-Path $rustDir 'version.json') -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+    $result = [ordered]@{
+        box = $box; backend = $backend; venvPresent = (Test-Path -LiteralPath $python -PathType Leaf)
+        components = $components; rustPlans = $plans; rustPlansBytes = $plansBytes
+        rustVersion = $version; uvCacheBytes = (Get-DirBytes $uvCache)
+        rustNeedsTrtDownload = [bool](!(Test-RustTrtPresent))
+        rustOwnTrtMissing = [bool](!(Test-Path -LiteralPath (Join-Path $rustTrt 'nvinfer_11.dll')))
+        trtLicense = [ordered]@{ version = $script:TrtLicenseVersion; url = $script:TrtLicenseUrl; accepted = [bool](Get-TrtLicenseConsent $stateDir) }
+        nvidiaGpu = [bool]((@(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA|GeForce|Quadro|Tesla' })).Count -gt 0)
+    }
+    Emit ($result | ConvertTo-Json -Depth 6 -Compress)
+}
+
+# ---- install / remove --------------------------------------------------------------------------------------------
+function Remove-Quietly([string]$Path) {
+    if (!(Test-Path -LiteralPath $Path)) { return }
+    Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $Path) { Fail 'remove-failed' "Could not delete $Path (is something using it?)" }
+}
+
+function Do-InstallPytorch {
+    if (!(Test-Path -LiteralPath $python -PathType Leaf)) { Fail 'venv-missing' 'The Python environment is missing. Run the first setup instead.' }
+    Prepare-Uv
+    $b = Get-SetupBackend
+    Emit-Progress 3 "Installing PyTorch ($b)"
+    $script:progressFrom = 5; $script:progressTo = 65
+    # packages (torch, transformers, onnx ...) are about 5.5 GB for CUDA and 1.5 GB for CPU
+    $script:expectedBytes = (Get-DefaultInstallBytes 'pytorch' $b) + 1000000000
+    try { Install-PytorchPart $python $b $PSScriptRoot } catch { Fail 'install-failed' $_.Exception.Message }
+    if ($DryRun) { Emit 'CMD prepare.py (model download and runtime check)'; Emit 'CMD generate_runtime_licenses.py'; Emit 'DONE 0'; return }
+    # The Python engine's model (about 3 GB) and the runtime check.
+    $script:progressFrom = 66; $script:progressTo = 94; $script:progressText = 'Downloading the model'
+    $script:expectedBytes = 3300000000
+    $prep = if ($b -eq 'radeon') { 'cpu' } else { $b }
+    $env:HF_HOME = Join-Path $box '.cache\huggingface'
+    try { Run-Tool $python @((Join-Path $PSScriptRoot 'prepare.py'), '--backend', $prep) @((Join-Path $box 'models'), (Join-Path $box '.cache\huggingface')) }
+    catch { Fail 'install-failed' $_.Exception.Message }
+    Emit-Progress 95 'Collecting runtime notices'
+    & $python (Join-Path $PSScriptRoot 'generate_runtime_licenses.py') | Out-Null
+    Emit-Progress 94 'Checking torch'
+    & $python -c "import torch; print(torch.__version__)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'install-failed' 'torch was installed but cannot be imported.' }
+    Set-ComponentStateValue $stateDir 'pytorch' @{ removed = $false }
+    Emit-Progress 100 'Done'
+    Emit ("DONE " + (Get-DirBytes (Join-Path $sitePackages 'torch')))
+}
+
+function Do-RemovePytorch {
+    Assert-NotRunning 'pytorch'
+    $names = @(Get-InstalledDistNames '^(torch|torchaudio|torchvision|torchao|torchcodec)-[0-9]')
+    [int64]$before = 0
+    foreach ($d in (@(Get-SitePackageDirs $script:PytorchDirs) + @(Get-SitePackageDirs $script:PytorchPackageNames) | Select-Object -Unique)) { $before += Get-DirBytes $d }
+    Emit-Progress 5 'Removing PyTorch packages'
+    if ($names.Count -gt 0) {
+        Prepare-Uv
+        $script:expectedBytes = 0
+        try { Run-Uv (@('pip', 'uninstall', '--python', $python) + $names) } catch { Fail 'remove-failed' $_.Exception.Message }
+    }
+    if (!$DryRun) {
+        foreach ($d in $script:PytorchDirs) { Remove-Quietly (Join-Path $sitePackages $d) }
+        Set-ComponentStateValue $stateDir 'pytorch' @{ removed = $true; lastBytes = $before; removedAt = [DateTime]::UtcNow.ToString('o') }
+    }
+    [int64]$freed = $before
+    if ($PurgeCache) {
+        Emit-Progress 70 'Deleting the downloaded wheels from the uv cache'
+        Prepare-Uv
+        $b0 = Get-DirBytes $uvCache
+        try { Run-Uv (@('cache', 'clean') + @('torch', 'torchaudio', 'torchvision', 'torchao', 'torchcodec')) } catch { Fail 'remove-failed' $_.Exception.Message }
+        if (!$DryRun) { $freed += [Math]::Max([int64]0, $b0 - (Get-DirBytes $uvCache)) }
+    }
+    Emit-Progress 100 'Done'
+    Emit "DONE $freed"
+}
+
+function Assert-TrtLicense {
+    if (Get-TrtLicenseConsent $stateDir) { return }
+    if (!$AcceptTrtLicense) { Fail 'trt-license-required' "The NVIDIA TensorRT license ($script:TrtLicenseUrl) must be agreed to first." }
+    if (!$DryRun) { Set-TrtLicenseConsent $stateDir 'editor' }
+}
+
+function Do-InstallTrtPython {
+    if (!(Test-Path -LiteralPath $python -PathType Leaf)) { Fail 'venv-missing' 'The Python environment is missing. Run the first setup instead.' }
+    Assert-TrtLicense
+    Prepare-Uv
+    Emit-Progress 3 'Installing TensorRT for Python'
+    $script:progressFrom = 5; $script:progressTo = 92
+    $script:expectedBytes = Get-DefaultInstallBytes 'trt-python' ''
+    try { Run-Uv @('pip', 'install', '--python', $python, '-r', (Join-Path $box 'irodori-tts\requirements-trt.txt')) } catch { Fail 'install-failed' $_.Exception.Message }
+    if ($DryRun) { Emit 'DONE 0'; return }
+    Emit-Progress 100 'Done'
+    Emit ("DONE " + (Get-DirBytes (Join-Path $sitePackages 'tensorrt_libs')))
+}
+
+function Do-RemoveTrtPython {
+    Assert-NotRunning 'trt-python'
+    $names = @(Get-InstalledDistNames '^(tensorrt[a-z0-9_]*)-[0-9]')
+    [int64]$before = 0
+    foreach ($d in (Get-TrtDirs)) { $before += Get-DirBytes $d }
+    # The Rust engine looks for the DLLs in this folder first; keep it working by fetching its own copy first.
+    if ((Test-Path -LiteralPath $rustExe) -and !(Test-Path -LiteralPath (Join-Path $rustTrt 'nvinfer_11.dll')) -and !$DryRun) {
+        Assert-TrtLicense
+        Emit-Progress 3 'Fetching the TensorRT DLLs for the Rust engine'
+        Fetch-Trt 3 60
+    }
+    Emit-Progress 65 'Removing TensorRT packages'
+    if ($names.Count -gt 0) {
+        Prepare-Uv
+        $script:expectedBytes = 0
+        try { Run-Uv (@('pip', 'uninstall', '--python', $python) + $names) } catch { Fail 'remove-failed' $_.Exception.Message }
+    }
+    if (!$DryRun) {
+        foreach ($d in (Get-TrtDirs)) { Remove-Quietly $d }
+        Set-ComponentStateValue $stateDir 'trt-python' @{ lastBytes = $before }
+    }
+    Emit-Progress 100 'Done'
+    Emit "DONE $before"
+}
+
+# kataribe-rs.exe fetch-trt <dir> prints PROGRESS <0-100> <text> / DONE <bytes> / ERROR <reason>
+function Fetch-Trt([int]$From, [int]$To) {
+    New-Item -ItemType Directory -Force $rustTrt | Out-Null
+    $done = $false; $errorText = ''
+    & $rustExe fetch-trt $rustTrt | ForEach-Object {
+        $line = [string]$_
+        if ($line -match '^PROGRESS (\d+) (.*)$') {
+            Emit-Progress ([int]($From + ($To - $From) * [int]$Matches[1] / 100)) $Matches[2]
+        } elseif ($line -match '^DONE ') { $done = $true }
+        elseif ($line -match '^ERROR (.*)$') { $errorText = $Matches[1] }
+        elseif ($line.Trim()) { Emit ("LOG " + $line.Trim()) }
+    }
+    if ($errorText) { Fail 'trt-fetch-failed' $errorText }
+    if (Test-Path -LiteralPath (Join-Path $rustTrt 'nvinfer_11.dll')) {
+        # The wheel's LICENSE.txt travels with the DLLs (fetch-trt itself does not copy it).
+        if (!(Save-TrtWheelLicense $rustTrt)) { Emit 'LOG Could not fetch the TensorRT LICENSE.txt; the license text is at the link the user agreed to.' }
+    }
+    if (!$done -or !(Test-Path -LiteralPath (Join-Path $rustTrt 'nvinfer_11.dll'))) {
+        Fail 'trt-fetch-unsupported' 'This kataribe-rs.exe cannot fetch the TensorRT DLLs (no fetch-trt result).'
+    }
+}
+
+# The Rust engine reads the model's tokenizer from the Hugging Face cache (a pinned snapshot). The foundation's
+# huggingface_hub downloads just those files (a few MB), without the model.
+function Fetch-RustTokenizer {
+    $cfg = $null
+    try { $cfg = (Get-Content -LiteralPath $sourcesFile -Raw -Encoding UTF8 | ConvertFrom-Json).rustTokenizer } catch {}
+    if (!$cfg -or !(Test-Path -LiteralPath $python -PathType Leaf)) { return }
+    Emit-Progress 97 'Fetching the tokenizer'
+    $env:HF_HOME = Join-Path $box '.cache\huggingface'
+    $patterns = (@($cfg.patterns) | ForEach-Object { "'" + $_ + "'" }) -join ', '
+    $script = Join-Path ([IO.Path]::GetTempPath()) ('kataribe-tokenizer-' + [guid]::NewGuid().ToString('N') + '.py')
+    Set-Content -LiteralPath $script -Encoding ASCII -Value "from huggingface_hub import snapshot_download`nsnapshot_download('$($cfg.repo)', revision='$($cfg.revision)', allow_patterns=[$patterns])"
+    try { & $python $script | Out-Null } finally { Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue }
+    if ($LASTEXITCODE -ne 0) { Fail 'install-failed' 'Could not download the tokenizer from Hugging Face.' }
+}
+
+function Copy-WithProgress([string]$From, [string]$To, [int]$P0, [int]$P1, [string]$Text) {
+    # robocopy resumes and skips files that are already identical; its exit codes below 8 mean success.
+    New-Item -ItemType Directory -Force $To | Out-Null
+    [int64]$total = Get-DirBytes $From
+    $p = Start-Process -FilePath 'robocopy.exe' -ArgumentList @((Quote-Arg $From), (Quote-Arg $To), '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/R:2', '/W:2') `
+        -NoNewWindow -PassThru -RedirectStandardOutput ([IO.Path]::GetTempFileName())
+    $null = $p.Handle
+    while (!$p.HasExited) {
+        Start-Sleep -Milliseconds 1500
+        if ($total -gt 0) { Emit-Progress ([int]($P0 + ($P1 - $P0) * [Math]::Min(1.0, [double](Get-DirBytes $To) / [double]$total))) $Text }
+    }
+    $p.WaitForExit()
+    if ($p.ExitCode -ge 8) { Fail 'install-failed' "robocopy failed ($($p.ExitCode)): $From" }
+}
+
+function Do-InstallRust {
+    Assert-NotRunning 'rust'
+    $source = Get-RustSource
+    if (!$source) { Fail 'rust-source-missing' 'No Rust engine distribution is published yet (set KATARIBE_RS_SOURCE for development).' }
+    if ($source.kind -eq 'release') {
+        # Release zip: kataribe-rs.exe plus plans\. Not published yet; this is the shape the release should have.
+        Emit-Progress 2 'Downloading the Rust engine'
+        $tmp = Join-Path $stateDir ('downloads\rust-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force $tmp | Out-Null
+        try {
+            $zip = Join-Path $tmp 'rust-engine.zip'
+            if ($DryRun) { Emit "CMD download $($source.url)"; Emit 'DONE 0'; return }
+            try { Invoke-WebRequest -UseBasicParsing -Uri $source.url -OutFile $zip } catch { Fail 'rust-source-missing' "Download failed: $($_.Exception.Message)" }
+            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'x') -Force
+            $root = Join-Path $tmp 'x'
+            if (!(Test-Path (Join-Path $root 'kataribe-rs.exe'))) { $root = (Get-ChildItem $root -Directory | Select-Object -First 1).FullName }
+            $source = [pscustomobject]@{ kind = 'env'; exe = (Join-Path $root 'kataribe-rs.exe'); plans = (Join-Path $root 'plans'); dir = $root }
+            Install-RustFrom $source
+        } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+        return
+    }
+    Install-RustFrom $source
+}
+
+function Install-RustFrom($source) {
+    if (!(Test-Path -LiteralPath $source.plans -PathType Container)) {
+        Fail 'rust-plans-missing' 'This version does not provide TensorRT plans yet.'
+    }
+    if (!(Test-RustTrtPresent)) { Assert-TrtLicense }
+    if ($DryRun) { Emit "CMD copy $($source.exe) -> $rustExe"; Emit "CMD robocopy $($source.plans) -> $rustPlans"; Emit 'DONE 0'; return }
+    New-Item -ItemType Directory -Force $rustDir | Out-Null
+    Set-Content -LiteralPath $partialMarker -Value 'installing' -Encoding ASCII
+    Emit-Progress 2 'Copying the engine'
+    Copy-Item -LiteralPath $source.exe -Destination $rustExe -Force
+    foreach ($dll in Get-ChildItem -LiteralPath $source.dir -Filter '*.dll' -File -ErrorAction SilentlyContinue) {
+        Copy-Item -LiteralPath $dll.FullName -Destination $rustDir -Force
+    }
+    Copy-WithProgress $source.plans $rustPlans 4 80 'Copying the plans'
+    if (Test-RustTrtPresent) {
+        Emit-Progress 85 'TensorRT DLLs are already available'
+    } else {
+        Emit-Progress 82 'Fetching the TensorRT DLLs'
+        Fetch-Trt 82 96
+    }
+    Fetch-RustTokenizer
+    $version = @{ version = 'unknown'; trt = $null }
+    try {
+        $text = (& $rustExe version) -join ''
+        $parsed = $text | ConvertFrom-Json
+        if ($parsed.version) { $version = @{ version = [string]$parsed.version; trt = [string]$parsed.trt } }
+    } catch {}
+    $version.installedAt = [DateTime]::UtcNow.ToString('o')
+    $version | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $rustDir 'version.json') -Encoding UTF8
+    Remove-Item -LiteralPath $partialMarker -Force
+    Emit-Progress 100 'Done'
+    Emit ("DONE " + (Get-DirBytes $rustDir))
+}
+
+function Do-RemoveRust {
+    Assert-NotRunning 'rust'
+    [int64]$before = 0
+    if (Test-Path -LiteralPath $rustDir) {
+        foreach ($e in Get-ChildItem -LiteralPath $rustDir -Force) { if ($e.Name -ne 'plans') { $before += Get-DirBytes $e.FullName } }
+    }
+    Emit-Progress 20 'Removing the Rust engine'
+    if (!$DryRun) {
+        foreach ($e in @(Get-ChildItem -LiteralPath $rustDir -Force -ErrorAction SilentlyContinue)) {
+            if ($e.Name -ne 'plans') { Remove-Quietly $e.FullName }
+        }
+    }
+    Emit-Progress 100 'Done'
+    Emit "DONE $before"
+}
+
+function Do-RemoveRustPlan {
+    Assert-NotRunning 'rust-plan'
+    if (!$Name -or $Name -notmatch '^[A-Za-z0-9._-]+$') { Fail 'bad-argument' 'Name is required (a plan id).' }
+    $target = if ($Name -eq 'shared') { $null } else { Join-Path (Join-Path $rustPlans 'models') $Name }
+    [int64]$bytes = 0
+    if ($Name -eq 'shared') {
+        foreach ($e in @(Get-ChildItem -LiteralPath $rustPlans -Force -ErrorAction SilentlyContinue)) {
+            if ($e.Name -ne 'models') { $bytes += Get-DirBytes $e.FullName; if (!$DryRun) { Remove-Quietly $e.FullName } }
+        }
+    } else {
+        if (!(Test-Path -LiteralPath $target)) { Fail 'bad-argument' "No such plan: $Name" }
+        $bytes = Get-DirBytes $target
+        if (!$DryRun) { Remove-Quietly $target }
+    }
+    Emit-Progress 100 'Done'
+    Emit "DONE $bytes"
+}
+
+function Do-RemoveUvCache {
+    [int64]$before = Get-DirBytes $uvCache
+    Emit-Progress 10 'Cleaning the uv cache'
+    Prepare-Uv
+    if (Test-Path -LiteralPath $script:uv) {
+        try { Run-Uv @('cache', 'clean') } catch { Fail 'remove-failed' $_.Exception.Message }
+    } elseif (!$DryRun) { Remove-Quietly $uvCache }
+    Emit-Progress 100 'Done'
+    Emit ("DONE " + [Math]::Max([int64]0, $before - (Get-DirBytes $uvCache)))
+}
+
+try {
+    if ($Action -eq 'list') { Do-List; exit 0 }
+    if (!$Component) { Fail 'bad-argument' '-Component is required.' }
+    switch ("$Action/$Component") {
+        'install/pytorch'    { Do-InstallPytorch }
+        'remove/pytorch'     { Do-RemovePytorch }
+        'install/trt-python' { Do-InstallTrtPython }
+        'remove/trt-python'  { Do-RemoveTrtPython }
+        'install/rust'       { Do-InstallRust }
+        'remove/rust'        { Do-RemoveRust }
+        'remove/rust-plan'   { Do-RemoveRustPlan }
+        'remove/uv-cache'    { Do-RemoveUvCache }
+        default { Fail 'bad-argument' "$Action $Component is not supported." }
+    }
+    exit 0
+} catch {
+    Emit ("ERROR install-failed: " + $_.Exception.Message)
+    exit 1
+}

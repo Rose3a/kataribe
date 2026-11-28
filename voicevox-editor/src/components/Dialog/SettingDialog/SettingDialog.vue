@@ -61,6 +61,9 @@
                   :disable="lipSyncModeComputed === 'off'"
                   :options="lipSyncTimelineOptions"
                 />
+                <div v-if="!timelineAvailable" class="q-px-md q-pb-sm">
+                  <SwitchToPythonButton />
+                </div>
                 <BaseRowCard
                   title="母音パーツの置き方"
                   description="話者フォルダに『&lt;名前&gt;_mouth_a.png』〜『_mouth_o.png』と『&lt;名前&gt;_mouth_n.png』を置くと、母音モードで個別の口に切り替わります。無い場合は『&lt;名前&gt;_open.png』を使います。"
@@ -68,7 +71,7 @@
               </div>
               <!-- エンジンの種類 -->
               <div class="setting-card">
-                <h5 class="headline">エンジン</h5>
+                <h5 class="headline">使うエンジン（Python 版 / Rust 版）</h5>
                 <SelectCell
                   v-model="engineBackendComputed"
                   title="使うエンジン"
@@ -548,11 +551,12 @@ import type {
   EngineBackend,
 } from "@/type/preload";
 import { createLogger } from "@/helpers/log";
+import SwitchToPythonButton from "@/components/Dialog/EngineFlow/SwitchToPythonButton.vue";
+import { showAlertDialog } from "@/components/Dialog/Dialog";
 import {
-  hideAllLoadingScreen,
-  showAlertDialog,
-  showLoadingScreen,
-} from "@/components/Dialog/Dialog";
+  switchToPython,
+  switchToRust,
+} from "@/components/Dialog/EngineFlow/flows";
 import {
   IRODORI_FEATURE_UNAVAILABLE_REASON,
   irodoriBackendInfo,
@@ -564,33 +568,45 @@ import { ExhaustiveError } from "@/type/utility";
 const dialogOpened = defineModel<boolean>("dialogOpened");
 
 // 使うエンジン（Python 版 / Rust 版）。選択はファイルに保存され、エンジンの再起動で反映される。
+// Rust 版が未導入なら選んだときに導入から案内する（EngineFlow/flows.ts）。
 const engineBackend = ref<EngineBackend>("python");
 const rustAvailable = ref(false);
+const pytorchPresent = ref(true);
 const engineBackendBusy = ref(false);
 const loadEngineBackend = async () => {
   try {
     const info = await window.backend.getEngineBackend();
     engineBackend.value = info.backend;
     rustAvailable.value = info.rustAvailable;
+    pytorchPresent.value = info.pytorchPresent;
   } catch (e) {
     warn(`Failed to read the engine backend: ${String(e)}`);
   }
 };
 void loadEngineBackend();
 const engineBackendOptions = computed(() => [
-  { label: "Python（安定版）", value: "python" },
+  {
+    label: pytorchPresent.value
+      ? "Python（安定版）"
+      : "Python（安定版・PyTorch を消してあります）",
+    value: "python",
+  },
   {
     label: rustAvailable.value
       ? "Rust（Nightly 版）"
-      : "Rust（Nightly 版・未インストール）",
+      : "Rust（Nightly 版・未導入）",
     value: "rust",
-    disabled: !rustAvailable.value,
   },
 ]);
 const engineBackendDescription = computed(
   () =>
     "Rust（Nightly 版）は開発中の高速なエンジンです。話者学習・ASR タイムラインなど使えない機能があります。切り替えるとエンジンを再起動します。" +
-    (rustAvailable.value ? "" : "Rust 版はまだインストールされていません。"),
+    (rustAvailable.value
+      ? ""
+      : "Rust 版を選ぶと、その場で導入するか確認します。") +
+    (pytorchPresent.value
+      ? ""
+      : "Python 版に戻すときは、PyTorch を入れ直します。"),
 );
 const engineBackendComputed = computed({
   get: () => engineBackend.value,
@@ -601,11 +617,9 @@ const engineBackendComputed = computed({
 const changeEngineBackend = async (value: EngineBackend) => {
   if (value === engineBackend.value || engineBackendBusy.value) return;
   engineBackendBusy.value = true;
-  showLoadingScreen({ message: "エンジンを切り替え中です" });
   try {
-    await window.backend.setEngineBackend(value);
-    engineBackend.value = value;
-    await store.actions.RESTART_ENGINES({ engineIds: store.state.engineIds });
+    if (value === "rust") await switchToRust(store);
+    else await switchToPython(store);
   } catch (e) {
     warn(`Failed to change the engine backend: ${String(e)}`);
     await showAlertDialog({
@@ -613,7 +627,6 @@ const changeEngineBackend = async (value: EngineBackend) => {
       message: String(e),
     });
   } finally {
-    hideAllLoadingScreen();
     engineBackendBusy.value = false;
     await loadEngineBackend();
   }

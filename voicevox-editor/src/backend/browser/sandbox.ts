@@ -165,10 +165,24 @@ export const api: Sandbox = {
     return Promise.resolve({
       backend: "python" as const,
       rustAvailable: false,
+      pytorchPresent: true,
+      needsChoice: false,
     });
   },
   setEngineBackend() {
     throw new Error(`Not supported on Browser version: setEngineBackend`);
+  },
+  ackEngineFallback() {
+    return Promise.resolve();
+  },
+  listComponents() {
+    throw new Error(`Not supported on Browser version: listComponents`);
+  },
+  runComponentAction() {
+    throw new Error(`Not supported on Browser version: runComponentAction`);
+  },
+  getComponentJob() {
+    throw new Error(`Not supported on Browser version: getComponentJob`);
   },
   checkFileExists(file: string) {
     return checkFileExistsImpl(file);

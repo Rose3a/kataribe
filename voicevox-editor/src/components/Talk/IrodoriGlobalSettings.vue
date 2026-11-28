@@ -7,7 +7,7 @@
         v-model="settings.backend"
         outlined
         dense
-        label="エンジン"
+        label="Python 版の計算方法（CPU / CUDA / TensorRT）"
         :options="backends"
         emitValue
         mapOptions
@@ -240,17 +240,16 @@
       </div>
       <QExpansionItem
         v-model="storageOpen"
-        :label="
-          storageAvailable
-            ? 'モデル・キャッシュの容量（確認 / 削除）'
-            : `モデル・キャッシュの容量（${IRODORI_FEATURE_UNAVAILABLE_REASON}）`
-        "
-        :disable="!storageAvailable"
+        label="モデル・キャッシュの容量（確認 / 削除）と部品"
         dense
         class="q-mt-sm"
       >
+        <ComponentManager v-if="storageOpen && isElectron" class="q-pa-sm" />
+        <div v-if="!storageAvailable" class="text-caption q-pa-sm">
+          モデル・キャッシュの一覧は、{{ IRODORI_FEATURE_UNAVAILABLE_REASON }}
+        </div>
         <IrodoriStorageManager
-          v-if="storageOpen"
+          v-else-if="storageOpen"
           class="q-pa-sm"
           :endpoint
           :disable="locked"
@@ -276,6 +275,7 @@
             ? "メニューの「設定」からも開けます。"
             : IRODORI_FEATURE_UNAVAILABLE_REASON
         }}</span>
+        <SwitchToPythonButton v-if="!speakerTrainAvailable" class="q-ml-sm" />
       </div>
       <QExpansionItem
         label="モデル・話者の追加 / セットアップ"
@@ -324,8 +324,11 @@
 </template>
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import ComponentManager from "./ComponentManager.vue";
 import IrodoriStorageManager from "./IrodoriStorageManager.vue";
+import SwitchToPythonButton from "@/components/Dialog/EngineFlow/SwitchToPythonButton.vue";
 import { useStore } from "@/store";
+import { isElectron } from "@/helpers/platform";
 import { createEngineUrl } from "@/domain/url";
 import { clearAudioCache, setAudioCacheLimitMb } from "@/store/audioGenerate";
 import {

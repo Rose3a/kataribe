@@ -139,7 +139,7 @@ $setup = Get-BoxPath 'tools/setup.ps1'
 Write-Host ('Starting existing setup: tools/setup.ps1 -Backend ' + $Backend) -ForegroundColor Cyan
 # Start-Process joins ArgumentList into one string; quote the script path
 # explicitly so a project root containing spaces remains a single argument.
-$setupProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $setup + '"'), '-Backend', $Backend) -WorkingDirectory $box -WindowStyle Hidden -Wait -PassThru
+$setupProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $setup + '"'), '-Backend', $Backend, '-All') -WorkingDirectory $box -WindowStyle Hidden -Wait -PassThru
 $setupExit = [int]$setupProcess.ExitCode
 Write-Host ('Existing setup exit code: ' + $setupExit)
 exit $setupExit

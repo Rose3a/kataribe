@@ -25,6 +25,8 @@ echo [engine] Rust engine selected but not found (exe: %RS_EXE%, plans: %RS_PLAN
 exit /b %errorlevel%
 :run_rust
 set "KATARIBE_HOME=%BOX%"
+set "KATARIBE_SETTINGS=%BOX%\.local\rust-engine\rust-settings.json"
+set "KATARIBE_SPEAKER_SAVE_DIR=%BOX%\speakers"
 set "IRODORI_RUNTIME_DIR=%BOX%\runtime"
 set "IRODORI_HF_HOME=%BOX%\.cache\huggingface"
 set "HF_HOME=%BOX%\.cache\huggingface"
