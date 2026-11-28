@@ -47,7 +47,8 @@ kataribe の音声合成エンジン（Python の `irodori-tts/wrapper/editor_en
 - **Python とのずれ**：参照音声を使うと長さが 1〜2% 短い（codec エンコーダが FP32、Python は bf16）。
 - **決めていないこと**：音声から作った話者の透かし（今は Rust だけ入れる。Python の版はその印を読まない）。
 - **配布の形**：ONNX を作る部分（`tools/export_*.py`）は開発側で torch が要る。利用者の PC では `build-plans` で ONNX から plan を作る。
-  TensorRT の DLL（約 400 MB）をどう配るかは未定。
+  TensorRT の DLL は `kataribe-rs fetch-trt <フォルダ>` で NVIDIA のパッケージ置き場から必要な分だけ取得（約 550 MB の通信、展開後 約 830 MB）。
+  DLL の探し順：`KATARIBE_NVINFER` → Python 版の venv の `tensorrt_libs`（共有）→ `<kataribe>\.localust-engine	rt` → exe の隣の `trt`。`kataribe-rs version` は `{"version":…,"trt":…}` を出す。
 - **設定**：Python 版の設定（`irodori-tts/editor-settings.json`）は初回だけ写す。その後は別々（`work/rust_engine/rust-settings.json`）。
 
 ## 含めていないもの

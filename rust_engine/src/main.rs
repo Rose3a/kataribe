@@ -3,6 +3,7 @@ mod backend;
 mod bench;
 mod build;
 mod engine;
+mod fetch_trt;
 mod gpu;
 mod length_check;
 mod model;
@@ -44,10 +45,31 @@ pub fn kataribe_home() -> PathBuf {
     PathBuf::from(".")
 }
 
+/// Engine version (the editor reads it from /irodori/backend and from `version`).
+pub const ENGINE_VERSION: &str = "0.1.3";
+
+/// Where nvinfer_11.dll is looked for, in order: KATARIBE_NVINFER, the Python side's TensorRT (shared, so it is
+/// not kept twice), the engine's own copy (`fetch-trt` puts it there), and `trt\` next to the exe.
+pub fn nvinfer_candidates() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(p) = std::env::var_os("KATARIBE_NVINFER") {
+        v.push(PathBuf::from(p));
+    }
+    let home = kataribe_home();
+    v.push(home.join(r".local\venv\Lib\site-packages\tensorrt_libs\nvinfer_11.dll"));
+    v.push(home.join(r".local\rust-engine\trt\nvinfer_11.dll"));
+    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        v.push(d.join("trt").join("nvinfer_11.dll"));
+    }
+    let mut seen = Vec::new();
+    v.retain(|p| { let k = p.to_string_lossy().to_lowercase(); let new = !seen.contains(&k); seen.push(k); new });
+    v
+}
+
+/// The first existing candidate (the first candidate when none exists; `trt::init` then explains).
 pub fn nvinfer_dll() -> PathBuf {
-    std::env::var_os("KATARIBE_NVINFER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| kataribe_home().join(r".local\venv\Lib\site-packages\tensorrt_libs\nvinfer_11.dll"))
+    let c = nvinfer_candidates();
+    c.iter().find(|p| p.exists()).or(c.first()).cloned().unwrap_or_default()
 }
 
 /// Where check commands write their WAVs: KATARIBE_OUT_DIR if set (keeps capture folders read-only), else `default`.
@@ -103,6 +125,10 @@ fn main() -> Result<()> {
         args.drain(i..(i + 2).min(args.len()));
     }
     match args.get(1).map(String::as_str) {
+        Some("version" | "--version") => {
+            println!("{}", serde_json::json!({"version": ENGINE_VERSION, "trt": fetch_trt::TRT_VERSION}));
+        }
+        Some("fetch-trt") => std::process::exit(fetch_trt::run(&args[2..])),
         Some("probe") => {
             let _gpu = gpu::Gpu::new()?;
             trt::init(&nvinfer_dll(), 2)?;

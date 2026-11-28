@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-pub const ENGINE_VERSION: &str = "0.1.3";
+pub use crate::ENGINE_VERSION;
 pub const NO_SPEAKER: &str = "話者なし";
 /// editor_engine.refresh writes version="0.2.0" into each speaker
 const SPEAKER_VERSION: &str = "0.2.0";

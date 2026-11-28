@@ -20,15 +20,18 @@ tiny_http = { version = "0.12", optional = true }
 getrandom = { version = "0.4", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
 uuid = { version = "1", features = ["v5"], optional = true }
-sha2 = { version = "0.11", optional = true }
-base64 = { version = "0.23", optional = true }
+sha2 = "0.11"
+base64 = "0.23"
 kataribe_frontend = { path = "crates/frontend", optional = true }
+# fetch-trt: HTTP (Windows TLS, honours proxy env vars) and zip entries
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+flate2 = "1"
 # ONNX Runtime (CPU / DirectML backends); onnxruntime.dll is loaded at run time, API of ORT 1.24
 # (the onnxruntime-directml 1.24.4 build serves both the CPU and the DirectML execution provider)
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "directml", "half", "api-24"] }
 
 [features]
-server = ["dep:tiny_http", "dep:getrandom", "dep:image", "dep:uuid", "dep:sha2", "dep:base64", "dep:kataribe_frontend"]
+server = ["dep:tiny_http", "dep:getrandom", "dep:image", "dep:uuid", "dep:kataribe_frontend"]
 
 [build-dependencies]
 cc = "1"

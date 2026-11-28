@@ -33,6 +33,10 @@ fn check(code: c_int) -> Result<()> {
 
 /// Load nvinfer_11.dll and create the runtime (once per process).
 pub fn init(dll: &Path, log_level: i32) -> Result<()> {
+    if !dll.exists() {
+        let tried: Vec<String> = crate::nvinfer_candidates().iter().map(|p| p.display().to_string()).collect();
+        bail!("TensorRT（nvinfer_11.dll）が見つかりません。`kataribe-rs fetch-trt <フォルダ>` で取得して trt フォルダに置くか、KATARIBE_NVINFER で指定してください。探した場所：{}", tried.join(" / "));
+    }
     let wide: Vec<u16> = dll.as_os_str().encode_wide_nul();
     check(unsafe { trt_init(wide.as_ptr(), log_level) }).context("TensorRT init")
 }
