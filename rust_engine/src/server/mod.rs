@@ -273,17 +273,34 @@ pub fn validate_query(query: &Value) -> Result<()> {
 }
 
 /// float waveform -> 16-bit PCM like soundfile (scale 32767, round half to even)
-fn wav_bytes(audio: &[f32], rate: u32) -> Vec<u8> {
-    let mut cur = std::io::Cursor::new(Vec::new());
-    {
-        let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-        let mut w = hound::WavWriter::new(&mut cur, spec).unwrap();
-        for &s in audio {
-            w.write_sample((s * 32767.0).round_ties_even().clamp(-32768.0, 32767.0) as i16).unwrap();
-        }
-        w.finalize().unwrap();
+fn pcm16(audio: &[f32]) -> Vec<i16> {
+    audio.iter().map(|&s| (s * 32767.0).round_ties_even().clamp(-32768.0, 32767.0) as i16).collect()
+}
+
+/// mono 16-bit WAV: the same 44 bytes hound writes, then the samples
+fn wav_from_pcm(pcm: &[i16], rate: u32) -> Vec<u8> {
+    let data_len = (pcm.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for &v in pcm {
+        out.extend_from_slice(&v.to_le_bytes());
     }
-    cur.into_inner()
+    out
+}
+
+fn wav_bytes(audio: &[f32], rate: u32) -> Vec<u8> {
+    wav_from_pcm(&pcm16(audio), rate)
 }
 
 /// stream_decode.to_pcm16
@@ -765,11 +782,12 @@ impl App {
                          if speaker_name.is_empty() { NO_SPEAKER } else { &speaker_name }));
         let synth_wall_ms = t_synth.elapsed().as_secs_f64() * 1e3;
         let t_wav = Instant::now();
-        let wav = wav_bytes(&out.audio, 48000);
+        let pcm = pcm16(&out.audio);
+        let wav = wav_from_pcm(&pcm, 48000);
         if supports_prefix {
-            if let Some(d) = context::pcm_digest(&wav) {
-                self.context.put(&d, out.kept_latent.clone(), watermark);
-            }
+            // the digest of the samples just written (no need to parse the WAV back)
+            // hashed on another thread; the next line's lookup waits for it
+            self.context.put_deferred(wav[44..].to_vec(), out.kept_latent.clone(), watermark);
         }
         let tm = &out.times;
         // one line per request for tools/speed_bench.py (ms)

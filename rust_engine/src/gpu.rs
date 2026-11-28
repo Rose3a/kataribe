@@ -4,13 +4,17 @@
 //! Buffers are addressed by a u64 "pointer" either way (a device pointer, or a host address), so the
 //! pipeline's offset arithmetic, copies and zero fills work the same on both.
 use anyhow::Result;
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::Ptx;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct Cuda {
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
+    /// kernels/euler.cu: the Euler + CFG step and the bf16 strength scaling (PTX embedded at build time)
+    euler: CudaFunction,
+    scale: CudaFunction,
 }
 
 pub struct Gpu {
@@ -23,7 +27,9 @@ impl Gpu {
         // Everything runs on one stream, so cudarc's per-buffer event tracking is pure overhead.
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream()?;
-        Ok(Gpu { cuda: Some(Cuda { ctx, stream }) })
+        let module = ctx.load_module(Ptx::from_src(include_str!("../kernels/euler.ptx")))?;
+        let (euler, scale) = (module.load_function("euler_cfg")?, module.load_function("scale_bf16")?);
+        Ok(Gpu { cuda: Some(Cuda { ctx, stream, euler, scale }) })
     }
 
     /// Host memory only (ONNX Runtime backends). No CUDA driver is touched.
@@ -98,6 +104,42 @@ impl Gpu {
             }
         }
         Ok(out)
+    }
+
+    /// Copy host bytes to a raw device pointer (or host address); the stream waits for nothing.
+    pub fn write_raw(&self, ptr: u64, bytes: &[u8]) -> Result<()> {
+        if !bytes.is_empty() {
+            match &self.cuda {
+                Some(c) => unsafe { cudarc::driver::result::memcpy_htod_async(ptr, bytes, c.stream.cu_stream())? },
+                None => unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) },
+            }
+        }
+        Ok(())
+    }
+
+    /// x += Euler step of the CFG-combined velocity (bit for bit what engine::sample's host loop computes).
+    /// `v`: the cond row then `k` (<= 3) unconditional rows, n bf16 each.
+    pub fn euler_cfg(&self, x: u64, v: u64, n: usize, scales: &[f32], dt: f32) -> Result<()> {
+        let c = self.cuda();
+        let mut s = [0f32; 3];
+        s[..scales.len().min(3)].copy_from_slice(&scales[..scales.len().min(3)]);
+        let (n, k) = (n as i64, scales.len().min(3) as i32);
+        let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = c.stream.launch_builder(&c.euler);
+        b.arg(&x).arg(&v).arg(&n).arg(&k).arg(&s[0]).arg(&s[1]).arg(&s[2]).arg(&dt);
+        unsafe { b.launch(cfg)? };
+        Ok(())
+    }
+
+    /// dst = bf16(bf16 src * s) over n elements (device pointers; may be the same buffer).
+    pub fn scale_bf16(&self, src: u64, dst: u64, n: usize, s: f32) -> Result<()> {
+        let c = self.cuda();
+        let n = n as i64;
+        let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = c.stream.launch_builder(&c.scale);
+        b.arg(&src).arg(&dst).arg(&n).arg(&s);
+        unsafe { b.launch(cfg)? };
+        Ok(())
     }
 
     pub fn sync(&self) -> Result<()> {

@@ -14,6 +14,8 @@ fn p(name: &str, min: &[i64], opt: &[i64], max: &[i64]) -> Option<ProfileShape> 
 fn spec(stem: &str) -> Option<(bool, bool, fn(&str, &[i64]) -> Option<ProfileShape>)> {
     Some(match stem {
         "text" | "dur" | "caption" => (true, true, |_, _| None),
+        // text encoder for any length 8..256 (ids/mask (1, L)); output (1, L, 512)
+        "text_dyn" => (true, true, |n, _| p(n, &[1, 8], &[1, 32], &[1, 256])),
         "kv" => (true, true, |n, _| match n {
             "text_state" => p(n, &[1, 1, 512], &[3, 48, 512], &[3, 256, 512]),
             "speaker_state" => p(n, &[1, 1, 768], &[3, 16, 768], &[3, 192, 768]),

@@ -169,6 +169,22 @@ impl Dit {
     #[allow(clippy::too_many_arguments)]
     fn run_trt(&mut self, gpu: &Gpu, x: &[u16], t_len: usize, mod_ptr: u64, stat: &DitStatic,
                scratch: &mut Pool, ms: Vec<i64>) -> Result<Vec<u16>> {
+        let xb = self.pool.get(gpu, "x", x.len() * 2)?;
+        gpu.write(xb, as_bytes(x))?;
+        let xp = xb.ptr(gpu);
+        let t0 = Instant::now();
+        let (vp, vbytes) = self.enqueue_trt(gpu, xp, t_len, mod_ptr, stat, scratch, ms)?;
+        let out = gpu.read_raw(vp, vbytes)?; // waits for the plan
+        self.gpu_ms += t0.elapsed().as_secs_f64() * 1e3;
+        self.calls += 1;
+        Ok(from_bytes(&out))
+    }
+
+    /// Queue one call of a TensorRT DiT plan on the stream without waiting: `xp` is the device pointer of the
+    /// (b, T, 32) bf16 input; returns the device pointer and size of the velocity output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_trt(&mut self, gpu: &Gpu, xp: u64, t_len: usize, mod_ptr: u64, stat: &DitStatic,
+                       scratch: &mut Pool, ms: Vec<i64>) -> Result<(u64, usize)> {
         let b = stat.batch;
         let Model::Trt(e) = &self.engine else { unreachable!() };
         e.set_input_shape("x", &[b as i64, t_len as i64, LATENT_DIM as i64])?;
@@ -199,9 +215,6 @@ impl Dit {
         let sp = scratch.ptr(gpu, "shared", need)?;
         e.set_scratch(sp, need as i64);
         sig.extend([sp, need as u64]);
-        let xb = self.pool.get(gpu, "x", x.len() * 2)?;
-        gpu.write(xb, as_bytes(x))?;
-        let xp = xb.ptr(gpu);
         let Model::Trt(e) = &self.engine else { unreachable!() };
         e.set_address("x", xp)?;
         let vshape = e.shape("v")?;
@@ -220,12 +233,19 @@ impl Dit {
             sig.push(pp);
             self.last_pointer = (pp, pshape.iter().product::<i64>().max(0) as usize);
         }
-        let t0 = Instant::now();
         self.enqueue(gpu, sig)?;
-        let out = gpu.read_raw(vp, vbytes)?; // waits for the plan
-        self.gpu_ms += t0.elapsed().as_secs_f64() * 1e3;
-        self.calls += 1;
-        Ok(from_bytes(&out))
+        Ok((vp, vbytes))
+    }
+
+    pub fn is_trt(&self) -> bool {
+        matches!(self.engine, Model::Trt(_))
+    }
+
+    /// The adaLN `t` input shape for a CFG batch of `b` rows.
+    pub fn t_shape(&self, b: usize) -> Result<Vec<i64>> {
+        let mut ms = self.engine.input_shape("t")?;
+        ms[0] = b as i64;
+        Ok(ms)
     }
 
     /// The last call's velocity output (bf16 bits).
@@ -453,6 +473,9 @@ pub fn sample(
     scratch: &mut Pool,
     mut on_call: impl FnMut(usize, &Dit, &Gpu) -> Result<Ctl>,
 ) -> Result<(Option<Vec<u16>>, SampleStats)> {
+    if dit.is_trt() && !gpu.is_host() && std::env::var("KATARIBE_GPU_LOOP").map(|v| v != "0").unwrap_or(true) {
+        return sample_gpu(gpu, dit, x_init, t_len, t_schedule, cfg, cfg_slices, cond_static, mod_ptr, scratch, on_call);
+    }
     let start = Instant::now();
     let plan_before = dit.gpu_ms;
     let n = t_len * LATENT_DIM;
@@ -516,6 +539,92 @@ pub fn sample(
         }
     }
     finish(&mut stats, dit);
+    Ok((Some(x), stats))
+}
+
+/// `sample` with the whole loop on the GPU: x and the velocities stay in device buffers, the CFG combination and
+/// the Euler update are one kernel (kernels/euler.cu, same rounding as the host loop), and nothing waits for the
+/// GPU between steps (the host queues step i+1 while step i runs). Only the length-check hook reads back (the
+/// pointer at the last call) and the final x is copied to the host. Same result as `sample`, bit for bit.
+#[allow(clippy::too_many_arguments)]
+fn sample_gpu(
+    gpu: &Gpu,
+    dit: &mut Dit,
+    x_init: &[u16],
+    t_len: usize,
+    t_schedule: &[f32],
+    cfg: &CfgSetup,
+    cfg_slices: &[DitStatic],
+    cond_static: &DitStatic,
+    mod_ptr: &dyn Fn(usize, usize) -> u64,
+    scratch: &mut Pool,
+    mut on_call: impl FnMut(usize, &Dit, &Gpu) -> Result<Ctl>,
+) -> Result<(Option<Vec<u16>>, SampleStats)> {
+    let start = Instant::now();
+    let n = t_len * LATENT_DIM;
+    let mut stats = SampleStats::default();
+    let steps = t_schedule.len() - 1;
+    let rows: usize = cfg_slices.iter().map(|s| s.batch).sum();
+    // device buffers: x, the replicated plan input per batch size, all velocity rows of a step
+    let xp = dit.pool.ptr(gpu, "g.x", n * 2)?;
+    gpu.write_raw(xp, as_bytes(x_init))?;
+    let vall = dit.pool.ptr(gpu, "g.vall", rows.max(1) * n * 2)?;
+    let mut xin: Vec<(usize, u64)> = Vec::new();
+    for b in cfg_slices.iter().map(|s| s.batch).filter(|&b| b > 1) {
+        if !xin.iter().any(|(k, _)| *k == b) {
+            xin.push((b, dit.pool.ptr(gpu, &format!("g.xin{b}"), b * n * 2)?));
+        }
+    }
+    let finish = |stats: &mut SampleStats| {
+        stats.total_ms = start.elapsed().as_secs_f64() * 1e3;
+        stats.plan_ms = stats.total_ms; // the plan calls are not timed one by one any more
+        stats.host_ms = 0.0;
+    };
+    for i in 0..steps {
+        let t = t_schedule[i];
+        let dt = bf(to_bf(t_schedule[i + 1] - t));
+        let use_cfg = !cfg.scales.is_empty() && cfg.cfg_min_t <= t as f64 && t as f64 <= cfg.cfg_max_t;
+        let (v, scales): (u64, &[f32]) = if use_cfg {
+            let mut row = 0usize;
+            for (si, piece) in cfg_slices.iter().enumerate() {
+                let b = piece.batch;
+                let input = if b == 1 {
+                    xp
+                } else {
+                    let p = xin.iter().find(|(k, _)| *k == b).unwrap().1;
+                    for j in 0..b {
+                        gpu.dtod(p + (j * n * 2) as u64, xp, n * 2)?;
+                    }
+                    p
+                };
+                let (vp, vbytes) = dit.enqueue_trt(gpu, input, t_len, mod_ptr(i, b), piece, scratch, dit.t_shape(b)?)?;
+                gpu.dtod(vall + (row * n * 2) as u64, vp, vbytes.min(b * n * 2))?;
+                row += b;
+                dit.calls += 1;
+                if si == 0 {
+                    // the pointer belongs to the cond row (first slice); later slices must not count as calls
+                    if let Ctl::Stop = on_call(i, dit, gpu)? {
+                        finish(&mut stats);
+                        return Ok((None, stats));
+                    }
+                }
+            }
+            stats.calls.push(cfg.scales.len() + 1);
+            (vall, &cfg.scales)
+        } else {
+            let (vp, _) = dit.enqueue_trt(gpu, xp, t_len, mod_ptr(i, 1), cond_static, scratch, dit.t_shape(1)?)?;
+            dit.calls += 1;
+            stats.calls.push(1);
+            if let Ctl::Stop = on_call(i, dit, gpu)? {
+                finish(&mut stats);
+                return Ok((None, stats));
+            }
+            (vp, &[])
+        };
+        gpu.euler_cfg(xp, v, n, scales, dt)?;
+    }
+    let x: Vec<u16> = from_bytes(&gpu.read_raw(xp, n * 2)?);
+    finish(&mut stats);
     Ok((Some(x), stats))
 }
 

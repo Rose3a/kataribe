@@ -3,28 +3,56 @@
 use anyhow::{Result, bail};
 use base64::Engine as _;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const LIMIT: usize = 64;
 const MAX_CONTEXT_BYTES: usize = 10 * 1024 * 1024;
 
+type Items = VecDeque<(String, Vec<f32>, bool)>;
+
 pub struct ContextStore {
-    items: Mutex<VecDeque<(String, Vec<f32>, bool)>>,
+    items: Arc<Mutex<Items>>,
+    /// digests being computed after the response was sent (put_deferred); every lookup waits for them
+    pending: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl Default for ContextStore {
     fn default() -> Self {
-        ContextStore { items: Mutex::new(VecDeque::new()) }
+        ContextStore { items: Arc::new(Mutex::new(VecDeque::new())), pending: Mutex::new(Vec::new()) }
     }
 }
 
 impl ContextStore {
     pub fn put(&self, digest: &str, latent: Vec<f32>, watermarked: bool) {
-        let mut items = self.items.lock().unwrap();
+        Self::insert(&self.items, digest, latent, watermarked);
+    }
+
+    fn insert(items: &Mutex<Items>, digest: &str, latent: Vec<f32>, watermarked: bool) {
+        let mut items = items.lock().unwrap();
         items.retain(|(d, _, _)| d != digest);
         items.push_back((digest.to_string(), latent, watermarked));
         while items.len() > LIMIT {
             items.pop_front();
+        }
+    }
+
+    /// `put` with the SHA-256 of `pcm` (the WAV's data bytes) computed on another thread, off the response path.
+    /// Lookups (`get`, `alias`) wait for it, so the next line still finds this latent.
+    pub fn put_deferred(&self, pcm: Vec<u8>, latent: Vec<f32>, watermarked: bool) {
+        let items = self.items.clone();
+        let handle = std::thread::spawn(move || {
+            let digest = super::catalog::sha256_hex(&pcm);
+            Self::insert(&items, &digest, latent, watermarked);
+        });
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|h| !h.is_finished());
+        pending.push(handle);
+    }
+
+    fn wait_pending(&self) {
+        let handles: Vec<_> = self.pending.lock().unwrap().drain(..).collect();
+        for h in handles {
+            let _ = h.join();
         }
     }
 
@@ -39,6 +67,7 @@ impl ContextStore {
     }
 
     pub fn get(&self, digest: &str) -> Option<(Vec<f32>, bool)> {
+        self.wait_pending();
         let mut items = self.items.lock().unwrap();
         let pos = items.iter().position(|(d, _, _)| d == digest)?;
         let item = items.remove(pos).unwrap();

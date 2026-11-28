@@ -24,6 +24,8 @@ const MIN_SECONDS: f64 = 0.5;
 const MAX_SECONDS: f64 = 30.0;
 /// caption slot of the DiT plan; the blockwise prefix K/V is appended to it
 const CAPTION_SLOT: usize = 512;
+const TEXT_CACHE: usize = 8;
+const CAPTION_CACHE: usize = 4;
 const KV_ROW: usize = 20 * 64 * 2; // one token of one layer's K or V (heads * head_dim, bf16)
 
 /// One text as the model reads it (padded to TEXT_LEN), with the duration edge marks
@@ -131,7 +133,6 @@ pub struct Output {
     pub latent_steps: usize,
     pub pred_frames: f64,
     pub z: Vec<u16>,
-    pub text_state: Vec<u16>,
     pub t_schedule: Vec<f32>,
     pub times: Times,
     pub length_check: String,
@@ -185,6 +186,14 @@ pub struct Pipeline {
     codec_encoder: Option<crate::reference::CodecEncoder>,
     watermarker: Option<crate::watermark::Watermarker>,
     ref_cache: Option<(u64, Vec<f32>)>,
+    /// text_state per distinct (ids, mask), newest first: the text encoder is a pure function of its tokens, so a
+    /// repeated line (another seed, a retry, the same line in a lookahead pair) does not run the plan again.
+    text_cache: Vec<(Vec<i64>, Vec<u8>, DevBuf)>,
+    /// the text plan takes (1, L) for L in 8..256 (KATARIBE_TEXT_DYN=1 with plans/text_dyn.plan)
+    text_dyn: bool,
+    /// caption state (after caption_norm and the strength) per (ids, mask, strength), newest first: the caption is the
+    /// same for every line of a session, so only the first line pays for the caption plan.
+    caption_cache: Vec<(Vec<i64>, Vec<u8>, u32, DevBuf)>,
     speaker_cache: Option<(u64, DevBuf, usize)>,
     prefix_stride: usize,
     plans_dir: std::path::PathBuf,
@@ -283,7 +292,7 @@ impl Pipeline {
         let t_plans = Instant::now();
         let prefix_path = model_file(plans, "prefix");
         let mut jobs: Vec<(&str, std::path::PathBuf)> = vec![
-            ("text plan", model_file(plans, "text")),
+            ("text plan", model_file(plans, if std::env::var_os("KATARIBE_TEXT_DYN").is_some() { "text_dyn" } else { "text" })),
             ("DiT plan", dit_path.to_path_buf()),
             ("codec plan", codec_path.to_path_buf()),
             ("kv plan", model_file(plans, "kv")),
@@ -328,6 +337,8 @@ impl Pipeline {
         load_times.push(("plans (wall)".to_string(), t_plans.elapsed().as_secs_f64()));
         let mut take = |name: &str| loaded.remove(name).with_context(|| format!("{name} missing"));
         let text = take("text plan")?;
+        // a text plan built for any length 8..256 (text_dyn): encode only the used tokens
+        let text_dyn = text.min_dim("ids", 1).map(|m| (m as usize) < TEXT_LEN).unwrap_or(false);
         let dur = take("duration plan")?;
         let kv = take("kv plan")?;
         let adaln = take("adaln plan")?;
@@ -351,7 +362,7 @@ impl Pipeline {
         Ok(Pipeline { gpu, text, dur, kv, adaln, prefix, dit, codec, scratch: Pool::default(), bufs: Pool::default(),
                       rope_cos, rope_sin, enc_rope, prefix_rope, prefix_patch, zeros, adaln_cache: HashMap::new(), adaln_last: None, rng,
                       caption: None, speaker_plan: None, codec_encoder: None, watermarker: None, ref_cache: None,
-                      speaker_cache: None, prefix_stride: 0,
+                      speaker_cache: None, text_dyn, text_cache: Vec::new(), caption_cache: Vec::new(), prefix_stride: 0,
                       plans_dir: plans.to_path_buf(), max_ref_seconds: 30.54, load_times, chunk_frames: None })
     }
 
@@ -438,6 +449,17 @@ impl Pipeline {
         let _ = self.gpu.sync();
     }
 
+    /// Wait for the stream so the per-stage times mean what they say (KATARIBE_STAGE_SYNC=1). Off by default: the
+    /// stages are queued on one stream, and the first thing that needs a result (the duration read-back, the DiT
+    /// read-back) waits for all of them anyway.
+    fn stage_sync(&self) -> Result<()> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("KATARIBE_STAGE_SYNC").is_some()) {
+            self.gpu.sync()?;
+        }
+        Ok(())
+    }
+
     fn upload_to(&mut self, name: &str, bytes: &[u8]) -> Result<u64> {
         let buf = self.bufs.get(&self.gpu, name, bytes.len())?;
         self.gpu.write(buf, bytes)?;
@@ -489,12 +511,32 @@ impl Pipeline {
         if tok.ids.len() != TEXT_LEN || tok.mask.len() != TEXT_LEN {
             bail!("ids/mask must be padded to {TEXT_LEN}");
         }
-        let ids_p = self.upload_to(&format!("{name}.ids"), as_bytes(&tok.ids))?;
+        // the duration predictor reads the mask from this buffer, hit or miss
         let mask_p = self.upload_to(&format!("{name}.mask"), &tok.mask)?;
-        let outs = run_plan(&self.gpu, &self.text, &[("ids", vec![1, TEXT_LEN as i64], ids_p),
-                                                     ("mask", vec![1, TEXT_LEN as i64], mask_p)],
+        if let Some(i) = self.text_cache.iter().position(|(ids, mask, _)| *ids == tok.ids && *mask == tok.mask) {
+            let hit = self.text_cache.remove(i);
+            self.text_cache.insert(0, hit);
+            return Ok(self.text_cache[0].2.ptr(&self.gpu));
+        }
+        let ids_p = self.upload_to(&format!("{name}.ids"), as_bytes(&tok.ids))?;
+        // dynamic plan: only up to the last valid token, rounded up to 8 (rows past it are masked anyway)
+        let len = if self.text_dyn {
+            let last = tok.mask.iter().rposition(|&m| m != 0).map(|i| i + 1).unwrap_or(1);
+            (last.div_ceil(8) * 8).clamp(8, TEXT_LEN)
+        } else {
+            TEXT_LEN
+        };
+        let outs = run_plan(&self.gpu, &self.text, &[("ids", vec![1, len as i64], ids_p),
+                                                     ("mask", vec![1, len as i64], mask_p)],
                             &mut self.bufs, &format!("{name}.text."), &mut self.scratch)?;
-        Ok(outs[0].2)
+        // keep a copy (zero-padded to TEXT_LEN rows): the plan's output buffer is reused by the next request
+        let bytes = outs[0].1.iter().product::<i64>() as usize * 2;
+        let keep = self.gpu.alloc(TEXT_LEN * TEXT_DIM * 2)?;
+        let ptr = keep.ptr(&self.gpu);
+        self.gpu.dtod(ptr, outs[0].2, bytes)?;
+        self.text_cache.insert(0, (tok.ids.clone(), tok.mask.clone(), keep));
+        self.text_cache.truncate(TEXT_CACHE);
+        Ok(ptr)
     }
 
     /// Duration predictor: (predicted frames, per-token frames of the valid tokens).
@@ -539,7 +581,7 @@ impl Pipeline {
     fn conditions(&mut self, req: &Request, times: &mut Times) -> Result<Cond> {
         let t = Instant::now();
         let text_state = self.encode_text(&req.tokens, "main")?;
-        self.gpu.sync()?;
+        self.stage_sync()?;
         times.text += t.elapsed().as_secs_f64() * 1e3;
 
         // ---- speaker state: cassette embedding as is, or a voice latent through the speaker encoder;
@@ -562,9 +604,16 @@ impl Pipeline {
             if strength <= 0.0 {
                 spk = None;
             } else if strength < 1.0 {
-                let raw: Vec<u16> = from_bytes(&self.gpu.read_raw(p, n * SPEAKER_DIM * 2)?);
-                let scaled: Vec<u16> = raw.iter().map(|&v| to_bf(engine::bf(v) * strength)).collect();
-                spk = Some((self.upload_to("in.speaker_scaled", as_bytes(&scaled))?, n));
+                if self.gpu.is_host() {
+                    let raw: Vec<u16> = from_bytes(&self.gpu.read_raw(p, n * SPEAKER_DIM * 2)?);
+                    let scaled: Vec<u16> = raw.iter().map(|&v| to_bf(engine::bf(v) * strength)).collect();
+                    spk = Some((self.upload_to("in.speaker_scaled", as_bytes(&scaled))?, n));
+                } else {
+                    // on the GPU (kernels/euler.cu scale_bf16): no read-back, same rounding
+                    let dst = self.bufs.ptr(&self.gpu, "in.speaker_scaled", n * SPEAKER_DIM * 2)?;
+                    self.gpu.scale_bf16(p, dst, n * SPEAKER_DIM, strength)?;
+                    spk = Some((dst, n));
+                }
             }
         }
         let has_speaker = spk.is_some();
@@ -588,7 +637,7 @@ impl Pipeline {
             }
         }
         let has_caption = cap.is_some();
-        self.gpu.sync()?;
+        self.stage_sync()?;
         times.text += t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();
@@ -771,7 +820,7 @@ impl Pipeline {
                 cfg_slices.push(st);
             }
         }
-        self.gpu.sync()?;
+        self.stage_sync()?;
         times.kv += t.elapsed().as_secs_f64() * 1e3;
         Ok(Cond {
             text_state,
@@ -793,6 +842,12 @@ impl Pipeline {
         if self.caption.is_none() {
             self.caption = Some(Engine::load(&model_file(&self.plans_dir, "caption"))?);
         }
+        if let Some(i) = self.caption_cache.iter()
+            .position(|(ids, mask, s, _)| *ids == c.ids && *mask == c.mask && *s == c.strength.to_bits()) {
+            let hit = self.caption_cache.remove(i);
+            self.caption_cache.insert(0, hit);
+            return Ok(self.caption_cache[0].3.ptr(&self.gpu));
+        }
         let ids_p = self.upload_to("caption.ids", as_bytes(&c.ids))?;
         let mask_p = self.upload_to("caption.mask", &c.mask)?;
         let plan = self.caption.as_ref().unwrap();
@@ -800,12 +855,21 @@ impl Pipeline {
                                                ("mask", vec![1, CAPTION_LEN as i64], mask_p)],
                             &mut self.bufs, "caption.out.", &mut self.scratch)?;
         let p = outs[0].2;
-        if c.strength < 1.0 {
-            let raw: Vec<u16> = from_bytes(&self.gpu.read_raw(p, CAPTION_LEN * CAPTION_DIM * 2)?);
+        let bytes = CAPTION_LEN * CAPTION_DIM * 2;
+        let keep = self.gpu.alloc(bytes)?;
+        let kp = keep.ptr(&self.gpu);
+        if c.strength < 1.0 && !self.gpu.is_host() {
+            self.gpu.scale_bf16(p, kp, CAPTION_LEN * CAPTION_DIM, c.strength)?;
+        } else if c.strength < 1.0 {
+            let raw: Vec<u16> = from_bytes(&self.gpu.read_raw(p, bytes)?);
             let scaled: Vec<u16> = raw.iter().map(|&v| to_bf(engine::bf(v) * c.strength)).collect();
-            return self.upload_to("caption.scaled", as_bytes(&scaled));
+            self.gpu.write_raw(kp, as_bytes(&scaled))?;
+        } else {
+            self.gpu.dtod(kp, p, bytes)?;
         }
-        Ok(p)
+        self.caption_cache.insert(0, (c.ids.clone(), c.mask.clone(), c.strength.to_bits(), keep));
+        self.caption_cache.truncate(CAPTION_CACHE);
+        Ok(kp)
     }
 
     /// A saved voice latent (frames, 32) -> speaker state (1 + frames/patch tokens), cached per latent.
@@ -1075,8 +1139,7 @@ impl Pipeline {
         let (audio, kept, z, frames, head, tail) = self.finish(req, &cond, z, latent_steps, target, &mut times,
                                                                      if stream && !req.watermark { Some(sink) } else { None })?;
         times.total = start.elapsed().as_secs_f64() * 1e3;
-        let text_state: Vec<u16> = from_bytes(&self.gpu.read_raw(cond.text_state, TEXT_LEN * TEXT_DIM * 2)?);
-        Ok(Output { audio, kept_latent: kept, latent_steps: frames, pred_frames: cond.pred_frames, z, text_state,
+        Ok(Output { audio, kept_latent: kept, latent_steps: frames, pred_frames: cond.pred_frames, z,
                     t_schedule: ts, times, length_check: info, head_cut: head, tail_cut: tail })
     }
 }
