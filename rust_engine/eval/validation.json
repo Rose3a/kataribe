@@ -1,0 +1,50 @@
+{
+ "speedScale=10": {
+  "status": 200,
+  "ms": 2305,
+  "audio_s": 0.52,
+  "detail": null
+ },
+ "speedScale=0.05": {
+  "status": 200,
+  "ms": 467,
+  "audio_s": 2.6,
+  "detail": null
+ },
+ "irodori_steps=200": {
+  "status": 400,
+  "ms": 19,
+  "audio_s": null,
+  "detail": "{\"detail\":\"setInputShape failed for t\"}"
+ },
+ "irodori_steps=2.5": {
+  "status": 200,
+  "ms": 54,
+  "audio_s": 1.76,
+  "detail": null
+ },
+ "irodori_seconds=100": {
+  "status": 200,
+  "ms": 864,
+  "audio_s": 30.0,
+  "detail": null
+ },
+ "irodori_seconds=0.01": {
+  "status": 200,
+  "ms": 95,
+  "audio_s": 0.5,
+  "detail": null
+ },
+ "irodori_foo=1 (未知の項目)": {
+  "status": 200,
+  "ms": 114,
+  "audio_s": 1.76,
+  "detail": null
+ },
+ "irodori_schedule=cosine": {
+  "status": 200,
+  "ms": 119,
+  "audio_s": 1.76,
+  "detail": null
+ }
+}

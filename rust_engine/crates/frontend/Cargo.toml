@@ -1,0 +1,33 @@
+[package]
+name = "kataribe_frontend"
+version = "0.1.0"
+edition = "2024"
+description = "kataribe text front-end (cleanup, readings, vocabulary split, tokenization) ported from the Python engine"
+publish = false
+
+# standalone: not a member of the parent crate's workspace
+[workspace]
+
+[lib]
+name = "kataribe_frontend"
+path = "src/lib.rs"
+
+[[bin]]
+name = "frontend-check"
+path = "src/bin/frontend-check.rs"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
+fancy-regex = "0.17"
+regex = "1"
+unicode-normalization = "0.1.26"
+libloading = "0.9"
+flate2 = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+debug = 1

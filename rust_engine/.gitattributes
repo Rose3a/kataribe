@@ -1,0 +1,2 @@
+# bash scripts must keep LF (Git Bash fails on CRLF)
+*.sh text eol=lf

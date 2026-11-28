@@ -1,0 +1,323 @@
+<title>Rust エンジンの速度</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=Zen+Kaku+Gothic+New:wght@700&display=swap">
+<style>
+/* Layout: one reading column; summary tiles, then the overall chart, then the per-stage chart, then the full table. */
+:root {
+  --bg: #f5f6f8; --surface: #fdfdfe; --ink: #0f1720; --ink-2: #4a5361; --muted: #7d8591;
+  --grid: #e3e6ea; --axis: #c5cad2; --ring: rgba(15,23,32,0.10);
+  --py: #9aa1ab; --rs: #2a78d6; --good: #006300;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #e87ba4; --s6: #008300; --s7: #b9bec6;
+  --font-body: "Noto Sans JP", system-ui, "Segoe UI", "Yu Gothic UI", Meiryo, sans-serif;
+  --font-head: "Zen Kaku Gothic New", "Noto Sans JP", system-ui, "Yu Gothic UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0f1114; --surface: #181a1e; --ink: #eef1f5; --ink-2: #c2c8d0; --muted: #8e959f;
+  --grid: #2a2e34; --axis: #3a3f46; --ring: rgba(255,255,255,0.10);
+  --py: #6f7680; --rs: #3987e5; --good: #0ca30c;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #0ca30c; --s7: #555b63;
+  color-scheme: dark; } }
+:root[data-theme="dark"] {
+  --bg: #0f1114; --surface: #181a1e; --ink: #eef1f5; --ink-2: #c2c8d0; --muted: #8e959f;
+  --grid: #2a2e34; --axis: #3a3f46; --ring: rgba(255,255,255,0.10);
+  --py: #6f7680; --rs: #3987e5; --good: #0ca30c;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #0ca30c; --s7: #555b63;
+  color-scheme: dark; }
+body { background: var(--bg); color: var(--ink); font-family: var(--font-body); line-height: 1.7; }
+.wrap { max-width: 960px; margin: 0 auto; padding-block: 40px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 40px; }
+h1, h2 { font-family: var(--font-head); text-wrap: balance; margin: 0; line-height: 1.35; }
+h1 { font-size: 1.9rem; }
+h2 { font-size: 1.3rem; }
+p { margin: 0; max-width: 68ch; }
+.lead { color: var(--ink-2); }
+.meta { display: flex; flex-wrap: wrap; gap: 6px 10px; margin-top: 12px; }
+.chip { font-size: 0.78rem; color: var(--ink-2); border: 1px solid var(--ring); border-radius: 999px; padding: 2px 10px; background: var(--surface); }
+header { display: grid; gap: 8px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+.tile { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 14px 16px; display: grid; gap: 4px; min-width: 0; }
+.tile .label { font-size: 0.8rem; color: var(--ink-2); }
+.tile .value { font-size: 1.7rem; font-weight: 700; line-height: 1.2; }
+.tile .value small { font-size: 0.9rem; font-weight: 500; color: var(--ink-2); margin-left: 2px; }
+.tile .from { font-size: 0.82rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.tile .delta { font-size: 0.82rem; color: var(--good); font-weight: 500; }
+section { display: grid; gap: 14px; min-width: 0; }
+.panel { background: var(--surface); border: 1px solid var(--ring); border-radius: 12px; padding: 16px; min-width: 0; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.82rem; color: var(--ink-2); margin-bottom: 8px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.chart { width: 100%; position: relative; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart text { font-family: var(--font-body); }
+.tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--bg); font-size: 0.78rem; line-height: 1.5;
+  padding: 6px 9px; border-radius: 6px; white-space: nowrap; transform: translate(-50%, calc(-100% - 10px)); z-index: 5; }
+.note { font-size: 0.85rem; color: var(--ink-2); }
+.tablewrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--ring); border-radius: 12px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.82rem; font-variant-numeric: tabular-nums; }
+th, td { padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+thead th { color: var(--ink-2); font-weight: 500; background: var(--surface); }
+tbody tr:last-child td { border-bottom: none; }
+td.faster { color: var(--good); font-weight: 500; }
+ul.notes { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; font-size: 0.88rem; color: var(--ink-2); max-width: 72ch; }
+@media (max-width: 520px) { h1 { font-size: 1.5rem; } .tile .value { font-size: 1.45rem; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>Rust エンジンの速度</h1>
+    <p class="lead">kataribe のエディタが使う HTTP の口に、Python のエンジン（今の editor_engine）と Rust のエンジンへ同じ問い合わせを同じ順に送り、全体の時間と、各エンジンが自分で記録した段階ごとの時間を比べました。</p>
+    <div class="meta" id="meta"></div>
+  </header>
+
+  <div class="tiles" id="tiles"></div>
+
+  <section>
+    <h2>全体：1回の合成にかかる時間</h2>
+    <p class="note" id="overall-note"></p>
+    <div class="panel">
+      <div class="legend"><span><i style="background:var(--py)"></i>Python</span><span><i style="background:var(--rs)"></i>Rust</span></div>
+      <div class="chart" id="overall"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>細かいところ：段階ごとの内訳</h2>
+    <p class="note">各条件の平均（ms）。上の棒が Python、下の棒が Rust。棒にカーソルを当てると値が出ます。</p>
+    <div class="panel">
+      <div class="legend" id="stage-legend"></div>
+      <div class="chart" id="stages"></div>
+    </div>
+    <p class="note" id="stage-note"></p>
+  </section>
+
+  <section>
+    <h2>起動とストリーミング</h2>
+    <div class="panel"><div class="legend"><span><i style="background:var(--py)"></i>Python</span><span><i style="background:var(--rs)"></i>Rust</span></div><div class="chart" id="startup"></div></div>
+  </section>
+
+  <section>
+    <h2>全部の数字</h2>
+    <div class="tablewrap"><table id="table"></table></div>
+    <div class="tablewrap"><table id="rust-table"></table></div>
+  </section>
+
+  <section>
+    <h2>測り方</h2>
+    <ul class="notes" id="notes"></ul>
+  </section>
+</div>
+
+<script>
+const DATA = {"py": {"ready_s": 8.26403879999998, "first_synthesis_s": 46.17132219998166, "start_to_first_audio_s": 54.48277020000387, "conds": {"short": {"n": 8, "wall_median": 196.93, "wall_mean": 196.23125, "wall_p90": 203.01, "audio_median": 1.3399999999999999, "passes_mean": 1.0, "stages_mean": {"cond": 15.7625, "audio_in": 0.23750000000000002, "sampling": 127.1375, "trim": 13.575, "decode": 13.9375, "watermark": 0.0, "other": 25.581249999999986}, "raw_mean": {"decode_latent": 13.9375, "edge_trim": 13.575, "predict_duration": 15.4625, "prepare_reference": 0.23750000000000002, "sample_rf": 127.1375, "tokenize_text": 0.3, "unpatchify_latent": 0.0}, "first_round_wall_mean": 168.095, "first_round_max": 180.02, "lookahead_used": 0, "prefix_used": 0}, "medium": {"n": 8, "wall_median": 279.96000000000004, "wall_mean": 281.79, "wall_p90": 305.35, "audio_median": 5.140000000000001, "passes_mean": 1.0, "stages_mean": {"cond": 15.5625, "audio_in": 0.25, "sampling": 183.25, "trim": 17.925, "decode": 39.8375, "watermark": 0.0, "other": 24.965000000000007}, "raw_mean": {"decode_latent": 39.8375, "edge_trim": 17.925, "predict_duration": 15.15, "prepare_reference": 0.25, "sample_rf": 183.25, "tokenize_text": 0.41250000000000003, "unpatchify_latent": 0.0}, "first_round_wall_mean": 263.9325, "first_round_max": 280.43, "lookahead_used": 0, "prefix_used": 0}, "long": {"n": 8, "wall_median": 482.96, "wall_mean": 489.43625, "wall_p90": 495.17, "audio_median": 13.34, "passes_mean": 1.0, "stages_mean": {"cond": 16.5, "audio_in": 0.21250000000000002, "sampling": 327.825, "trim": 17.2375, "decode": 97.575, "watermark": 0.0, "other": 30.086249999999986}, "raw_mean": {"decode_latent": 97.575, "edge_trim": 17.2375, "predict_duration": 15.8, "prepare_reference": 0.21250000000000002, "sample_rf": 327.825, "tokenize_text": 0.7, "unpatchify_latent": 0.0}, "first_round_wall_mean": 510.065, "first_round_max": 538.51, "lookahead_used": 0, "prefix_used": 0}, "no_speaker": {"n": 8, "wall_median": 371.735, "wall_mean": 378.57625, "wall_p90": 458.0, "audio_median": 4.68, "passes_mean": 1.0, "stages_mean": {"cond": 131.23749999999998, "audio_in": 0.25, "sampling": 165.675, "trim": 19.525, "decode": 41.8, "watermark": 0.0, "other": 20.08875000000002}, "raw_mean": {"decode_latent": 41.8, "edge_trim": 19.525, "predict_duration": 130.7125, "prepare_reference": 0.25, "sample_rf": 165.675, "tokenize_text": 0.525, "unpatchify_latent": 0.0}, "first_round_wall_mean": 377.35, "first_round_max": 496.54, "lookahead_used": 0, "prefix_used": 0}, "reply": {"n": 10, "wall_median": 172.6, "wall_mean": 175.177, "wall_p90": 195.8, "audio_median": 1.0, "passes_mean": 1.0, "stages_mean": {"cond": 15.1, "audio_in": 0.22000000000000003, "sampling": 120.18999999999998, "trim": 10.65, "decode": 11.01, "watermark": 0.0, "other": 18.007000000000012}, "raw_mean": {"decode_latent": 11.01, "edge_trim": 10.65, "predict_duration": 14.84, "prepare_reference": 0.22000000000000003, "sample_rf": 120.18999999999998, "tokenize_text": 0.26, "unpatchify_latent": 0.0}, "first_round_wall_mean": 190.154, "first_round_max": 201.09, "lookahead_used": 0, "prefix_used": 0}, "chain": {"n": 12, "wall_median": 298.66499999999996, "wall_mean": 319.56583333333333, "wall_p90": 362.23, "audio_median": 3.94, "passes_mean": 1.1666666666666667, "stages_mean": {"cond": 15.033333333333333, "audio_in": 0.25, "sampling": 203.38333333333333, "trim": 17.325, "decode": 32.24166666666667, "watermark": 0.0, "other": 51.3325}, "raw_mean": {"decode_latent": 32.24166666666667, "edge_trim": 17.325, "encode_prefix": 22.40833333333333, "predict_duration": 14.616666666666667, "prepare_reference": 0.25, "sample_rf": 180.975, "tokenize_text": 0.4166666666666667, "unpatchify_latent": 0.0}, "first_round_wall_mean": 334.25166666666667, "first_round_max": 468.69, "lookahead_used": 0, "prefix_used": 10}, "lookahead": {"n": 12, "wall_median": 318.22, "wall_mean": 331.2608333333333, "wall_p90": 400.09, "audio_median": 3.94, "passes_mean": 1.1666666666666667, "stages_mean": {"cond": 15.441666666666668, "audio_in": 0.25, "sampling": 210.88333333333333, "trim": 16.925, "decode": 31.558333333333334, "watermark": 0.0, "other": 56.20250000000001}, "raw_mean": {"decode_latent": 31.558333333333334, "edge_trim": 16.925, "encode_prefix": 23.358333333333334, "predict_duration": 14.991666666666667, "prepare_reference": 0.25, "sample_rf": 187.525, "tokenize_text": 0.45, "unpatchify_latent": 0.0}, "first_round_wall_mean": 330.36833333333334, "first_round_max": 467.8, "lookahead_used": 0, "prefix_used": 10}, "caption": {"n": 8, "wall_median": 417.77, "wall_mean": 425.8325, "wall_p90": 478.7, "audio_median": 5.12, "passes_mean": 1.0, "stages_mean": {"cond": 37.625, "audio_in": 0.23750000000000002, "sampling": 302.425, "trim": 17.8125, "decode": 39.925000000000004, "watermark": 0.0, "other": 27.807499999999983}, "raw_mean": {"decode_latent": 39.925000000000004, "edge_trim": 17.8125, "predict_duration": 37.2, "prepare_reference": 0.23750000000000002, "sample_rf": 302.425, "tokenize_text": 0.42500000000000004, "unpatchify_latent": 0.0}, "first_round_wall_mean": 470.39500000000004, "first_round_max": 560.34, "lookahead_used": 0, "prefix_used": 0}, "reference": {"n": 4, "wall_median": 603.23, "wall_mean": 604.725, "wall_p90": 643.23, "audio_median": 5.82, "passes_mean": 1.0, "stages_mean": {"cond": 108.275, "audio_in": 6.475, "sampling": 321.275, "trim": 18.675, "decode": 46.3, "watermark": 68.725, "other": 35.0}, "raw_mean": {"decode_latent": 46.3, "edge_trim": 18.675, "predict_duration": 107.825, "prepare_reference": 6.475, "sample_rf": 321.275, "silentcipher_watermark": 68.725, "tokenize_text": 0.45, "unpatchify_latent": 0.0}, "first_round_wall_mean": 1229.4650000000001, "first_round_max": 1840.65, "lookahead_used": 0, "prefix_used": 0}, "stream_m": {"n": 8, "wall_median": 266.43, "wall_mean": 286.50874999999996, "wall_p90": 352.99, "audio_median": 5.140000000000001, "passes_mean": 1.0, "stages_mean": {"cond": 15.4875, "audio_in": 0.2375, "sampling": 193.7625, "trim": 17.8, "decode": 39.75, "watermark": 0.0, "other": 19.47124999999999}, "raw_mean": {"decode_latent": 39.75, "edge_trim": 17.8, "predict_duration": 15.025, "prepare_reference": 0.2375, "sample_rf": 193.7625, "tokenize_text": 0.4625, "unpatchify_latent": 0.0}, "first_audio_median": 265.315, "first_round_wall_mean": 313.73, "first_round_max": 368.6, "lookahead_used": 0, "prefix_used": 0}, "stream_l": {"n": 8, "wall_median": 493.575, "wall_mean": 501.78499999999997, "wall_p90": 513.67, "audio_median": 13.34, "passes_mean": 1.0, "stages_mean": {"cond": 16.0875, "audio_in": 0.21250000000000002, "sampling": 326.45, "trim": 17.7, "decode": 103.5875, "watermark": 0.0, "other": 37.747499999999995}, "raw_mean": {"decode_latent": 103.5875, "edge_trim": 17.7, "predict_duration": 15.375, "prepare_reference": 0.21250000000000002, "sample_rf": 326.45, "tokenize_text": 0.7125, "unpatchify_latent": 0.0}, "first_audio_median": 491.985, "first_round_wall_mean": 491.89, "first_round_max": 508.27, "lookahead_used": 0, "prefix_used": 0}}}, "rs": {"ready_s": 2.188791799999308, "first_synthesis_s": 3.3930207999947015, "start_to_first_audio_s": 5.583609599998454, "conds": {"short": {"n": 8, "wall_median": 112.51, "wall_mean": 110.76875, "wall_p90": 118.35, "audio_median": 1.3399999999999999, "passes_mean": 1.0, "stages_mean": {"cond": 8.94875, "audio_in": 0.0, "sampling": 69.23875, "trim": 12.21, "decode": 11.9125, "watermark": 0.0, "other": 8.458750000000002}, "raw_mean": {"adaln": 0.0, "audio_in": 0.0, "decode": 11.9125, "dur": 0.7637499999999999, "kv": 2.3362499999999997, "pipeline": 102.40875, "plan": 64.945, "prepare": 0.615, "sample": 66.9025, "text": 8.185, "total": 104.86, "trim": 12.21, "wait": 0.20875, "watermark": 0.0, "wav": 1.6275}, "first_round_wall_mean": 111.88250000000001, "first_round_max": 117.43, "lookahead_used": 0, "prefix_used": 0}, "medium": {"n": 8, "wall_median": 205.725, "wall_mean": 205.75125, "wall_p90": 219.36, "audio_median": 5.140000000000001, "passes_mean": 1.0, "stages_mean": {"cond": 9.223749999999999, "audio_in": 0.0, "sampling": 126.6975, "trim": 17.07125, "decode": 38.27375, "watermark": 0.0, "other": 14.484999999999996}, "raw_mean": {"adaln": 0.0, "audio_in": 0.0, "decode": 38.27375, "dur": 0.7725, "kv": 2.1825, "pipeline": 191.3675, "plan": 121.92625000000001, "prepare": 0.99625, "sample": 124.515, "text": 8.45125, "total": 198.70375, "trim": 17.07125, "wait": 0.2175, "watermark": 0.0, "wav": 6.11875}, "first_round_wall_mean": 200.1, "first_round_max": 210.14, "lookahead_used": 0, "prefix_used": 0}, "long": {"n": 8, "wall_median": 418.985, "wall_mean": 426.8075, "wall_p90": 459.54, "audio_median": 13.36, "passes_mean": 1.0, "stages_mean": {"cond": 8.81125, "audio_in": 0.0, "sampling": 275.15375, "trim": 16.4575, "decode": 96.91375, "watermark": 0.0, "other": 29.47125000000002}, "raw_mean": {"adaln": 0.0, "audio_in": 0.0, "decode": 96.91375, "dur": 0.7775, "kv": 2.54, "pipeline": 397.50625, "plan": 269.3075, "prepare": 1.40625, "sample": 272.61375, "text": 8.03375, "total": 415.4125, "trim": 16.4575, "wait": 0.21, "watermark": 0.0, "wav": 16.29}, "first_round_wall_mean": 451.8475, "first_round_max": 552.99, "lookahead_used": 0, "prefix_used": 0}, "no_speaker": {"n": 8, "wall_median": 170.505, "wall_mean": 167.26, "wall_p90": 175.34, "audio_median": 4.68, "passes_mean": 1.0, "stages_mean": {"cond": 9.49875, "audio_in": 0.0, "sampling": 91.24, "trim": 16.575, "decode": 34.885, "watermark": 0.0, "other": 15.061250000000001}, "raw_mean": {"adaln": 0.0, "audio_in": 0.0, "decode": 34.885, "dur": 0.925, "kv": 1.8725, "pipeline": 152.34875, "plan": 86.88374999999999, "prepare": 0.59625, "sample": 89.3675, "text": 8.57375, "total": 159.03125, "trim": 16.575, "wait": 0.225, "watermark": 0.0, "wav": 5.865}, "first_round_wall_mean": 167.9875, "first_round_max": 183.07, "lookahead_used": 0, "prefix_used": 0}, "reply": {"n": 10, "wall_median": 107.525, "wall_mean": 107.38499999999999, "wall_p90": 118.03, "audio_median": 1.0, "passes_mean": 1.0, "stages_mean": {"cond": 9.858, "audio_in": 0.0, "sampling": 68.418, "trim": 9.625, "decode": 10.509, "watermark": 0.0, "other": 8.975000000000001}, "raw_mean": {"adaln": 0.001, "audio_in": 0.0, "decode": 10.509, "dur": 0.705, "kv": 2.1390000000000002, "pipeline": 98.603, "plan": 64.274, "prepare": 0.671, "sample": 66.27799999999999, "text": 9.153, "total": 100.728, "trim": 9.625, "wait": 0.202, "watermark": 0.0, "wav": 1.25}, "first_round_wall_mean": 110.09, "first_round_max": 123.92, "lookahead_used": 0, "prefix_used": 0}, "chain": {"n": 12, "wall_median": 200.46, "wall_mean": 209.35416666666666, "wall_p90": 240.09, "audio_median": 3.92, "passes_mean": 1.1666666666666667, "stages_mean": {"cond": 9.821666666666667, "audio_in": 0.0, "sampling": 134.40583333333333, "trim": 16.923333333333336, "decode": 30.805000000000003, "watermark": 0.0, "other": 17.39833333333334}, "raw_mean": {"adaln": 0.0016666666666666668, "audio_in": 0.0, "decode": 30.805000000000003, "dur": 0.8683333333333333, "kv": 6.359999999999999, "pipeline": 192.13750000000002, "plan": 125.01833333333333, "prepare": 6.226666666666667, "sample": 128.04416666666665, "text": 8.953333333333333, "total": 203.38833333333332, "trim": 16.923333333333336, "wait": 0.22416666666666665, "watermark": 0.0, "wav": 4.798333333333333}, "first_round_wall_mean": 214.11166666666668, "first_round_max": 284.93, "lookahead_used": 0, "prefix_used": 10}, "lookahead": {"n": 12, "wall_median": 360.405, "wall_mean": 344.6933333333333, "wall_p90": 404.09, "audio_median": 3.52, "passes_mean": 1.0, "stages_mean": {"cond": 18.745, "audio_in": 0.0, "sampling": 192.01583333333335, "trim": 73.80416666666666, "decode": 31.010833333333334, "watermark": 0.0, "other": 29.11749999999998}, "raw_mean": {"adaln": 0.0, "audio_in": 0.0, "decode": 31.010833333333334, "dur": 9.543333333333333, "kv": 7.491666666666667, "pipeline": 315.81666666666666, "plan": 180.31166666666664, "prepare": 6.913333333333333, "sample": 184.52416666666667, "text": 9.201666666666666, "total": 328.80333333333334, "trim": 73.80416666666666, "wait": 0.2625, "watermark": 0.0, "wav": 5.81}, "first_round_wall_mean": 301.6983333333333, "first_round_max": 369.24, "lookahead_used": 10, "prefix_used": 10}, "caption": {"n": 8, "wall_median": 373.25, "wall_mean": 400.95, "wall_p90": 439.37, "audio_median": 5.12, "passes_mean": 1.0, "stages_mean": {"cond": 27.385, "audio_in": 0.0, "sampling": 298.28999999999996, "trim": 17.1025, "decode": 38.085, "watermark": 0.0, "other": 20.08750000000004}, "raw_mean": {"adaln": 0.00125, "audio_in": 0.0, "decode": 38.085, "dur": 1.01875, "kv": 3.90875, "pipeline": 381.075, "plan": 288.12625, "prepare": 1.2825, "sample": 294.38, "text": 26.36625, "total": 390.36125, "trim": 17.1025, "wait": 0.26375, "watermark": 0.0, "wav": 7.7387500000000005}, "first_round_wall_mean": 620.5325, "first_round_max": 1375.41, "lookahead_used": 0, "prefix_used": 0}, "reference": {"n": 4, "wall_median": 468.53499999999997, "wall_mean": 473.83500000000004, "wall_p90": 468.67, "audio_median": 5.140000000000001, "passes_mean": 2.0, "stages_mean": {"cond": 9.080000000000002, "audio_in": 0.37, "sampling": 266.2975, "trim": 16.1725, "decode": 36.56, "watermark": 128.8825, "other": 16.47250000000001}, "raw_mean": {"adaln": 0.01, "audio_in": 0.37, "decode": 36.56, "dur": 0.9199999999999999, "kv": 2.4525, "pipeline": 457.27250000000004, "plan": 258.63, "prepare": 0.825, "sample": 263.835, "text": 8.16, "total": 464.5725, "trim": 16.1725, "wait": 0.2275, "watermark": 128.8825, "wav": 5.875}, "first_round_wall_mean": 1159.37, "first_round_max": 1832.46, "lookahead_used": 0, "prefix_used": 0}, "stream_m": {"n": 8, "wall_median": 245.10000000000002, "wall_mean": 244.03125, "wall_p90": 270.89, "audio_median": 5.140000000000001, "passes_mean": 1.0, "stages_mean": {"cond": 9.40125, "audio_in": 0.0, "sampling": 130.53, "trim": 16.5675, "decode": 65.645, "watermark": 0.0, "other": 21.88750000000001}, "raw_mean": {"adaln": 0.0, "audio_in": 0.0, "decode": 65.645, "dur": 0.79375, "kv": 2.13, "pipeline": 222.2625, "plan": 125.5725, "prepare": 1.03375, "sample": 128.4, "text": 8.6075, "total": 229.6125, "trim": 16.5675, "wait": 0.1925, "watermark": 0.0, "wav": 6.12375}, "first_audio_median": 186.85, "first_round_wall_mean": 250.3425, "first_round_max": 286.81, "lookahead_used": 0, "prefix_used": 0}, "stream_l": {"n": 8, "wall_median": 499.925, "wall_mean": 499.1925, "wall_p90": 533.97, "audio_median": 13.36, "passes_mean": 1.0, "stages_mean": {"cond": 9.20125, "audio_in": 0.0, "sampling": 267.88124999999997, "trim": 16.23375, "decode": 155.315, "watermark": 0.0, "other": 50.561250000000015}, "raw_mean": {"adaln": 0.0, "audio_in": 0.0, "decode": 155.315, "dur": 0.82875, "kv": 2.14375, "pipeline": 448.7475, "plan": 262.3825, "prepare": 1.5325, "sample": 265.7375, "text": 8.3725, "total": 466.77, "trim": 16.23375, "wait": 0.18875, "watermark": 0.0, "wav": 16.302500000000002}, "first_audio_median": 328.355, "first_round_wall_mean": 520.4725, "first_round_max": 554.19, "lookahead_used": 0, "prefix_used": 0}}}, "meta": {"chips": ["2026-11-27", "RTX 3060 12GB", "つくよみちゃん・seed 1001", "16 ステップ・CFG 3/3/3", "語彙分割 −13＋文節", "各条件 3 周・2〜3 周目を集計"], "overall_note": "中央値。Rust は短文で 84 ms（43%）、長文で 64 ms（13%）速くなりました。差がいちばん大きいのは話者なし（−201 ms）で、Python は話者なしのときの条件づけに 131 ms かかっています。ストリーミングの長文だけはほぼ同じです（下の「起動とストリーミング」を参照）。", "stage_note": "差の大半はサンプリングです（多くの条件で −50〜−75 ms、キャプションありはほぼ同じ）。DiT の plan は両方とも同じものなので、差は plan の外側、つまり文脈 K/V の作り方と、サンプリング中の二度手間・同期から来ています。デコードと末尾処理は同じ codec plan を使うので差がありません。Rust のほうが遅いのは透かし（129 ms 対 69 ms、CPU でのリサンプル）と、ストリーミングの窓ごとのデコード（長文 155 ms 対 104 ms）の2つです。", "notes": ["Python は今の editor_engine（TensorRT・W8A8）、Rust は kataribe-rs serve。同じ PC で1つずつ動かし、同じ問い合わせを同じ順に送りました。設定はあなたのエディタの設定（続けて生成オン・先読みオフ・長さの測り直しオン）です。", "全体の時間は、クライアントから見た HTTP の往復です。段階ごとの時間は各エンジンが自分で記録した値で、Python は [runtime] のログ、Rust は stages のログから取りました。「その他」は全体から段階の和を引いた残りです。", "Python のテキスト整形・読み・語彙分割には記録がないので、「その他」に入っています。Rust ではこの部分が 1 ms 前後です。", "1 周目は初めて使う部品の読み込みを含むので集計から外しました。キャプションの初回は Rust 1.4 秒・Python 0.56 秒（Rust は caption の plan を初めて使うときに読み込む）、参照音声の初回はどちらも約 1.8 秒です。", "先読みは、Python が設定オフで次の行を使わないため比較から外しました。Rust はこの計測の時点では設定を見ずに先読みしていました（計測後に直しました）。先読みをオンにした Rust は 1行 360 ms、続き生成だけなら 200 ms です。", "参照音声ありでは、Rust が長さの測り直しで作り直し（152→132 フレーム、2 パス）、Python は作り直していません（153 フレーム）。2 パス分を含めても Rust のほうが速いです。判断が分かれる理由はまだ調べていません。", "ストリーミングは、Python の editor_engine がこの設定では最後にまとめて送るため（150 回とも一括デコード）、最初の音が届く時間と全体の時間がほぼ同じです。", "計測中、負荷試験用の Rust サーバーが待機状態で残っていました（計算はしていません）。"]}};
+const COND = {
+  short: "短文", medium: "中文", long: "長文", no_speaker: "中文・話者なし", reply: "短い返事（長さの測り直し）",
+  chain: "続き生成（前の行につなぐ）", caption: "キャプションあり", reference: "参照音声あり",
+  stream_m: "ストリーミング・中文", stream_l: "ストリーミング・長文"
+};
+const STAGES = [
+  ["cond", "条件づけ・長さ予測", "--s1"], ["audio_in", "参照・前の行の音声", "--s2"], ["sampling", "サンプリング（K/V・adaLN・DiT 16回）", "--s3"],
+  ["trim", "末尾処理（先読みの切り・無音）", "--s4"], ["decode", "デコード（codec）", "--s5"], ["watermark", "透かし", "--s6"], ["other", "その他（HTTP・テキスト処理・WAV など）", "--s7"]
+];
+const order = Object.keys(COND).filter(k => DATA.py.conds[k] && DATA.rs.conds[k]);
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const fmt = (v, d = 0) => v.toLocaleString("ja-JP", { minimumFractionDigits: d, maximumFractionDigits: d });
+const pct = (a, b) => { const v = Math.round((b - a) / a * 100); return `${v < 0 ? "−" : "+"}${Math.abs(v)}`; };
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs, parent, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function niceMax(v) {
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  for (const m of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p;
+  return 10 * p;
+}
+function ticks(max) {
+  const p = Math.pow(10, Math.floor(Math.log10(max)));
+  let step = p;
+  for (const s of [p / 5, p / 4, p / 2, p, 2 * p]) if (max / s <= 6) { step = s; break; }
+  const out = [];
+  for (let t = 0; t <= max + 1e-9; t += step) out.push(t);
+  return out;
+}
+// round data-end, square at the baseline
+function barPath(x, y, w, h, r) {
+  r = Math.min(r, w, h / 2);
+  if (w <= 0) return "";
+  return `M${x},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h - r}Q${x + w},${y + h} ${x + w - r},${y + h}H${x}Z`;
+}
+// tooltip
+function attachTip(container) {
+  const tip = document.createElement("div");
+  tip.className = "tip"; tip.hidden = true; container.appendChild(tip);
+  container.addEventListener("pointermove", e => {
+    const t = e.target.closest("[data-tip]");
+    if (!t) { tip.hidden = true; return; }
+    const box = container.getBoundingClientRect();
+    tip.innerHTML = t.getAttribute("data-tip");
+    tip.style.left = Math.min(Math.max(e.clientX - box.left, 80), box.width - 80) + "px";
+    tip.style.top = (e.clientY - box.top) + "px";
+    tip.hidden = false;
+  });
+  container.addEventListener("pointerleave", () => { tip.hidden = true; });
+}
+
+function header() {
+  const m = DATA.meta;
+  document.getElementById("meta").innerHTML = m.chips.map(c => `<span class="chip">${c}</span>`).join("");
+  const p = DATA.py, r = DATA.rs, c = k => [p.conds[k], r.conds[k]];
+  const tiles = [
+    ["起動して最初の音声が返るまで", p.start_to_first_audio_s, r.start_to_first_audio_s, "秒", 1],
+    [`中文 1行（音声 ${fmt(c("medium")[0].audio_median, 1)} 秒）`, c("medium")[0].wall_median, c("medium")[1].wall_median, "ms", 0],
+    [`長文 1行（音声 ${fmt(c("long")[0].audio_median, 1)} 秒）`, c("long")[0].wall_median, c("long")[1].wall_median, "ms", 0],
+    ["続き生成 1行", c("chain")[0].wall_median, c("chain")[1].wall_median, "ms", 0],
+  ];
+  document.getElementById("tiles").innerHTML = tiles.map(([label, a, b, unit, d]) => `
+    <div class="tile"><div class="label">${label}</div>
+      <div class="value">${fmt(b, d)}<small>${unit}</small></div>
+      <div class="from">Python ${fmt(a, d)} ${unit} → Rust</div>
+      <div class="delta">${b < a ? "−" : "+"}${fmt(Math.abs(a - b), d)} ${unit}（${pct(a, b)}%）</div></div>`).join("");
+}
+
+function overall() {
+  const box = document.getElementById("overall");
+  box.innerHTML = "";
+  const W = Math.max(box.clientWidth, 320), narrow = W < 560;
+  const labelW = narrow ? 0 : 200, rowH = narrow ? 64 : 44, top = 8, axisH = 26, right = narrow ? 70 : 130;
+  const H = top + order.length * rowH + axisH;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "条件ごとの合成時間の中央値" }, box);
+  const max = niceMax(Math.max(...order.map(k => Math.max(DATA.py.conds[k].wall_median, DATA.rs.conds[k].wall_median))));
+  const x0 = labelW, x1 = W - right, sx = v => x0 + (x1 - x0) * v / max;
+  const tk = ticks(max);
+  tk.forEach((t, ti) => {
+    el("line", { x1: sx(t), x2: sx(t), y1: top, y2: H - axisH, stroke: css("--grid"), "stroke-width": 1 }, svg);
+    el("text", { x: sx(t), y: H - 8, "text-anchor": "middle", "font-size": 11, fill: css("--muted") }, svg, ti === tk.length - 1 ? `${fmt(t)} ms` : fmt(t));
+  });
+  order.forEach((k, i) => {
+    const y = top + i * rowH, a = DATA.py.conds[k], b = DATA.rs.conds[k];
+    const barTop = narrow ? y + 24 : y + 8;
+    el("text", { x: narrow ? 0 : 0, y: narrow ? y + 16 : y + 23, "font-size": 12.5, fill: css("--ink") }, svg, COND[k]);
+    if (!narrow) el("text", { x: 0, y: y + 38, "font-size": 11, fill: css("--muted") }, svg, `音声 ${fmt(a.audio_median, 2)} 秒`);
+    [[a, "--py", "Python"], [b, "--rs", "Rust"]].forEach(([c, color, name], j) => {
+      const yy = barTop + j * 14;
+      const p = el("path", { d: barPath(x0, yy, sx(c.wall_median) - x0, 12, 4), fill: css(color),
+        "data-tip": `${COND[k]}・${name}<br>中央値 ${fmt(c.wall_median, 1)} ms ／ 平均 ${fmt(c.wall_mean, 1)} ms<br>${c.n} 回、音声 ${fmt(c.audio_median, 2)} 秒` }, svg);
+      el("text", { x: sx(c.wall_median) + 6, y: yy + 10, "font-size": 11, fill: css("--ink-2") }, svg, fmt(c.wall_median));
+    });
+    el("text", { x: W, y: barTop + 20, "text-anchor": "end", "font-size": 12, "font-weight": 500,
+      fill: b.wall_median < a.wall_median ? css("--good") : css("--ink-2") }, svg,
+      `${b.wall_median < a.wall_median ? "−" : "+"}${fmt(Math.abs(a.wall_median - b.wall_median))} ms（${pct(a.wall_median, b.wall_median)}%）`);
+  });
+  el("line", { x1: x0, x2: x0, y1: top, y2: H - axisH, stroke: css("--axis"), "stroke-width": 1 }, svg);
+  attachTip(box);
+}
+
+function stages() {
+  document.getElementById("stage-legend").innerHTML = STAGES.map(([, label, c]) => `<span><i style="background:var(${c})"></i>${label}</span>`).join("");
+  const box = document.getElementById("stages");
+  box.innerHTML = "";
+  const W = Math.max(box.clientWidth, 320);
+  const labelW = 56, rowH = 64, top = 6, axisH = 26, right = 56, barH = 14;
+  const H = top + order.length * rowH + axisH;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "段階ごとの時間の内訳" }, box);
+  const total = c => STAGES.reduce((s, [key]) => s + c.stages_mean[key], 0);
+  const max = niceMax(Math.max(...order.map(k => Math.max(total(DATA.py.conds[k]), total(DATA.rs.conds[k])))));
+  const x0 = labelW, x1 = W - right, sx = v => (x1 - x0) * v / max;
+  const tk = ticks(max);
+  tk.forEach((t, ti) => {
+    el("line", { x1: x0 + sx(t), x2: x0 + sx(t), y1: top, y2: H - axisH, stroke: css("--grid"), "stroke-width": 1 }, svg);
+    el("text", { x: x0 + sx(t), y: H - 8, "text-anchor": "middle", "font-size": 11, fill: css("--muted") }, svg, ti === tk.length - 1 ? `${fmt(t)} ms` : fmt(t));
+  });
+  order.forEach((k, i) => {
+    const y = top + i * rowH;
+    el("text", { x: 0, y: y + 13, "font-size": 12.5, fill: css("--ink") }, svg, COND[k]);
+    [["py", "Python"], ["rs", "Rust"]].forEach(([eng, name], j) => {
+      const c = DATA[eng].conds[k];
+      const yy = y + 20 + j * (barH + 4);
+      el("text", { x: x0 - 8, y: yy + 11, "text-anchor": "end", "font-size": 10.5, fill: css("--muted") }, svg, name);
+      let x = x0;
+      const segs = STAGES.filter(([key]) => c.stages_mean[key] > 0.05);
+      segs.forEach(([key, label, color], si) => {
+        const w = sx(c.stages_mean[key]);
+        const last = si === segs.length - 1;
+        const gap = last ? 0 : Math.min(2, w / 3);
+        const d = last ? barPath(x, yy, w, barH, 4) : `M${x},${yy}h${Math.max(w - gap, 0.5)}v${barH}h${-Math.max(w - gap, 0.5)}Z`;
+        el("path", { d, fill: css(color), "data-tip": `${COND[k]}・${name}<br>${label}: ${fmt(c.stages_mean[key], 1)} ms` }, svg);
+        x += w;
+      });
+      el("text", { x: x + 6, y: yy + 11, "font-size": 11, fill: css("--ink-2") }, svg, fmt(total(c)));
+    });
+  });
+  el("line", { x1: x0, x2: x0, y1: top, y2: H - axisH, stroke: css("--axis"), "stroke-width": 1 }, svg);
+  attachTip(box);
+}
+
+function startup() {
+  const box = document.getElementById("startup");
+  box.innerHTML = "";
+  const rows = [
+    ["起動して受け付け開始まで", DATA.py.ready_s * 1000, DATA.rs.ready_s * 1000],
+    ["最初の合成（読み込み込み）", DATA.py.first_synthesis_s * 1000, DATA.rs.first_synthesis_s * 1000],
+  ];
+  for (const k of ["stream_m", "stream_l"]) {
+    const a = DATA.py.conds[k], b = DATA.rs.conds[k];
+    if (a && b && a.first_audio_median != null) rows.push([`${COND[k]}：最初の音が届くまで`, a.first_audio_median, b.first_audio_median]);
+  }
+  const W = Math.max(box.clientWidth, 320), narrow = W < 560, labelW = narrow ? 0 : 220, rowH = narrow ? 58 : 40, right = 130;
+  const H = rows.length * rowH + 4;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "起動とストリーミングの時間" }, box);
+  // each row on its own scale (seconds vs ms differ by 100x); the value labels carry the numbers
+  rows.forEach(([label, a, b], i) => {
+    const y = i * rowH, max = Math.max(a, b), x0 = labelW, x1 = W - right;
+    el("text", { x: 0, y: narrow ? y + 13 : y + 20, "font-size": 12.5, fill: css("--ink") }, svg, label);
+    const unit = v => v >= 1000 ? `${fmt(v / 1000, 1)} 秒` : `${fmt(v)} ms`;
+    [[a, "--py", "Python"], [b, "--rs", "Rust"]].forEach(([v, color, name], j) => {
+      const yy = (narrow ? y + 20 : y + 6) + j * 14;
+      el("path", { d: barPath(x0, yy, (x1 - x0) * v / max, 12, 4), fill: css(color), "data-tip": `${label}・${name}: ${unit(v)}` }, svg);
+      el("text", { x: x0 + (x1 - x0) * v / max + 6, y: yy + 10, "font-size": 11, fill: css("--ink-2") }, svg, unit(v));
+    });
+  });
+  attachTip(box);
+}
+
+function tables() {
+  const head = `<thead><tr><th>条件</th><th>回数</th><th>音声（秒）</th><th>Python 中央値</th><th>Rust 中央値</th><th>差</th><th>Python 平均</th><th>Rust 平均</th><th>パス数 Py/Rs</th>
+    ${STAGES.map(([, l]) => `<th>${l.replace(/（.*）/, "")} Py</th><th>Rs</th>`).join("")}</tr></thead>`;
+  const body = order.map(k => {
+    const a = DATA.py.conds[k], b = DATA.rs.conds[k];
+    return `<tr><td>${COND[k]}</td><td>${a.n}</td><td>${fmt(a.audio_median, 2)}</td><td>${fmt(a.wall_median, 1)}</td><td>${fmt(b.wall_median, 1)}</td>
+      <td class="${b.wall_median < a.wall_median ? "faster" : ""}">${fmt(b.wall_median - a.wall_median, 1)}</td><td>${fmt(a.wall_mean, 1)}</td><td>${fmt(b.wall_mean, 1)}</td>
+      <td>${fmt(a.passes_mean, 2)} / ${fmt(b.passes_mean, 2)}</td>
+      ${STAGES.map(([key]) => `<td>${fmt(a.stages_mean[key], 1)}</td><td>${fmt(b.stages_mean[key], 1)}</td>`).join("")}</tr>`;
+  }).join("");
+  document.getElementById("table").innerHTML = head + `<tbody>${body}</tbody>`;
+  const RK = [["prepare", "受け取り〜トークン化"], ["text", "テキストエンコーダ"], ["dur", "時間予測ほか"], ["kv", "文脈 K/V"], ["adaln", "adaLN 表"],
+              ["plan", "DiT plan"], ["loop", "DiT ループの残り"], ["trim", "末尾処理"], ["decode", "デコード"], ["watermark", "透かし"], ["wav", "WAV 化"], ["wait", "待ち"]];
+  const rhead = `<thead><tr><th>Rust の内側（平均 ms）</th>${RK.map(([, l]) => `<th>${l}</th>`).join("")}</tr></thead>`;
+  const rbody = order.map(k => {
+    const r = DATA.rs.conds[k].raw_mean, v = { ...r, loop: (r.sample || 0) - (r.plan || 0) };
+    return `<tr><td>${COND[k]}</td>${RK.map(([key]) => `<td>${fmt(v[key] || 0, 1)}</td>`).join("")}</tr>`;
+  }).join("");
+  document.getElementById("rust-table").innerHTML = rhead + `<tbody>${rbody}</tbody>`;
+}
+
+function notes() {
+  document.getElementById("overall-note").textContent = DATA.meta.overall_note;
+  document.getElementById("stage-note").textContent = DATA.meta.stage_note;
+  document.getElementById("notes").innerHTML = DATA.meta.notes.map(n => `<li>${n}</li>`).join("");
+}
+
+function draw() { overall(); stages(); startup(); }
+header(); tables(); notes(); draw();
+let raf = 0;
+window.addEventListener("resize", () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(draw); });
+for (const q of ["(prefers-color-scheme: dark)"]) matchMedia(q).addEventListener("change", draw);
+new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+</script>

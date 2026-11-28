@@ -1,0 +1,366 @@
+mod audio;
+mod backend;
+mod bench;
+mod build;
+mod engine;
+mod gpu;
+mod length_check;
+mod model;
+mod ort_backend;
+mod pipeline;
+mod reference;
+mod replay;
+mod rng;
+mod speaker_cmd;
+mod speaker_make;
+pub mod synth_cmd;
+mod tensors;
+mod trt;
+mod watermark;
+#[cfg(feature = "server")]
+mod server;
+
+use anyhow::Result;
+use std::path::PathBuf;
+
+/// The kataribe folder (venv, model caches, speakers, irodori-tts): KATARIBE_HOME, else the nearest folder
+/// holding irodori-tts/ above the exe, else above this crate (work/rust_engine or a checkout's rust_engine/).
+pub fn kataribe_home() -> PathBuf {
+    if let Some(p) = std::env::var_os("KATARIBE_HOME") {
+        return PathBuf::from(p);
+    }
+    let starts = [std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())),
+                  Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")))];
+    for mut d in starts.into_iter().flatten() {
+        loop {
+            if d.join("irodori-tts").is_dir() {
+                return d;
+            }
+            if !d.pop() {
+                break;
+            }
+        }
+    }
+    PathBuf::from(".")
+}
+
+pub fn nvinfer_dll() -> PathBuf {
+    std::env::var_os("KATARIBE_NVINFER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| kataribe_home().join(r".local\venv\Lib\site-packages\tensorrt_libs\nvinfer_11.dll"))
+}
+
+/// Where check commands write their WAVs: KATARIBE_OUT_DIR if set (keeps capture folders read-only), else `default`.
+pub fn out_dir(default: &std::path::Path) -> PathBuf {
+    match std::env::var_os("KATARIBE_OUT_DIR") {
+        Some(d) => {
+            let d = PathBuf::from(d);
+            let _ = std::fs::create_dir_all(&d);
+            d
+        }
+        None => default.to_path_buf(),
+    }
+}
+
+fn default_dit() -> PathBuf {
+    if let Some(p) = std::env::var_os("KATARIBE_DIT_PLAN") {
+        return PathBuf::from(p);
+    }
+    kataribe_home().join(r".cache\trt\638b83788e4bc84becf6f8cefafc2c809346af10f487a7ff1660d54b5c1e9a63\fallback_adaln.plan")
+}
+
+fn default_codec() -> PathBuf {
+    if let Some(p) = std::env::var_os("KATARIBE_CODEC_PLAN") {
+        return PathBuf::from(p);
+    }
+    kataribe_home().join(r".cache\trt-codec\88dbebc75e11f9c0ba1baa01f9f1f6d0a62fc22389c412d32de6ade46993bbe7\codec_fp16.plan")
+}
+
+/// The DiT / codec model for `models` (a plans dir, or an ONNX dir with an ONNX Runtime backend).
+fn dit_for(models: &std::path::Path) -> PathBuf {
+    match std::env::var_os("KATARIBE_DIT_PLAN") {
+        Some(p) => PathBuf::from(p),
+        None if backend::current().is_ort() => models.join("dit.onnx"),
+        None => default_dit(),
+    }
+}
+
+fn codec_for(models: &std::path::Path) -> PathBuf {
+    match std::env::var_os("KATARIBE_CODEC_PLAN") {
+        Some(p) => PathBuf::from(p),
+        None if backend::current().is_ort() => models.join("codec_decoder.onnx"),
+        None => default_codec(),
+    }
+}
+
+fn main() -> Result<()> {
+    let mut args: Vec<String> = std::env::args().collect();
+    // --backend trt|cpu|dml anywhere on the line (same as KATARIBE_BACKEND)
+    if let Some(i) = args.iter().position(|a| a == "--backend") {
+        let name = args.get(i + 1).cloned().unwrap_or_default();
+        let b = backend::Backend::parse(&name).ok_or_else(|| anyhow::anyhow!("unknown backend {name} (trt, cpu, dml)"))?;
+        backend::set(b);
+        args.drain(i..(i + 2).min(args.len()));
+    }
+    match args.get(1).map(String::as_str) {
+        Some("probe") => {
+            let _gpu = gpu::Gpu::new()?;
+            trt::init(&nvinfer_dll(), 2)?;
+            for p in &args[2..] {
+                let t = std::time::Instant::now();
+                let e = trt::Engine::load(PathBuf::from(p).as_path(), false)?;
+                println!("== {p} (load {:.0} ms, scratch max {:.1} MB)", t.elapsed().as_secs_f64() * 1e3, e.scratch_max() as f64 / 1048576.0);
+                for io in &e.ios {
+                    println!("  {} {:14} {:?} {:?} {:?}", if io.input { "IN " } else { "OUT" }, io.name, io.dtype, io.engine_shape, io.profile);
+                }
+            }
+        }
+        Some("dit-bench") => {
+            let dir = PathBuf::from(&args[2]);
+            let lines: Vec<usize> = args[3..].iter().filter_map(|s| s.parse().ok()).collect();
+            bench::run(&dir, &default_dit(), if lines.is_empty() { &[0, 1, 2] } else { &lines })?;
+        }
+        Some("replay") => {
+            let dir = PathBuf::from(args.get(2).expect("replay <capture_dir> [repeat]"));
+            let repeat = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(1);
+            replay::run(&dir, &default_dit(), &default_codec(), repeat)?;
+        }
+        Some("synth") => {
+            let dir = PathBuf::from(args.get(2).expect("synth <capture_dir> <plans_dir> [repeat] [--chain]"));
+            let plans = PathBuf::from(args.get(3).expect("plans dir"));
+            let repeat = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(6);
+            let chain = args.iter().any(|a| a == "--chain");
+            synth_cmd::run(&dir, &plans, &dit_for(&plans), &codec_for(&plans), repeat, chain)?;
+        }
+        Some("watermark-check") => {
+            // compare with tools/export_watermark.py's reference, write the result for the Python decoder
+            let gpu = gpu::Gpu::new()?;
+            trt::init(&nvinfer_dll(), 2)?;
+            let plans = PathBuf::from(&args[2]);
+            let r = tensors::Capture::open(&plans.join("watermark_ref.safetensors"))?;
+            let audio = r.get("audio48")?.f32s();
+            let rel = |a: &[f32], b: &[f32]| synth_cmd::rel(a, b);
+            let y44 = audio::resample(&audio, 48000, 44100);
+            println!("resample 48k->44.1k: {} vs {} samples, rel {:.2e}", y44.len(), r.get("y44")?.numel(), rel(&y44, &r.get("y44")?.f32s()));
+            let mut wm = watermark::Watermarker::load(&plans)?;
+            let mut scratch = gpu::Pool::default();
+            let t = std::time::Instant::now();
+            let out = wm.encode(&gpu, &audio, 48000, &mut scratch)?;
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let t = std::time::Instant::now();
+            let _ = wm.encode(&gpu, &audio, 48000, &mut scratch)?;
+            let ms2 = t.elapsed().as_secs_f64() * 1e3;
+            let want = r.get("out48")?.f32s();
+            let diff: Vec<f32> = out.iter().zip(&audio).map(|(a, b)| a - b).collect();
+            let wdiff: Vec<f32> = want.iter().zip(&audio).map(|(a, b)| a - b).collect();
+            println!("watermarked: {} vs {} samples, rel to python {:.2e}; mark itself rel {:.3} (first {ms:.0} ms, then {ms2:.0} ms for {:.1}s)",
+                     out.len(), want.len(), rel(&out, &want), rel(&diff, &wdiff), audio.len() as f64 / 48000.0);
+            engine::write_wav(&out_dir(&plans).join("watermark_rust.wav"), &out, 48000)?;
+            if let Some(tile) = args.get(3).and_then(|s| s.parse::<usize>().ok()) {
+                // a longer line: the reference audio repeated `tile` times
+                let long: Vec<f32> = audio.iter().cycle().take(audio.len() * tile).cloned().collect();
+                let mut v = Vec::new();
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    wm.encode(&gpu, &long, 48000, &mut scratch)?;
+                    v.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                println!("watermark of {:.1}s: median {:.0} ms", long.len() as f64 / 48000.0, v[2]);
+                let out = wm.encode(&gpu, &long, 48000, &mut scratch)?;
+                std::fs::write(out_dir(&plans).join(format!("watermark_tile{tile}.f32")), crate::gpu::as_bytes(&out))?;
+            }
+        }
+        Some("reference-check") => {
+            // compare reference encoding with tools/export_codec_encoder.py's reference data
+            let plans = PathBuf::from(&args[2]);
+            let r = tensors::Capture::open(&plans.join("codec_encoder_ref.safetensors"))?;
+            let input = r.get("input")?;
+            let rate: u32 = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(plans.join("codec_encoder.json"))?)?
+                ["input_rate"].as_u64().unwrap() as u32;
+            let ch = input.shape[0];
+            let all = input.f32s();
+            let n = all.len() / ch;
+            let channels: Vec<Vec<f32>> = (0..ch).map(|c| all[c * n..(c + 1) * n].to_vec()).collect();
+            let w48 = if rate != 48000 { audio::resample(&channels[0], rate, 48000) } else { channels[0].clone() };
+            println!("resample to 48k: rel {:.2e}", synth_cmd::rel(&w48, &r.get("w48")?.f32s()));
+            for (i, (b, a)) in audio::k_weighting(48000.0).iter().enumerate() {
+                let name = ["high_shelf", "high_pass"][i];
+                let want_b = r.get(&format!("{name}_b"))?;
+                let wb: Vec<f64> = crate::gpu::from_bytes(&want_b.data);
+                let wa: Vec<f64> = crate::gpu::from_bytes(&r.get(&format!("{name}_a"))?.data);
+                let db = b.iter().zip(&wb).map(|(x, y)| (x - y).abs()).fold(0f64, f64::max);
+                let da = a.iter().zip(&wa).map(|(x, y)| (x - y).abs()).fold(0f64, f64::max);
+                println!("{name}: max |coef diff| b {db:.1e} a {da:.1e}");
+            }
+            let loud = audio::loudness(&w48, 48000);
+            println!("loudness: rust {loud:.4} python {:.4}", r.get("loudness")?.f32s()[0]);
+            let norm = audio::normalize_loudness(&w48, 48000, -16.0);
+            println!("normalized: rel {:.2e}", synth_cmd::rel(&norm, &r.get("normalized")?.f32s()));
+            let gpu = gpu::Gpu::new()?;
+            trt::init(&nvinfer_dll(), 2)?;
+            let mut enc = reference::CodecEncoder::load(&plans)?;
+            let mut scratch = gpu::Pool::default();
+            let t = std::time::Instant::now();
+            let lat = enc.encode(&gpu, &channels, rate, Some(-16.0), true, &mut scratch)?;
+            println!("latent: {} frames, rel to python (bf16 runtime) {:.4} in {:.0} ms", lat.len() / 32,
+                     synth_cmd::rel(&lat, &r.get("latent")?.f32s()), t.elapsed().as_secs_f64() * 1e3);
+        }
+        #[cfg(feature = "server")]
+        Some("serve") => {
+            // kataribe-rs serve [plans_dir] [port]: the editor's engine API (VOICEVOX-compatible + /irodori/*)
+            let box_dir = kataribe_home();
+            let plans = args.get(2).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("plans"));
+            let port = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(50125);
+            let tokenizer_json = std::env::var_os("KATARIBE_TOKENIZER").map(PathBuf::from).unwrap_or_else(|| box_dir.join(
+                r".cache\huggingface\hub\models--rose3--Irodori-TTS-v4.1-Small-Blockwise\snapshots\4bf7635c28a4f0da34e011e0ef8990a748904304\tokenizer\tokenizer.json"));
+            server::run(server::ServerConfig {
+                host: std::env::var("KATARIBE_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+                port,
+                box_dir,
+                dit: dit_for(&plans),
+                codec: codec_for(&plans),
+                plans,
+                tokenizer_json,
+                model_label: "Irodori-TTS v4.1 Small Blockwise (W8A8, Rust)".into(),
+                prefix_seconds: 15.0,
+            })?;
+        }
+        Some("make-speaker") | Some("mix") => speaker_cmd::run(&args[1..], &default_dit(), &default_codec())?,
+        Some("build-plans") => {
+            let only = args.get(4).map(|s| s.as_str());
+            build::run(PathBuf::from(&args[2]).as_path(), PathBuf::from(&args[3]).as_path(), only)?;
+        }
+        Some("decode-check") => {
+            // windowed decode (streaming windows, low-VRAM 150-frame windows) vs one decode
+            let gpu = gpu::Gpu::new()?;
+            trt::init(&nvinfer_dll(), 2)?;
+            let mut codec = engine::Codec::load(&default_codec(), 1920)?;
+            let mut scratch = gpu::Pool::default();
+            let cap = tensors::Capture::open(PathBuf::from(&args[2]).as_path())?;
+            let z = cap.get("z")?.f32s();
+            let frames = z.len() / engine::LATENT_DIM;
+            let full = codec.decode(&gpu, &z, frames, &mut scratch)?;
+            let mut sent = 0usize;
+            let streamed = codec.decode_windows(&gpu, &z, frames,
+                &engine::windows(frames, engine::STREAM_FIRST, &engine::STREAM_NEXT), &mut scratch,
+                Some(&mut |piece: &[f32]| sent += piece.len()))?;
+            let chunked = codec.decode_windows(&gpu, &z, frames, &engine::windows(frames, 150, &[150]), &mut scratch, None)?;
+            let same = |a: &[f32]| a.len() == full.len() && a.iter().zip(&full).all(|(x, y)| x.to_bits() == y.to_bits());
+            println!("frames {frames}: streamed windows identical {}, sent before the end {} samples; 150-frame windows identical {}",
+                     same(&streamed), sent, same(&chunked));
+            // time: one decode, the streaming windows, and the earlier 12/24/48/48... windows (median of 7)
+            let mut time = |spans: Option<Vec<(usize, usize)>>| -> Result<f64> {
+                let mut v = Vec::new();
+                for _ in 0..7 {
+                    let t = std::time::Instant::now();
+                    match &spans {
+                        Some(s) => { codec.decode_windows(&gpu, &z, frames, s, &mut scratch, None)?; }
+                        None => { codec.decode(&gpu, &z, frames, &mut scratch)?; }
+                    }
+                    v.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                Ok(v[3])
+            };
+            let one = time(None)?;
+            let now = engine::windows(frames, engine::STREAM_FIRST, &engine::STREAM_NEXT);
+            let n_now = now.len();
+            let t_now = time(Some(now))?;
+            let before = engine::windows(frames, engine::STREAM_FIRST, &[24, 48]);
+            let n_before = before.len();
+            let t_before = time(Some(before))?;
+            println!("  one decode {one:.1} ms; streaming windows {t_now:.1} ms ({n_now} windows); 12/24/48 windows {t_before:.1} ms ({n_before} windows)");
+        }
+        Some("resample-check") => bench::resample_check(),
+        Some("codec-bench") => bench::codec_bench(PathBuf::from(&args[2]).as_path(), &default_codec())?,
+        Some("margin-check") => {
+            // SegmentDecoder (one decode + edge windows) vs decoding each segment on its own, bit for bit
+            let gpu = gpu::Gpu::new()?;
+            trt::init(&nvinfer_dll(), 2)?;
+            let mut codec = engine::Codec::load(&default_codec(), 1920)?;
+            let mut scratch = gpu::Pool::default();
+            let (mut same, mut checked) = (0usize, 0usize);
+            for path in &args[2..] {
+                let cap = tensors::Capture::open(PathBuf::from(path).as_path())?;
+                let z = cap.get("z")?.f32s();
+                let total = z.len() / engine::LATENT_DIM;
+                for chunk in [None, Some(150usize)] {
+                    let seg = engine::SegmentDecoder::new(&gpu, &mut codec, z.clone(), chunk, &mut scratch)?;
+                    let mut spans: Vec<(usize, usize)> = vec![(0, total), (total.saturating_sub(50), total), (0, total.min(50))];
+                    for cut in [1usize, 3, 9, 10, 11, 17, 25, 40] {
+                        if cut + 1 < total {
+                            spans.push((0, total - cut));
+                            spans.push((cut, total));
+                            spans.push(((total - cut).saturating_sub(50), total - cut));
+                            if 2 * cut + 1 < total {
+                                spans.push((cut, total - cut));
+                            }
+                        }
+                    }
+                    for (a, b) in spans {
+                        if b <= a {
+                            continue;
+                        }
+                        let want = codec.decode(&gpu, &z[a * engine::LATENT_DIM..b * engine::LATENT_DIM], b - a, &mut scratch)?;
+                        let got = seg.segment(&gpu, &mut codec, a, b, &mut scratch)?;
+                        let ok = got.len() == want.len() && got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits());
+                        checked += 1;
+                        if ok {
+                            same += 1;
+                        } else {
+                            let bad = got.iter().zip(&want).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                            println!("{path} frames {total} chunk {chunk:?} [{a}, {b}): DIFFERENT ({bad} samples, len {} vs {})", got.len(), want.len());
+                        }
+                    }
+                }
+                println!("{path}: {total} frames checked");
+            }
+            println!("margin-check: {same}/{checked} segments identical");
+        }
+        Some("randn-check") => {
+            // compare with tools/randn_ref.py output (--backend cpu: the host port)
+            let gpu = if backend::current().is_ort() { gpu::Gpu::host() } else { gpu::Gpu::new()? };
+            let rng = rng::TorchRandn::new(&gpu)?;
+            let (mut total, mut f32_diff, mut bf_diff, mut max_abs) = (0usize, 0usize, 0usize, 0f32);
+            let cap = tensors::Capture::open(PathBuf::from(&args[2]).as_path())?;
+            for seed in [11u64, 1001, 4763674, 123456789012345] {
+                for frames in [13usize, 24, 96, 338, 750] {
+                    let want = cap.get(&format!("f32_{seed}_{frames}"))?.f32s();
+                    let want_bf = cap.get(&format!("bf16_{seed}_{frames}"))?.u16s();
+                    let n = frames * engine::LATENT_DIM;
+                    for fast in [true, false] {
+                        if gpu.is_host() && !fast {
+                            continue; // torch uses the fast (__sincosf) variant; the host port has only that one
+                        }
+                        let got = rng.randn_f32(&gpu, n, seed, 0, fast)?;
+                        let diff = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                        let bf: Vec<u16> = got.iter().map(|&v| engine::to_bf(v)).collect();
+                        let bdiff = bf.iter().zip(&want_bf).filter(|(a, b)| a != b).count();
+                        if fast {
+                            total += n;
+                            f32_diff += diff;
+                            bf_diff += bdiff;
+                            max_abs = got.iter().zip(&want).fold(max_abs, |m, (a, b)| m.max((a - b).abs()));
+                            if let Some(dir) = std::env::var_os("KATARIBE_RANDN_DUMP") {
+                                // pairs for offline analysis of the sin approximation
+                                let mut bytes = Vec::new();
+                                for (a, b) in got.iter().zip(&want) {
+                                    bytes.extend_from_slice(&a.to_le_bytes());
+                                    bytes.extend_from_slice(&b.to_le_bytes());
+                                }
+                                std::fs::write(PathBuf::from(dir).join(format!("randn_{seed}_{frames}.bin")), bytes)?;
+                            }
+                        }
+                        println!("seed {seed:>15} frames {frames:>3} {}: f32 differs {diff:>5}/{n}, bf16 differs {bdiff}/{n}",
+                                 if fast { "fast    " } else { "accurate" });
+                    }
+                }
+            }
+            println!("fast variant overall: f32 differs {f32_diff}/{total} ({:.3}%), max |diff| {max_abs:.2e}; bf16 differs {bf_diff}/{total} ({:.3}%)",
+                     100.0 * f32_diff as f64 / total as f64, 100.0 * bf_diff as f64 / total as f64);
+        }
+        _ => eprintln!("usage: kataribe-rs probe <plan>... | replay <capture_dir> [repeat] | synth <capture_dir> <plans_dir> [repeat] [--own-noise]"),
+    }
+    Ok(())
+}

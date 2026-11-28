@@ -1,0 +1,129 @@
+Proposed fixes from the load / robustness test (load/REPORT.md). Hand-written against the source that
+target_bench/release was built from (src/server/mod.rs 14:43); not applied, not compiled. Line numbers are approximate.
+
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ fn with_pipeline  (B1: a panic inside the engine poisons the mutex; afterwards every synthesis panics and kills
+@@                   its worker thread; after 8 the process exits with code 0)
+     fn with_pipeline<T>(&self, f: impl FnOnce(&mut Pipeline) -> Result<T>) -> Result<T> {
+-        let mut st = self.engine.lock().unwrap();
++        let mut st = self.engine.lock().unwrap_or_else(|e| {
++            self.engine.clear_poison();
++            e.into_inner()
++        });
+         if st.pipeline.is_none() {
+             ...
+         }
+-        let out = f(st.pipeline.as_mut().unwrap());
++        let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(st.pipeline.as_mut().unwrap()))) {
++            Ok(out) => out,
++            Err(p) => {
++                // the pipeline may be half-way through a request: drop it, the next line reloads (~2 s)
++                st.pipeline = None;
++                let msg = p.downcast_ref::<&str>().map(|s| s.to_string())
++                    .or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
++                Err(anyhow!("internal error: {msg}"))
++            }
++        };
+         st.last_used = Instant::now();
+         st.released = false;
+         out
+     }
+
+@@ fn connect_waves  (B3: a WAV whose data-chunk length is larger than the file makes hound yield one Err per missing
+@@                   sample; filter_map keeps iterating ~1e9 times)
+-            (hound::SampleFormat::Int, 16) => samples.extend(r.samples::<i16>().filter_map(|v| v.ok()).map(|v| v as f32 / 32768.0)),
+-            (hound::SampleFormat::Float, _) => samples.extend(r.samples::<f32>().filter_map(|v| v.ok())),
+-            (hound::SampleFormat::Int, b) => samples.extend(r.samples::<i32>().filter_map(|v| v.ok()).map(|v| v as f32 / (1i64 << (b - 1)) as f32)),
++            (hound::SampleFormat::Int, 16) => samples.extend(r.samples::<i16>().map_while(|v| v.ok()).map(|v| v as f32 / 32768.0)),
++            (hound::SampleFormat::Float, _) => samples.extend(r.samples::<f32>().map_while(|v| v.ok())),
++            (hound::SampleFormat::Int, b) => samples.extend(r.samples::<i32>().map_while(|v| v.ok()).map(|v| v as f32 / (1i64 << (b - 1)) as f32)),
+
+@@ fn run  (B1 second line of defence + B4/B5: 8 fixed workers. A stalled upload holds a worker forever (no read
+@@         timeout in tiny_http); 8 of them, or 8 queued syntheses, block even GET /version. One thread per request,
+@@         like Python's ThreadingHTTPServer; synthesis is still serialised by the engine mutex.)
+-    let mut workers = Vec::new();
+-    for _ in 0..8 {
+-        let server = server.clone();
+-        let app = app.clone();
+-        workers.push(std::thread::spawn(move || {
+-            while let Ok(req) = server.recv() {
+-                serve_one(&app, req);
+-            }
+-        }));
+-    }
+-    for w in workers {
+-        let _ = w.join();
+-    }
++    while let Ok(req) = server.recv() {
++        let app = app.clone();
++        std::thread::spawn(move || {
++            // a panic answers 500 (tiny_http's Drop) and never takes a worker away
++            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve_one(&app, req)));
++        });
++    }
+     Ok(())
+
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ pub fn encode_context  (B3: same hound issue on the continuation path, and here it runs inside the engine mutex:
+@@                        one context WAV with data length 0x7FFFFFF0 blocked every synthesis for ~175 s)
+-                let s: Vec<f32> = r.samples::<i16>().step_by(ch).filter_map(|v| v.ok()).map(|v| v as f32 / 32768.0).collect();
++                let s: Vec<f32> = r.samples::<i16>().map_while(|v| v.ok()).step_by(ch).map(|v| v as f32 / 32768.0).collect();
+
+@@ pub fn release  (B2: cudarc allocates with cuMemAllocAsync; the frees go back to the stream-ordered pool and are
+@@                 only returned to the driver at the next synchronize, i.e. at the next request. Idle VRAM stayed at
+@@                 2,781 MB for 7 h.)
+     pub fn release(&mut self) {
+         self.scratch.clear();
+         self.bufs.clear();
+         self.codec.release_scratch();
+         if let Some(e) = self.codec_encoder.as_mut() {
+             e.release();
+         }
+         if let Some(w) = self.watermarker.as_mut() {
+             w.release();
+         }
++        // keep only the default schedule's adaLN tables (B6: one entry per distinct step count, never freed)
++        self.adaln_cache.retain(|k, _| k.0 == 16);
++        // return the freed pool memory to the driver now (release threshold 0 => trimmed on synchronize)
++        let _ = self.gpu.sync();
+     }
+
+@@ fn adaln_table  (B6: unbounded cache keyed by (steps, sway); ~27 MB VRAM per distinct step count)
+         let key = (steps, sway.to_bits());
+         if !self.adaln_cache.contains_key(&key) {
++            if self.adaln_cache.len() >= 4 {
++                self.adaln_cache.retain(|k, _| k.0 == 16);
++            }
+             let ts = t_schedule(steps, sway);
+
+--- a/src/reference.rs
++++ b/src/reference.rs
+@@ pub fn encode  (B7: rate 0 -> integer division by zero in resample; rates with a small gcd with 48 kHz build a
+@@                 (48000/g) x (rate/g) float kernel: 44,105 Hz = 339 MB, 47,999 Hz = 9.2 GB -> abort on alloc failure,
+@@                 and the O(kernel) loop runs inside the engine mutex)
++        let g = { fn gcd(a: u64, b: u64) -> u64 { if b == 0 { a } else { gcd(b, a % b) } } gcd(rate as u64, SAMPLE_RATE as u64) };
++        if rate == 0 || rate > 384_000 || (SAMPLE_RATE as u64 / g) * (rate as u64 / g) > 20_000_000 {
++            bail!("unsupported sample rate: {rate} Hz");
++        }
+         let mut wav = if rate != SAMPLE_RATE { resample(&mono, rate, SAMPLE_RATE) } else { mono };
+
+--- a/src/audio.rs
++++ b/src/audio.rs
+@@ pub fn decode_audio  (B1 root cause: symphonia's WAV reader calls TimeBase::new(1, sample_rate), which panics for 0)
++    // symphonia 0.5 panics on a WAV whose fmt chunk says 0 Hz (TimeBase::new(1, 0)); refuse it before probing
++    if bytes.len() >= 28 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
++        // fmt is normally the first chunk; a full chunk walk would be more thorough
++        if &bytes[12..16] == b"fmt " && u32::from_le_bytes(bytes[24..28].try_into().unwrap()) == 0 {
++            anyhow::bail!("the audio has a sample rate of 0 Hz");
++        }
++    }
+     let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes.to_vec())), Default::default());
+
+Not as a diff (needs a decision):
+- B8: irodori_steps is accepted up to 1000, but plans/adaln.plan was built with t in [1, 64] (tools/export_encoders.py:393),
+  so 65..1000 fail with 400 "setInputShape failed for t". Either limit the check to 64 with a clear message or rebuild the
+  adaLN plan with a larger max profile.
+- POST /irodori/settings stores default_steps 0 (or any value) without checking; afterwards every request without
+  irodori_steps fails with 400 until the setting is changed back (it is persisted in the settings file).

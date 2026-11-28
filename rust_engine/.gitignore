@@ -1,0 +1,20 @@
+# build outputs and local-only material (see README.md)
+/target*/
+/crates/frontend/target/
+/.toolchain/
+/.downloads/
+/third_party/
+/plans/
+/rust_plans/
+/onnx_main/
+/merge_check/
+/results/
+/capture*/
+/cap_*/
+/cer_capture/
+/eval/runs/
+/load/logs/
+/load/rs/
+/load/py/
+/rust-settings.json
+__pycache__/

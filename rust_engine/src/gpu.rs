@@ -1,0 +1,222 @@
+//! Device memory for the pipeline: CUDA (driver API via cudarc; one context, one stream, byte buffers
+//! TensorRT can bind) or plain host memory (the ONNX Runtime backends: CPU and DirectML, where ONNX
+//! Runtime moves the data itself).
+//! Buffers are addressed by a u64 "pointer" either way (a device pointer, or a host address), so the
+//! pipeline's offset arithmetic, copies and zero fills work the same on both.
+use anyhow::Result;
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub struct Cuda {
+    pub ctx: Arc<CudaContext>,
+    pub stream: Arc<CudaStream>,
+}
+
+pub struct Gpu {
+    cuda: Option<Cuda>,
+}
+
+impl Gpu {
+    pub fn new() -> Result<Self> {
+        let ctx = CudaContext::new(0)?;
+        // Everything runs on one stream, so cudarc's per-buffer event tracking is pure overhead.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream()?;
+        Ok(Gpu { cuda: Some(Cuda { ctx, stream }) })
+    }
+
+    /// Host memory only (ONNX Runtime backends). No CUDA driver is touched.
+    pub fn host() -> Self {
+        Gpu { cuda: None }
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.cuda.is_none()
+    }
+
+    /// The CUDA context and stream (TensorRT path only).
+    pub fn cuda(&self) -> &Cuda {
+        self.cuda.as_ref().expect("this pipeline runs on host memory (ONNX Runtime), not CUDA")
+    }
+
+    pub fn raw_stream(&self) -> u64 {
+        self.cuda.as_ref().map(|c| c.stream.cu_stream() as u64).unwrap_or(0)
+    }
+
+    pub fn upload(&self, bytes: &[u8]) -> Result<DevBuf> {
+        match &self.cuda {
+            Some(c) => Ok(DevBuf::Cuda(c.stream.clone_htod(bytes)?)),
+            None => {
+                let mut b = DevBuf::host(bytes.len());
+                b.host_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+                Ok(b)
+            }
+        }
+    }
+
+    pub fn alloc(&self, bytes: usize) -> Result<DevBuf> {
+        match &self.cuda {
+            Some(c) => Ok(DevBuf::Cuda(c.stream.alloc_zeros::<u8>(bytes.max(1))?)),
+            None => Ok(DevBuf::host(bytes)),
+        }
+    }
+
+    pub fn write(&self, dst: &mut DevBuf, bytes: &[u8]) -> Result<()> {
+        match dst {
+            DevBuf::Cuda(s) => {
+                let mut view = s.slice_mut(0..bytes.len());
+                self.cuda().stream.memcpy_htod(bytes, &mut view)?;
+            }
+            DevBuf::Host(..) => dst.host_bytes_mut()[..bytes.len()].copy_from_slice(bytes),
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, src: &DevBuf, len: usize) -> Result<Vec<u8>> {
+        match src {
+            DevBuf::Cuda(s) => {
+                let view = s.slice(0..len);
+                let mut out = vec![0u8; len];
+                self.cuda().stream.memcpy_dtoh(&view, &mut out)?;
+                Ok(out)
+            }
+            DevBuf::Host(..) => Ok(src.host_bytes()[..len].to_vec()),
+        }
+    }
+
+    /// Copy `bytes` from a raw device pointer (or host address) to the host (waits for the stream).
+    pub fn read_raw(&self, ptr: u64, bytes: usize) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; bytes];
+        if bytes > 0 {
+            match &self.cuda {
+                Some(c) => {
+                    unsafe { cudarc::driver::result::memcpy_dtoh_async(&mut out, ptr, c.stream.cu_stream())? };
+                    c.stream.synchronize()?;
+                }
+                None => unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), bytes) },
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        if let Some(c) = &self.cuda {
+            c.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Device-to-device copy on the stream (raw pointers, async); a memmove on the host.
+    pub fn dtod(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
+        if bytes > 0 {
+            match &self.cuda {
+                Some(c) => unsafe { cudarc::driver::result::memcpy_dtod_async(dst, src, bytes, c.stream.cu_stream())? },
+                None => unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, bytes) },
+            }
+        }
+        Ok(())
+    }
+
+    pub fn zero(&self, dst: u64, bytes: usize) -> Result<()> {
+        if bytes > 0 {
+            match &self.cuda {
+                Some(c) => unsafe { cudarc::driver::result::memset_d8_async(dst, 0, bytes, c.stream.cu_stream())? },
+                None => unsafe { std::ptr::write_bytes(dst as *mut u8, 0, bytes) },
+            }
+        }
+        Ok(())
+    }
+
+    /// (free, total) bytes on the device; (0, 0) on the host.
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        match &self.cuda {
+            Some(c) => Ok(c.ctx.mem_get_info()?),
+            None => Ok((0, 0)),
+        }
+    }
+}
+
+pub enum DevBuf {
+    Cuda(CudaSlice<u8>),
+    /// 8-byte aligned host memory (so f32 / i64 views are aligned) and its length in bytes
+    Host(Vec<u64>, usize),
+}
+
+impl DevBuf {
+    fn host(bytes: usize) -> Self {
+        DevBuf::Host(vec![0u64; bytes.max(1).div_ceil(8)], bytes.max(1))
+    }
+
+    fn host_bytes(&self) -> &[u8] {
+        match self {
+            DevBuf::Host(v, n) => unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, *n) },
+            DevBuf::Cuda(_) => unreachable!(),
+        }
+    }
+
+    fn host_bytes_mut(&mut self) -> &mut [u8] {
+        match self {
+            DevBuf::Host(v, n) => unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, *n) },
+            DevBuf::Cuda(_) => unreachable!(),
+        }
+    }
+
+    pub fn ptr(&self, gpu: &Gpu) -> u64 {
+        match self {
+            DevBuf::Cuda(s) => {
+                let (p, _sync) = s.device_ptr(&gpu.cuda().stream);
+                p as u64
+            }
+            DevBuf::Host(v, _) => v.as_ptr() as u64,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            DevBuf::Cuda(s) => s.len(),
+            DevBuf::Host(_, n) => *n,
+        }
+    }
+}
+
+/// Grow-only named scratch buffers (like a caching allocator, but explicit).
+#[derive(Default)]
+pub struct Pool {
+    bufs: HashMap<String, DevBuf>,
+}
+
+impl Pool {
+    pub fn get(&mut self, gpu: &Gpu, name: &str, bytes: usize) -> Result<&mut DevBuf> {
+        let need = bytes.max(1);
+        let grow = self.bufs.get(name).map(|b| b.len() < need).unwrap_or(true);
+        if grow {
+            self.bufs.remove(name);
+            self.bufs.insert(name.to_string(), gpu.alloc(need)?);
+        }
+        Ok(self.bufs.get_mut(name).unwrap())
+    }
+
+    pub fn clear(&mut self) {
+        self.bufs.clear();
+    }
+
+    pub fn ptr(&mut self, gpu: &Gpu, name: &str, bytes: usize) -> Result<u64> {
+        Ok(self.get(gpu, name, bytes)?.ptr(gpu))
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bufs.values().map(|b| b.len()).sum()
+    }
+}
+
+pub fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+pub fn from_bytes<T: Copy + Default>(b: &[u8]) -> Vec<T> {
+    let n = b.len() / std::mem::size_of::<T>();
+    let mut out = vec![T::default(); n];
+    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out.as_mut_ptr() as *mut u8, n * std::mem::size_of::<T>()) };
+    out
+}
