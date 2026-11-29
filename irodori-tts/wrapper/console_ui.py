@@ -407,6 +407,9 @@ def log_line_markup(label: str, line: str) -> str:
         if _skip_synth_done and line.startswith("[irodori] synth done: "):
             _skip_synth_done = False
             return ""
+        # Rust 版の細かい行（[timing] にまとまる内訳・内部の値）。ログファイルには残る
+        if line.startswith(("[rust-engine] synth done:", "[rust-engine] stages:", "debug: pred_frames")):
+            return ""
     if label != "engine":
         style = "red" if "error" in low or "failed" in low else "green" if "ready in" in low else DIM
         return f"{tag}[{style}]{esc(line)}[/]"

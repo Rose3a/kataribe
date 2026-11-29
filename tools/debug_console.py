@@ -57,6 +57,11 @@ def main() -> int:
             pass
     if os.name == "nt":
         ctypes.windll.kernel32.SetConsoleTitleW(args.title)
+    # この窓はいつも自分専用の端末なので、起動元（エディタを開いたシェルなど）から引き継いだ
+    # NO_COLOR・TERM=dumb は見ない。色を切りたいときは IRODORI_PLAIN_CONSOLE=1。
+    os.environ.pop("NO_COLOR", None)
+    if os.environ.get("TERM") == "dumb":
+        os.environ.pop("TERM", None)
     import console_ui
 
     fancy = console_ui.fancy()
