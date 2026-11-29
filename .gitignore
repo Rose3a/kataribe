@@ -33,6 +33,7 @@ speakers_import_log.json
 # Locally built or downloaded executables. Build them locally or obtain them
 # from their respective upstream release channels.
 *.exe
+!/kataribe.exe
 tools/uv.exe
 
 # インストーラー本体とそのビルド成果物。setup EXE はアプリツリー全体
