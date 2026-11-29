@@ -608,6 +608,8 @@ impl App {
     fn synthesize_with(&self, query: &Value, speaker_id: i64, sink: Option<&mut dyn FnMut(&[f32])>,
                        override_embedding: Option<Vec<f32>>) -> Result<(Vec<u8>, Vec<f32>)> {
         let t_request = Instant::now();
+        let mut marks: Vec<(&str, f64)> = Vec::new(); // prepare breakdown for the debug log
+        let mut mark = |name: &'static str| marks.push((name, t_request.elapsed().as_secs_f64() * 1e3));
         let mut audio_in_ms = 0.0; // decoding / encoding reference or context audio (codec encoder)
         let english = query.get("irodori_english_reading").and_then(|v| v.as_str()).unwrap_or("katakana");
         let kana_style = query.get("irodori_kana_style").and_then(|v| v.as_str()).unwrap_or("katakana");
@@ -627,10 +629,12 @@ impl App {
         }
         let reading = ReadingOptions { english: english.into(), kana_style: kana_style.into(), spacing: spacing.into() };
         let split = self.split_options(token_split == "on");
+        mark("options");
         let acting = self.setting_bool("acting_tags");
         let raw = query.get("irodori_text").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
             .or_else(|| query.get("kana").and_then(|v| v.as_str())).unwrap_or("");
         let text = self.front.engine_text(raw, acting, &reading);
+        mark("engine_text");
         if text.is_empty() {
             bail!("audio query does not contain text (irodori_text/kana)");
         }
@@ -652,12 +656,14 @@ impl App {
             _ => None,
         };
         let chars = text.chars().count();
+        mark("next_text");
         if chars > MAX_TEXT_CHARS {
             bail!("セリフが長すぎます（{chars}文字 / 上限{MAX_TEXT_CHARS}文字）。句読点の位置で分割してください");
         }
         let catalog = self.catalog.read().unwrap();
         let name = catalog.id_to_name.get(&speaker_id).cloned().ok_or_else(|| anyhow!("unknown speaker style id: {speaker_id}"))?;
         let speaker_name = if name == NO_SPEAKER { String::new() } else { name };
+        mark("catalog_lock");
 
         let default_steps = self.settings.lock().unwrap().get("default_steps").and_then(|v| v.as_u64()).unwrap_or(16) as f64;
         let steps = num(query, "irodori_steps", default_steps, 1.0, 80.0, "1 and 80")?;
@@ -728,6 +734,7 @@ impl App {
 
         // blockwise: continue from the previous line's latent
         let mut prefix = None;
+        mark("query");
         // irodori_watermark: mark this output too (tts_cli.synthesize(watermark=True))
         let mut watermark = reference_raw.is_some() || query.get("irodori_watermark").and_then(|v| v.as_bool()).unwrap_or(false);
         if let Some(ctx) = query.get("irodori_context_audio").filter(|v| !v.is_null() && blockwise) {
@@ -766,6 +773,7 @@ impl App {
         }
 
         // speaker: cassette embedding * strength (+ additional speakers), or a voice-design latent
+        mark("context");
         let is_voice = !speaker_name.is_empty() && catalog.speakers.iter().any(|s| s.name == speaker_name && s.is_voice);
         if is_voice && !additions.is_empty() {
             bail!("声づくりの声と追加話者は同時に使えません");
@@ -811,6 +819,7 @@ impl App {
             crate::speaker_make::line_mix(base, &added).map(|t| Speaker::Embedding(t.iter().map(|&v| to_bf(v)).collect()))
         };
         drop(catalog);
+        mark("speaker");
 
         let seed = match query.get("irodori_seed") {
             Some(Value::Null) => { let mut b = [0u8; 8]; getrandom::fill(&mut b).ok(); u64::from_le_bytes(b) >> 1 }
@@ -830,12 +839,14 @@ impl App {
             Some(Caption { ids, mask, strength: caption_strength })
         };
         let length_check = query.get("irodori_length_check").and_then(|v| v.as_str()).unwrap_or("on") == "on";
+        mark("caption");
 
         let (tokens, lookahead_line): (Tokens, Option<Tokens>) = match &next_text {
             Some(next) => (to_tokens(self.front.tokens_joined(&text, next, &split)?), Some(to_tokens(self.front.tokens(&text, &split)?))),
             None => (to_tokens(self.front.tokens(&text, &split)?), None),
         };
         let last_punct = tokens_last_punct(&self.front, &text, &next_text, &split)?;
+        mark("tokens");
         let req = SynthRequest {
             tokens,
             lookahead_line,
@@ -863,6 +874,11 @@ impl App {
         };
         let prefix_frames = req.prefix.as_ref().map(|pf| pf.latent.len() / crate::engine::LATENT_DIM);
         let prepare_ms = t_request.elapsed().as_secs_f64() * 1e3 - audio_in_ms;
+        if crate::debug_on() {
+            let mut last = 0.0;
+            let parts: Vec<String> = marks.iter().map(|(n, t)| { let d = t - last; last = *t; format!("{n}={d:.2}") }).collect();
+            self.log(format!("prepare detail: {}", parts.join(" ")));
+        }
         let t_synth = Instant::now();
         let lookahead = req.lookahead_line.is_some();
         let sampler = crate::debug_on().then(crate::gpu::VramSampler::start);
@@ -1359,7 +1375,7 @@ impl App {
 
     fn take_key(query: &Value, speaker_id: i64) -> String {
         // json.dumps(sort_keys=True): serde_json maps are sorted too
-        catalog::sha256_hex(serde_json::to_string(&json!({"speaker": speaker_id, "query": query})).unwrap_or_default().as_bytes())
+        context::fast_key(serde_json::to_string(&json!({"speaker": speaker_id, "query": query})).unwrap_or_default().as_bytes())
     }
 
     /// _remember_take: a result made without reference audio can be saved as a voice later
@@ -1459,7 +1475,8 @@ impl App {
 
     fn status(&self) -> Value {
         let settings = self.settings.lock().unwrap().clone();
-        let loaded = self.engine.lock().map(|s| s.pipeline.is_some()).unwrap_or(true);
+        // busy (a line or the start-up preload holds the engine): answer at once instead of waiting for it
+        let loaded = self.engine.try_lock().map(|s| s.pipeline.is_some()).unwrap_or(true);
         let threshold = settings.get("token_split_threshold").and_then(|v| v.as_str()).unwrap_or("-13").to_string();
         let model = self.current_model();
         let source = settings.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1814,7 +1831,7 @@ impl App {
                     let split = self.split_options(true);
                     let mut body = self.front.describe_tokens(&texts, &split);
                     // Python says "fallback" until the model is loaded (same tokenizer file either way)
-                    if self.engine.lock().map(|st| st.pipeline.is_none()).unwrap_or(true) {
+                    if self.engine.try_lock().map(|st| st.pipeline.is_none()).unwrap_or(false) {
                         body["source"] = json!("fallback");
                     }
                     Reply::json(200, &body)
@@ -1893,7 +1910,7 @@ impl App {
                     }
                     let _ = tx.send(frame(&[], 0));
                     if let Some(d) = context::pcm_digest(&wav) {
-                        app.context.alias(&d, &catalog::sha256_hex(&sent));
+                        app.context.alias(&d, &context::fast_key(&sent));
                     }
                 }
                 Err(e) => {
@@ -1953,8 +1970,22 @@ pub fn run(cfg: ServerConfig) -> Result<()> {
         println!("[irodori] debug mode: per-line timings, access log and VRAM are shown (KATARIBE_DEBUG / IRODORI_DEBUG)");
         vram_line("startup", None, None);
     }
-    if std::env::var_os("KATARIBE_PRELOAD").is_some() {
-        app.with_pipeline(|_| Ok(())).context("preload")?;
+    // Load the plans right away so the first line does not wait for them (~2 s). KATARIBE_PRELOAD=1 loads them
+    // before accepting requests, =0 waits for the first line; with low VRAM they are loaded on demand.
+    match std::env::var("KATARIBE_PRELOAD").ok().as_deref() {
+        Some("0") => {}
+        Some(_) => {
+            app.with_pipeline(|_| Ok(())).context("preload")?;
+        }
+        None if app.setting_bool("low_vram") => {}
+        None => {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = app.with_pipeline(|_| Ok(())) {
+                    app.log(format!("preload failed (the first line loads the plans again): {e:#}"));
+                }
+            });
+        }
     }
     while let Ok(req) = server.recv() {
         let app = app.clone();
