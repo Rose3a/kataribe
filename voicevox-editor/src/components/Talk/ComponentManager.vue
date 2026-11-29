@@ -37,6 +37,17 @@
             class="q-mt-xs"
           />
           <QBtn
+            v-if="item.installed && item.update"
+            outline
+            color="primary"
+            icon="sync"
+            label="更新"
+            class="q-mt-sm"
+            :disable="busy"
+            :data-testid="`update-${item.key}`"
+            @click="item.update"
+          />
+          <QBtn
             v-if="item.installed && item.remove"
             outline
             color="negative"
@@ -73,6 +84,7 @@ import { computed, onMounted, ref } from "vue";
 import {
   formatBytes,
   performComponentAction,
+  updateRustEngine,
 } from "@/components/Dialog/EngineFlow/flows";
 import { useStore } from "@/store";
 import type { ComponentRow, ComponentsList } from "@/type/preload";
@@ -118,6 +130,7 @@ type Item = {
   removeBlocked?: string;
   install?: () => void;
   remove?: () => void;
+  update?: () => void;
 };
 
 async function act(run: () => Promise<boolean>) {
@@ -242,6 +255,9 @@ const items = computed<Item[]>(() => {
           : "—",
       installed: rust.installed,
       canInstall: rust.canInstall,
+      update: rust.canInstall
+        ? () => void act(() => updateRustEngine(store))
+        : undefined,
       removeBlocked:
         backend.value === "rust"
           ? "使っているエンジンです。先に Python 版へ切り替えてください"

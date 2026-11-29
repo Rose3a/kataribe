@@ -96,11 +96,28 @@ export type IrodoriEngineFeatures = {
   model_switch: boolean;
 };
 
+/**
+ * このエディタが求めるエンジンの互換番号（/irodori/backend の compat）。読みや機能の約束が変わるたびに上げる。
+ * Rust 版エンジンがこれより小さい（または持っていない）ときは、古いエンジンとして知らせる。
+ * Python 版は同じフォルダの一式なので、値が無くても互換として扱う。
+ */
+export const REQUIRED_ENGINE_COMPAT = 1;
+
 export type IrodoriBackendInfo = {
   backend: "python" | "rust";
   version: string;
+  /** エンジンの互換番号。無い（古い Rust 版）ときは undefined。 */
+  compat?: number;
   features: IrodoriEngineFeatures;
 };
+
+/** Rust 版エンジンが、このエディタより古い互換番号か。Python 版は常に false。 */
+export function isEngineOutdated(info: {
+  backend: "python" | "rust";
+  compat?: number;
+}): boolean {
+  return info.backend === "rust" && (info.compat ?? 0) < REQUIRED_ENGINE_COMPAT;
+}
 
 /** /irodori/backend が無い古いエンジンは、全部使えるものとして扱う。 */
 export const IRODORI_ALL_FEATURES: IrodoriEngineFeatures = {

@@ -118,6 +118,7 @@ export async function refreshIrodoriBackend(endpoint: string): Promise<void> {
       info = {
         backend: body.backend === "rust" ? "rust" : "python",
         version: typeof body.version === "string" ? body.version : "",
+        compat: typeof body.compat === "number" ? body.compat : undefined,
         // 書かれていない機能は使えるものとして扱う
         features: { ...IRODORI_ALL_FEATURES, ...body.features },
       };

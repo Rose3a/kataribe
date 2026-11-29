@@ -59,7 +59,10 @@ import { useMenuBarData as useSingMenuBarData } from "@/components/Sing/menuBarD
 import { setFontToCss, setThemeToCss } from "@/domain/dom";
 import { concatMenuBarData } from "@/components/Menu/MenuBar/menuBarData";
 import { isElectron } from "@/helpers/platform";
-import { handleEngineFallback } from "@/components/Dialog/EngineFlow/flows";
+import {
+  checkEngineCompat,
+  handleEngineFallback,
+} from "@/components/Dialog/EngineFlow/flows";
 import { useElectronMenuBarData } from "@/backend/electron/renderer/menuBarData";
 import { removeNullableAndBoolean } from "@/helpers/arrayHelper";
 
@@ -291,6 +294,8 @@ onMounted(async () => {
     });
     // Rust 版エンジンが起動できず Python 版に戻っていたら、その知らせを出す
     void handleEngineFallback(store);
+    // 接続したエンジンが、このエディタより古い互換番号なら知らせる
+    if (engineStart.success) void checkEngineCompat(store);
     if (!engineStart.success) {
       throw new Error("エンジンの準備が完了しませんでした");
     }

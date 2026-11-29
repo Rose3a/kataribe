@@ -27,6 +27,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Increase when the export changes (components.ps1 rebuilds the plans when this differs from the installed one).
+EXPORT_VERSION = 1
+
+if len(sys.argv) > 1 and sys.argv[1] == "--export-version":
+    print(EXPORT_VERSION)
+    sys.exit(0)
+
 BOX = Path(os.environ["KATARIBE_HOME"]) if os.environ.get("KATARIBE_HOME") else Path(__file__).resolve().parents[2]
 
 ap = argparse.ArgumentParser()
@@ -36,6 +43,7 @@ ap.add_argument("--checkpoint", type=Path)
 ap.add_argument("--id")
 ap.add_argument("--label")
 ap.add_argument("--source", action="append", default=[])
+ap.add_argument("--plan-format", default=None)
 args = ap.parse_args()
 args.out.mkdir(parents=True, exist_ok=True)
 
@@ -91,6 +99,9 @@ if args.stage == "json":
         "text_tokenizer_repo": cfg.get("text_tokenizer_repo"), "license": "MIT", "license_url": None,
         "checkpoint": args.checkpoint.name,
     }
+    if args.plan_format:
+        record["plan_format"] = int(args.plan_format)
+    record["export_version"] = EXPORT_VERSION
     (args.out / "model.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({"precision": record["precision"], "blockwise": blockwise}))
     sys.exit(0)

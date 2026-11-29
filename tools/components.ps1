@@ -91,20 +91,63 @@ function Get-TrtDirs {
     return $dirs
 }
 
-function Get-RustSource {
-    $source = $env:KATARIBE_RS_SOURCE
-    if ($source -and (Test-Path -LiteralPath $source -PathType Container)) {
-        $exe = Join-Path $source 'kataribe-rs.exe'
-        if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { $exe = Join-Path $source 'target\release\kataribe-rs.exe' }
-        $plans = Join-Path $source 'plans'
+# A folder that holds kataribe-rs.exe directly (e.g. ...\target\release) or the developer layout (exe under target\release).
+function Resolve-RustDir([string]$Dir) {
+    if (!$Dir -or !(Test-Path -LiteralPath $Dir -PathType Container)) { return $null }
+    foreach ($exe in @((Join-Path $Dir 'kataribe-rs.exe'), (Join-Path $Dir 'target\release\kataribe-rs.exe'))) {
         if (Test-Path -LiteralPath $exe -PathType Leaf) {
-            return [pscustomobject]@{ kind = 'env'; exe = $exe; plans = $plans; dir = (Split-Path $exe -Parent) }
+            return [pscustomobject]@{ kind = 'env'; exe = $exe; dir = (Split-Path $exe -Parent) }
         }
     }
+    return $null
+}
+
+# Where the exe comes from: KATARIBE_RS_SOURCE, else `rustSource` (a folder) in .local\components.json, else rustReleaseUrl.
+function Get-RustSource {
+    $found = Resolve-RustDir $env:KATARIBE_RS_SOURCE
+    if ($found) { return $found }
+    $configured = ''
+    try { $configured = [string](Read-ComponentState $stateDir).rustSource } catch {}
+    $found = Resolve-RustDir $configured
+    if ($found) { return $found }
     $url = ''
     try { $url = [string]((Get-Content -LiteralPath $sourcesFile -Raw -Encoding UTF8 | ConvertFrom-Json).rustReleaseUrl) } catch {}
     if ($url) { return [pscustomobject]@{ kind = 'release'; url = $url } }
     return $null
+}
+
+# `kataribe-rs.exe version` -> {version, trt, plan_format, compat}
+function Get-RustExeVersion([string]$Exe) {
+    try { return ((& $Exe version) -join '' | ConvertFrom-Json) } catch { return $null }
+}
+
+function Get-ExportVersion {
+    $text = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'rust\export_onnx.py') -Raw -Encoding UTF8
+    if ($text -match '(?m)^EXPORT_VERSION\s*=\s*(\d+)') { return [int]$Matches[1] }
+    return 0
+}
+
+function Get-GpuSm {
+    try {
+        $cap = (& nvidia-smi --query-gpu=compute_cap --format=csv,noheader | Select-Object -First 1)
+        return ([string]$cap).Trim().Replace('.', '')
+    } catch { return '' }
+}
+
+function Read-RustVersionFile {
+    try { return (Get-Content -LiteralPath (Join-Path $rustDir 'version.json') -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+}
+
+# The plans must be made again when the exe's plan format, the export tool, TensorRT or the GPU changed (or nothing was built).
+function Test-RustPlansStale($Old, $New) {
+    if (!$Old -or !$New) { return $true }
+    if (!$Old.models -or @($Old.models).Count -eq 0) { return $true }
+    if ("$($Old.plan_format)" -ne "$($New.plan_format)") { return $true }
+    if ("$($Old.trt)" -ne "$($New.trt)") { return $true }
+    if ("$($Old.export_version)" -ne "$(Get-ExportVersion)") { return $true }
+    $sm = Get-GpuSm
+    if ($sm -and "$($Old.sm)" -ne $sm) { return $true }
+    return $false
 }
 
 function Test-RustTrtPresent {
@@ -247,10 +290,20 @@ function Do-List {
     )
     $version = $null
     try { $version = Get-Content -LiteralPath (Join-Path $rustDir 'version.json') -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+    # An exe in the source that is newer than what is installed (plan format / TensorRT) means the plans must be rebuilt.
+    $sourceVersion = $null
+    $plansStale = $false
+    if ($source -and $source.kind -eq 'env' -and $rustInstalled) {
+        $sourceVersion = Get-RustExeVersion $source.exe
+        $plansStale = [bool](Test-RustPlansStale $version $sourceVersion)
+    }
     $result = [ordered]@{
         box = $box; backend = $backend; venvPresent = (Test-Path -LiteralPath $python -PathType Leaf)
         components = $components; rustPlans = $plans; rustPlansBytes = $plansBytes
         rustVersion = $version; uvCacheBytes = (Get-DirBytes $uvCache)
+        rustSourceVersion = $sourceVersion
+        rustExportVersion = (Get-ExportVersion)
+        rustPlansStale = $plansStale
         rustNeedsTrtDownload = [bool](!(Test-RustTrtPresent))
         rustOwnTrtMissing = [bool](!(Test-Path -LiteralPath (Join-Path $rustTrt 'nvinfer_11.dll')))
         trtLicense = [ordered]@{ version = $script:TrtLicenseVersion; url = $script:TrtLicenseUrl; accepted = [bool](Get-TrtLicenseConsent $stateDir) }
@@ -454,7 +507,7 @@ function Get-SelectedModel {
     return ($text | ConvertFrom-Json)
 }
 
-function Build-RustPlans {
+function Build-RustPlans([bool]$Fresh, $ExeVersion) {
     # Everything below runs on the PyTorch the user has installed; the work folder (ONNX, several GB) is deleted afterwards.
     if (!(Test-Path -LiteralPath (Join-Path $sitePackages 'torch\__init__.py'))) { Fail 'pytorch-required' 'PyTorch is needed to make the Rust engine plans on this PC.' }
     if (!$DryRun) {
@@ -468,9 +521,10 @@ function Build-RustPlans {
     $built = Join-Path $work 'plans'
     if (!$DryRun) { if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }; New-Item -ItemType Directory -Force $onnx, $built | Out-Null }
     $export = Join-Path $PSScriptRoot 'rust\export_onnx.py'
-    $sharedPlans = (Test-Path -LiteralPath (Join-Path $rustPlans 'codec_decoder.plan')) -and (Test-Path -LiteralPath (Join-Path $rustPlans 'watermark.plan')) -and (Test-Path -LiteralPath (Join-Path $rustPlans 'codec_encoder.plan'))
+    $sharedPlans = (!$Fresh) -and (Test-Path -LiteralPath (Join-Path $rustPlans 'codec_decoder.plan')) -and (Test-Path -LiteralPath (Join-Path $rustPlans 'watermark.plan')) -and (Test-Path -LiteralPath (Join-Path $rustPlans 'codec_encoder.plan'))
     $src = @('--source', $model.source)
     $jsonArgs = @('-I', '-X', 'utf8', $export, 'json', $built, '--checkpoint', $model.checkpoint, '--id', $model.id, '--label', $model.label) + $src
+    if ($ExeVersion -and $ExeVersion.plan_format) { $jsonArgs += @('--plan-format', [string]$ExeVersion.plan_format) }
     Run-PyStage $jsonArgs 9 10 5 'Checking the model'
     Run-PyStage @('-I', '-X', 'utf8', $export, 'encoders', $onnx, '--checkpoint', $model.checkpoint) 10 40 240 'Exporting the model parts'
     Run-PyStage @('-I', '-X', 'utf8', $export, 'dit', $onnx, '--checkpoint', $model.checkpoint) 40 54 150 'Exporting the DiT'
@@ -489,6 +543,10 @@ function Build-RustPlans {
     if ($DryRun) { return }
     Emit-Progress 95 'Placing the plans'
     foreach ($stem in $stems) { if (!(Test-Path -LiteralPath (Join-Path $built "$stem.plan"))) { Fail 'install-failed' "The plan for $stem was not built." } }
+    if ($Fresh -and (Test-Path -LiteralPath $rustPlans)) {
+        # the new plans replace everything built with the old format
+        foreach ($e in @(Get-ChildItem -LiteralPath $rustPlans -Force)) { Remove-Item -LiteralPath $e.FullName -Recurse -Force }
+    }
     $modelDir = Join-Path (Join-Path $rustPlans 'models') $model.id
     New-Item -ItemType Directory -Force $modelDir, $rustPlans | Out-Null
     $perModel = @('text', 'dur', 'kv', 'adaln', 'dit', 'caption', 'speaker', 'prefix')
@@ -506,6 +564,7 @@ function Build-RustPlans {
         if (Test-Path -LiteralPath (Join-Path $built 'voice_latents')) { Copy-Item -LiteralPath (Join-Path $built 'voice_latents') -Destination $rustPlans -Recurse -Force }
     }
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    return $model.id
 }
 
 function Do-InstallRust {
@@ -535,9 +594,13 @@ function Do-InstallRust {
 
 function Install-RustFrom($source) {
     if (!(Test-RustTrtPresent)) { Assert-TrtLicense }
-    if (!(Test-Path -LiteralPath (Join-Path $sitePackages 'torch\__init__.py'))) { Fail 'pytorch-required' 'PyTorch is needed to make the Rust engine plans on this PC.' }
     New-Item -ItemType Directory -Force $rustDir | Out-Null
-    if (!$DryRun) { Set-Content -LiteralPath $partialMarker -Value 'installing' -Encoding ASCII }
+    $oldVersion = Read-RustVersionFile
+    $newExe = Get-RustExeVersion $source.exe
+    $rebuild = [bool]((Test-RustPlansStale $oldVersion $newExe) -or !(Test-Path -LiteralPath (Join-Path $rustPlans 'models')))
+    if ($rebuild -and !(Test-Path -LiteralPath (Join-Path $sitePackages 'torch\__init__.py'))) { Fail 'pytorch-required' 'PyTorch is needed to make the Rust engine plans on this PC.' }
+    # The exe is copied again on every install, so pressing "install" again updates it; compatible plans and DLLs stay.
+    if (!$DryRun -and $rebuild) { Set-Content -LiteralPath $partialMarker -Value 'installing' -Encoding ASCII }
     Emit-Progress 2 'Copying the engine'
     if (!$DryRun) {
         Copy-Item -LiteralPath $source.exe -Destination $rustExe -Force
@@ -552,17 +615,27 @@ function Install-RustFrom($source) {
         Fetch-Trt 3 9
     }
     Fetch-RustTokenizer
-    Build-RustPlans
+    $modelId = $null
+    if ($rebuild) {
+        Emit 'LOG The plans need to be rebuilt (about 10 minutes, requires PyTorch)'
+        $modelId = Build-RustPlans $true $newExe
+    } else {
+        Emit-Progress 95 'The existing plans are compatible; they are kept'
+    }
     if ($DryRun) { Emit 'DONE 0'; return }
-    $version = @{ version = 'unknown'; trt = $null }
-    try {
-        $text = (& $rustExe version) -join ''
-        $parsed = $text | ConvertFrom-Json
-        if ($parsed.version) { $version = @{ version = [string]$parsed.version; trt = [string]$parsed.trt } }
-    } catch {}
-    $version.installedAt = [DateTime]::UtcNow.ToString('o')
-    $version | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $rustDir 'version.json') -Encoding UTF8
-    Remove-Item -LiteralPath $partialMarker -Force
+    $exeVersion = Get-RustExeVersion $rustExe
+    $now = [DateTime]::UtcNow.ToString('o')
+    $models = @()
+    if (!$rebuild -and $oldVersion -and $oldVersion.models) { $models = @($oldVersion.models) }
+    elseif ($modelId) { $models = @(@{ id = $modelId; plan_format = $exeVersion.plan_format; export_version = (Get-ExportVersion); built = $now }) }
+    $version = [ordered]@{
+        version = $(if ($exeVersion.version) { [string]$exeVersion.version } else { 'unknown' })
+        trt = $(if ($exeVersion.trt) { [string]$exeVersion.trt } else { $null })
+        plan_format = $exeVersion.plan_format; compat = $exeVersion.compat
+        export_version = (Get-ExportVersion); sm = (Get-GpuSm); installedAt = $now; models = $models
+    }
+    $version | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $rustDir 'version.json') -Encoding UTF8
+    Remove-Item -LiteralPath $partialMarker -Force -ErrorAction SilentlyContinue
     Emit-Progress 100 'Done'
     Emit ("DONE " + (Get-DirBytes $rustDir))
 }

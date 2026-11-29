@@ -16,7 +16,8 @@ import {
   createFlowView,
   type EngineFlowView,
 } from "./flowView";
-import { irodoriBackendInfo } from "@/domain/irodori";
+import { irodoriBackendInfo, isEngineOutdated } from "@/domain/irodori";
+import { showQuestionDialog } from "@/components/Dialog/Dialog";
 import type { Store } from "@/store";
 import type {
   ComponentActionRequest,
@@ -499,4 +500,95 @@ export async function handleEngineFallback(store: Store): Promise<void> {
   } finally {
     flow.hide();
   }
+}
+
+/**
+ * Rust 版エンジンを更新する（exe をコピーし直す）。plan の形式・書き出しの版・TensorRT が変わっていれば plan も
+ * 作り直す（約 10 分、PyTorch が要る。無ければ PyTorch を入れ直してから作り直す）。互換な plan と DLL は残す。
+ */
+export async function updateRustEngine(store: Store): Promise<boolean> {
+  if (flowBusy()) return false;
+  const view = createFlowView("Rust 版エンジンを更新");
+  const flow = openFlow(view);
+  showBusy(view, "部品の状態を確認しています");
+  try {
+    const list = await window.backend.listComponents();
+    const rust = row(list, "rust");
+    const torch = row(list, "pytorch");
+    if (!rust.canInstall && rust.note !== "pytorch-required") {
+      await say(view, "更新できません", ERROR_TEXT["rust-source-missing"]);
+      return false;
+    }
+    const stale = list.rustPlansStale;
+    view.message = stale
+      ? `Rust 版エンジンの exe を更新します。plan の形式などが変わっているので、plan を作り直します（約 10 分${torch.installed ? "" : "。PyTorch が無いので、先に PyTorch を入れ直します"}）。`
+      : "Rust 版エンジンの exe を更新します。いまの plan はそのまま使えるので、作り直しません。";
+    const answer = await ask(view, [
+      { text: "やめる" },
+      { text: "更新する", variant: "primary" },
+    ]);
+    if (answer !== 1) return false;
+    if (stale && !torch.installed) {
+      const r = await runJob(
+        store,
+        view,
+        { action: "install", component: "pytorch" },
+        "PyTorch を入れ直しています",
+      );
+      if (!r.ok) {
+        await say(
+          view,
+          "PyTorch を入れ直せませんでした",
+          describeComponentError(r),
+        );
+        return false;
+      }
+    }
+    const result = await runJob(
+      store,
+      view,
+      { action: "install", component: "rust" },
+      "Rust 版エンジンを更新しています",
+    );
+    if (!result.ok) {
+      await say(view, "更新できませんでした", describeComponentError(result));
+      return false;
+    }
+    await say(
+      view,
+      "Rust 版エンジンを更新しました",
+      stale ? "plan も作り直しました。" : "exe を入れ替えました。",
+    );
+    return true;
+  } catch (e) {
+    await say(view, "更新できませんでした", String(e));
+    return false;
+  } finally {
+    flow.hide();
+  }
+}
+
+/**
+ * 接続した Rust 版エンジンが、このエディタより古い互換番号なら知らせる（Python 版には出さない）。
+ * 「更新する」「Python 版に切り替える」「閉じる」。起動のたびに 1 回だけ。
+ */
+let compatNoticeShown = false;
+export async function checkEngineCompat(store: Store): Promise<void> {
+  if (compatNoticeShown || !isEngineOutdated(irodoriBackendInfo.value)) return;
+  compatNoticeShown = true;
+  const index = await showQuestionDialog({
+    type: "warning",
+    title: "Rust 版エンジンが古いようです",
+    message:
+      "この Rust 版エンジンは、いまのエディタより古い版です（読みや機能が合わないところがあるかもしれません）。更新するか、Python 版に切り替えてください。",
+    buttons: [
+      { text: "更新する", color: "primary" },
+      "Python 版に切り替える",
+      "閉じる",
+    ],
+    cancel: 2,
+    default: 0,
+  });
+  if (index === 0) await updateRustEngine(store);
+  else if (index === 1) await switchToPython(store);
 }

@@ -65,6 +65,14 @@ export type ComponentsList = {
   uvCacheBytes: number;
   /** Rust 版が、TensorRT の DLL をこれからダウンロードする必要があるか（Python 側の TensorRT も無いとき）。 */
   rustNeedsTrtDownload: boolean;
+  /** コピー元の exe が、導入済みのものと plan の形式などが違い、plan の作り直しが要るか。 */
+  rustPlansStale: boolean;
+  /** コピー元の exe の `version`（plan_format・compat ほか）。 */
+  rustSourceVersion: {
+    version?: string;
+    plan_format?: number;
+    compat?: number;
+  } | null;
   /** Rust 版が自分用の TensorRT の DLL を持っていないか。 */
   rustOwnTrtMissing: boolean;
   /** NVIDIA TensorRT の使用許諾（同意した版かどうか）。 */
