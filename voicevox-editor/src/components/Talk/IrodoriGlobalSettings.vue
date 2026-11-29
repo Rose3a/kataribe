@@ -261,7 +261,7 @@
         dense
         class="q-mt-sm"
       >
-        <ComponentManager v-if="storageOpen && isElectron" class="q-pa-sm" />
+        <ComponentManager v-if="storageOpen" class="q-pa-sm" />
         <div v-if="!storageAvailable" class="text-caption q-pa-sm">
           モデル・キャッシュの一覧は、{{ IRODORI_FEATURE_UNAVAILABLE_REASON }}
         </div>
@@ -345,7 +345,6 @@ import ComponentManager from "./ComponentManager.vue";
 import IrodoriStorageManager from "./IrodoriStorageManager.vue";
 import SwitchToPythonButton from "@/components/Dialog/EngineFlow/SwitchToPythonButton.vue";
 import { useStore } from "@/store";
-import { isElectron } from "@/helpers/platform";
 import {
   formatBytes,
   performComponentAction,
@@ -842,7 +841,6 @@ async function openFolder(folder: "models" | "speakers") {
 // 入れるときは NVIDIA の使用許諾への同意を取り、この GPU 用の plan を作り、エンジンを再起動する。
 const canInstallTensorrt = computed(
   () =>
-    isElectron &&
     availableBackends.value.cuda === true &&
     availableBackends.value.trt !== true,
 );

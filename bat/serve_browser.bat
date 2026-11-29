@@ -29,5 +29,7 @@ if not defined npm_package_version (
   echo Could not read the version from voicevox-editor\package.json.
   exit /b 1
 )
-"%NODE%" "%~dp0..\voicevox-editor\node_modules\vite\bin\vite.js" --host 127.0.0.1 --port 5173 --strictPort > "%~dp0..\logs\browser-ui.log" 2>&1
+set "UI_PORT=%KATARIBE_UI_PORT%"
+if not defined UI_PORT set "UI_PORT=5173"
+"%NODE%" "%~dp0..\voicevox-editor\node_modules\vite\bin\vite.js" --host 127.0.0.1 --port %UI_PORT% --strictPort > "%~dp0..\logs\browser-ui.log" 2>&1
 exit /b %errorlevel%

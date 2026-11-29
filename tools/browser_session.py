@@ -15,9 +15,16 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from session_control import SessionControl  # noqa: E402
+
 ENGINE_HOST = "127.0.0.1"
-ENGINE_PORT = 50125
-BROWSER_URL = "http://127.0.0.1:5173"
+# 既定は従来どおり（エンジン 50125 / UI 5173）。試験などで別のポートを使うときだけ環境変数で変える
+ENGINE_PORT = int(os.environ.get("KATARIBE_ENGINE_PORT") or 50125)
+UI_PORT = int(os.environ.get("KATARIBE_UI_PORT") or 5173)
+# エディタ（ブラウザ版）がエンジンの切り替えや部品の導入を頼む、このセッションの制御サーバー（tools/session_control.py）
+CONTROL_PORT = int(os.environ.get("KATARIBE_CONTROL_PORT") or 50126)
+BROWSER_URL = f"http://127.0.0.1:{UI_PORT}"
 STARTUP_TIMEOUT = 90.0
 POLL_INTERVAL = 0.5
 # open_browser.bat が IRODORI_DEBUG=1 を渡すとデバッグモードになり、
@@ -250,8 +257,8 @@ def _creation_flags() -> int:
     return flags
 
 
-def start_batch(batch: Path, box: Path) -> subprocess.Popen:
-    return subprocess.Popen([os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(batch)], cwd=str(box), creationflags=_creation_flags(), close_fds=False)
+def start_batch(batch: Path, box: Path, *arguments: str) -> subprocess.Popen:
+    return subprocess.Popen([os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(batch), *arguments], cwd=str(box), creationflags=_creation_flags(), close_fds=False)
 
 
 def stop_process(process: subprocess.Popen | None, wait: float = 3.0) -> None:
@@ -283,6 +290,30 @@ def _browser_ready() -> bool:
         return False
 
 
+def _wait_port_free(port: int, timeout: float = 15.0) -> bool:
+    """127.0.0.1:port への接続が断られる（待ち受けが無くなる）まで待つ。"""
+    import socket
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket() as sock:
+            sock.settimeout(0.3)
+            if sock.connect_ex((ENGINE_HOST, port)) != 0:
+                return True
+        time.sleep(0.2)
+    return False
+
+
+def _log_tail(path: Path, lines: int = 3, since: int = 0) -> str:
+    """エンジンのログの最後の数行（落ちた理由を知らせに添える）。since はこのエンジンを起動した時点のログの大きさ。"""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(since)
+            text = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    return " / ".join(line.strip() for line in text.strip().splitlines()[-lines:])[:400]
+
+
 class BrowserSession:
     def __init__(self, box: Path, launcher: Path):
         self.box = box
@@ -292,16 +323,61 @@ class BrowserSession:
         self._job = _create_job()
         self.cleaned = False
         self.streamers: list[LogStreamer] = []
+        self.engine_wanted = False
+        self._log_start = 0
+        self.control = SessionControl(box, BROWSER_URL, CONTROL_PORT, self.stop_engine, self.start_engine)
 
-    def _start_batch(self, batch: Path) -> subprocess.Popen:
-        process = start_batch(batch, self.box)
+    def _start_batch(self, batch: Path, *arguments: str) -> subprocess.Popen:
+        process = start_batch(batch, self.box, *arguments)
         _assign_to_job(self._job, process)
         return process
+
+    # ---- engine control (the editor asks for these through tools/session_control.py) --------------------------
+    def start_engine(self) -> None:
+        self.engine_wanted = True
+        try:
+            self._log_start = (self.box / "logs" / "browser-engine.log").stat().st_size
+        except OSError:
+            self._log_start = 0
+        self.engine = self._start_batch(self.box / "bat" / "serve_editor_engine.bat", str(ENGINE_PORT))
+
+    def stop_engine(self) -> None:
+        self.engine_wanted = False
+        if engine_ready():
+            shutdown_engine()
+        stop_process(self.engine)
+        # 次のエンジンの bat は「そのポートがまだ待ち受け中なら動いているものとして何もしない」ので、閉じるまで待つ
+        _wait_port_free(ENGINE_PORT)
+
+    def check_engine(self) -> None:
+        """エンジンが落ちていないか見る。Rust 版が落ちたら Python 版に戻して起動し直す（Electron 版と同じ約束）。"""
+        if not self.engine_wanted or self.engine is None or self.engine.poll() is None:
+            return
+        if not self.control._engine_lock.acquire(blocking=False):
+            return  # 切り替え・再起動の最中
+        try:
+            if not self.engine_wanted or self.engine.poll() is None:
+                return
+            code = self.engine.returncode
+            if self.control.state.active_backend() != "rust":
+                raise RuntimeError(f"editor engine exited with code {code}")
+            tail = _log_tail(self.box / "logs" / "browser-engine.log", since=self._log_start)
+            switched = self.control.state.write_fallback(f"Rust engine exited with code {code}" + (f": {tail}" if tail else ""))
+            print(f"[session] Rust engine exited ({code}); " + ("restarting with the Python engine" if switched
+                  else "PyTorch is not installed, so it cannot switch back"), flush=True)
+            if switched:
+                self.start_engine()
+            else:
+                self.engine_wanted = False  # 画面が「PyTorch を入れ直して戻す」を出す
+        finally:
+            self.control._engine_lock.release()
 
     def cleanup(self) -> None:
         if self.cleaned:
             return
         self.cleaned = True
+        self.control.stop()
+        self.engine_wanted = False
         for streamer in self.streamers:
             streamer.stop()
         self.streamers = []
@@ -326,11 +402,10 @@ class BrowserSession:
         while time.monotonic() < deadline:
             if not self.launcher.exists():
                 raise RuntimeError("launcher file was deleted")
-            if self.engine and self.engine.poll() is not None:
-                raise RuntimeError(f"editor engine exited with code {self.engine.returncode}")
+            self.check_engine()
             if self.browser and self.browser.poll() is not None:
                 raise RuntimeError(f"browser UI exited with code {self.browser.returncode}")
-            if engine_ready() and _browser_ready():
+            if self.engine_wanted and engine_ready() and _browser_ready():
                 return
             time.sleep(POLL_INTERVAL)
         raise RuntimeError("services did not become ready before timeout")
@@ -341,7 +416,8 @@ class BrowserSession:
         if DEBUG:
             print("=== デバッグモード: 生成時間などの計測値をこのコンソールに流します ===", flush=True)
             self.start_debug_streams()
-        self.engine = self._start_batch(self.box / "bat" / "serve_editor_engine.bat")
+        self.control.serve()
+        self.start_engine()
         self.browser = self._start_batch(self.box / "bat" / "serve_browser.bat")
         self.wait_ready()
         if DEBUG:
@@ -352,7 +428,8 @@ class BrowserSession:
                 print("[session] engine and browser UI are ready", flush=True)
         webbrowser.open(BROWSER_URL)
         while self.launcher.exists():
-            if self.engine.poll() is not None or self.browser.poll() is not None:
+            self.check_engine()
+            if self.browser.poll() is not None:
                 raise RuntimeError("a session service exited")
             time.sleep(POLL_INTERVAL)
         return 0
@@ -385,6 +462,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.debug:
         global DEBUG
         DEBUG = True
+    # the editor (vite) reads this to find the control server
+    os.environ["VITE_KATARIBE_CONTROL_PORT"] = str(CONTROL_PORT)
     box = project_root()
     if args.check:
         return check(box)

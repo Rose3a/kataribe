@@ -80,6 +80,7 @@
                   :options="engineBackendOptions"
                 />
                 <ToggleCell
+                  v-if="isElectron"
                   title="デバッグコンソールを表示"
                   description="エンジンのログ（1 行ごとの生成時間とその内訳、GPU のメモリ使用量）を別の黒い窓に出します。窓を閉じてもエンジンは止まりません。切り替えるとエンジンを再起動します。"
                   :modelValue="debugConsole"
@@ -573,7 +574,7 @@ import {
   irodoriBackendInfo,
 } from "@/domain/irodori";
 import { useRootMiscSetting } from "@/composables/useRootMiscSetting";
-import { isProduction } from "@/helpers/platform";
+import { isElectron, isProduction } from "@/helpers/platform";
 import { ExhaustiveError } from "@/type/utility";
 
 const dialogOpened = defineModel<boolean>("dialogOpened");

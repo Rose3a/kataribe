@@ -1,4 +1,5 @@
 import { defaultEngine } from "./contract";
+import { controlRequest } from "./sessionControl";
 import {
   checkFileExistsImpl,
   readFileImpl,
@@ -12,6 +13,10 @@ import { getConfigManager } from "./browserConfig";
 import { isFakePath } from "./fakePath";
 import {
   defaultToolbarButtonSetting,
+  type ComponentJobResult,
+  type ComponentJobState,
+  type ComponentsList,
+  type EngineBackendInfo,
   type EngineId,
   type EngineSettingType,
   type EngineSettings,
@@ -141,8 +146,9 @@ export const api: Sandbox = {
   engineInfos() {
     return Promise.resolve([defaultEngine]);
   },
-  restartEngine(/* engineId: EngineId */) {
-    throw new Error(`Not supported on Browser version: restartEngine`);
+  async restartEngine(/* engineId: EngineId */) {
+    // 制御サーバーがエンジンを止めて起動し直す。再接続を待つのはエディタ側（RESTART_ENGINES）
+    await controlRequest("/restart-engine", {});
   },
   openEngineDirectory(/* engineId: EngineId */) {
     throw new Error(`Not supported on Browser version: openEngineDirectory`);
@@ -160,32 +166,38 @@ export const api: Sandbox = {
     }
     return this.getSetting("hotkeySettings");
   },
-  getEngineBackend() {
-    // ブラウザ版のエンジンは bat が起動する。選択は engine-backend.json を直接書き換える。
-    return Promise.resolve({
-      backend: "python" as const,
-      rustAvailable: false,
-      pytorchPresent: true,
-      debugConsole: false,
-    });
+  async getEngineBackend() {
+    // エンジンは open_browser.bat のセッションが起動する。選択・導入の状態はその制御サーバーが知っている。
+    // つながらないとき（別の起動のしかた）は、従来どおり Python 版・Rust 版は未導入として見せる。
+    try {
+      return await controlRequest<EngineBackendInfo>("/backend");
+    } catch {
+      return {
+        backend: "python" as const,
+        rustAvailable: false,
+        pytorchPresent: true,
+        debugConsole: false,
+      };
+    }
   },
-  setEngineBackend() {
-    throw new Error(`Not supported on Browser version: setEngineBackend`);
+  async setEngineBackend(backend) {
+    await controlRequest("/backend", { backend });
   },
   setDebugConsole() {
+    // ブラウザ版は open_browser.bat のコンソールに常にログが流れる
     return Promise.resolve();
   },
-  ackEngineFallback() {
-    return Promise.resolve();
+  async ackEngineFallback() {
+    await controlRequest("/ack-fallback", {});
   },
   listComponents() {
-    throw new Error(`Not supported on Browser version: listComponents`);
+    return controlRequest<ComponentsList>("/components");
   },
-  runComponentAction() {
-    throw new Error(`Not supported on Browser version: runComponentAction`);
+  runComponentAction(request) {
+    return controlRequest<ComponentJobResult>("/components/run", { request });
   },
   getComponentJob() {
-    throw new Error(`Not supported on Browser version: getComponentJob`);
+    return controlRequest<ComponentJobState>("/components/job");
   },
   checkFileExists(file: string) {
     return checkFileExistsImpl(file);
