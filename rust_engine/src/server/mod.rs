@@ -897,9 +897,9 @@ impl App {
                          (synth_wall_ms - tm.total).max(0.0), t_wav.elapsed().as_secs_f64() * 1e3, tm.passes,
                          t_request.elapsed().as_secs_f64() * 1e3));
         if crate::debug_on() {
-            let (backend, model) = {
+            let (backend, model, default_steps) = {
                 let s = self.settings.lock().unwrap();
-                (py_repr(s.get("backend")), py_repr(s.get("model")))
+                (py_repr(s.get("backend")), py_repr(s.get("model")), py_repr(s.get("default_steps")))
             };
             let q = |k: &str| py_repr(query.get(k));
             let total = t_request.elapsed().as_secs_f64();
@@ -910,6 +910,23 @@ impl App {
             let phases = format!("prepare={} text={} dur={} kv={} adaln={} sample_rf={} trim={} decode_latent={} watermark={} wav={}",
                                  s(prepare_ms), s(tm.text), s(tm.dur), s(tm.kv), s(tm.adaln), s(tm.sample), s(tm.trim), s(tm.decode),
                                  s(tm.watermark), s(t_wav.elapsed().as_secs_f64() * 1e3));
+            // docs/DEBUG_CONSOLE.md (main): one [timing] line, then the old synth done line, then [vram]
+            static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let word = |v: &str| v.split_whitespace().collect::<Vec<_>>().join("_");
+            let sec = |ms: f64| format!("{:.3}", ms / 1e3);
+            let mut timing = format!("[timing] seq={seq} total={total:.3} audio={} rtf={} chars={} steps={} speaker={} backend=rust model={}",
+                                     if audio_s > 0.0 { format!("{audio_s:.3}") } else { "-".into() },
+                                     if audio_s > 0.0 { format!("{:.2}", total / audio_s) } else { "-".into() },
+                                     raw.chars().count(), word(&match query.get("irodori_steps") { None | Some(Value::Null) => default_steps.clone(), v => py_repr(v) }), word(&speaker_label), word(&model));
+            for (name, ms) in [("prepare", prepare_ms), ("text_encode", tm.text), ("predict_duration", tm.dur), ("kv", tm.kv),
+                               ("adaln", tm.adaln), ("sample_rf", tm.sample), ("trim", tm.trim), ("decode_latent", tm.decode),
+                               ("watermark", tm.watermark), ("wav", t_wav.elapsed().as_secs_f64() * 1e3)] {
+                if ms >= 10.0 {
+                    timing += &format!(" phase.{name}={}", sec(ms));
+                }
+            }
+            println!("{timing}");
             println!("[irodori] synth done: total={total:.2}s audio={audio_s:.2}s rtf={rtf} wav={}B speaker={speaker_label} text={}chars steps={} schedule={} seconds={} seed={} cfg={}/{}/{} cfg_range={} backend={backend} model={model} | phases: {phases}",
                      wav.len(), raw.chars().count(), q("irodori_steps"), q("irodori_schedule"), q("irodori_seconds"), q("irodori_seed"),
                      q("irodori_cfg_text"), q("irodori_cfg_caption"), q("irodori_cfg_speaker"), q("irodori_cfg_range"));
@@ -940,14 +957,19 @@ fn vram_line(event: &str, pools: Option<(usize, usize)>, peak: Option<usize>) {
     static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let Some((used, total)) = crate::gpu::vram_info() else { return };
     let base = *BASE.get_or_init(|| used);
-    let mb = |b: usize| b as f64 / 1048576.0;
-    let mut line = format!("[irodori] vram: {event} used={:.0}MB/{:.0}MB free={:.0}MB engine={:+.0}MB",
-                           mb(used), mb(total), mb(total - used), mb(used) - mb(base));
-    if let Some((bufs, scratch)) = pools {
-        line += &format!(" buffers={:.0}MB scratch={:.0}MB", mb(bufs), mb(scratch));
+    if event == "startup" {
+        return; // only takes the baseline (the CUDA context and other apps), no line
     }
+    let mb = |b: usize| b / 1048576;
+    // docs/DEBUG_CONSOLE.md: synth / loaded / idle (plus unloaded for the low-VRAM unload)
+    let event = match event { "idle-release" => "idle", e => e };
+    // self = growth since startup (plans, workspaces, TensorRT's own memory, our pools)
+    let mut line = format!("[vram] event={event} used_mb={} total_mb={} self_mb={}", mb(used), mb(total), mb(used.saturating_sub(base)));
     if let Some(p) = peak {
-        line += &format!(" peak={:.0}MB", mb(p));
+        line += &format!(" peak_mb={}", mb(p.saturating_sub(base)));
+    }
+    if let Some((bufs, scratch)) = pools {
+        line += &format!(" buffers_mb={} scratch_mb={}", mb(bufs), mb(scratch));
     }
     println!("{line}");
 }
