@@ -126,3 +126,9 @@ test("kataribeHome は配布版と手元のビルドの両方で同じフォル�
   expect(kataribeHome(portable)).toBe(path.resolve(home));
   expect(kataribeHome(local)).toBe(path.resolve(home));
 });
+
+test("buildComponentsArgs は使用許諾の同意の記録だけを通す", () => {
+  expect(
+    buildComponentsArgs({ action: "accept-trt-license", component: "rust" }),
+  ).toEqual(["-Action", "accept-trt-license"]);
+});

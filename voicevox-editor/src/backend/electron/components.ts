@@ -33,6 +33,8 @@ function powershellExe(): string {
 /** components.ps1 に渡す引数に変える。許可した値だけ通す。 */
 export function buildComponentsArgs(request: ComponentActionRequest): string[] {
   const components = ["pytorch", "trt-python", "rust", "rust-plan", "uv-cache"];
+  if (request.action === "accept-trt-license")
+    return ["-Action", "accept-trt-license"];
   if (request.action !== "install" && request.action !== "remove")
     throw new Error(`unknown action: ${String(request.action)}`);
   if (!components.includes(request.component))

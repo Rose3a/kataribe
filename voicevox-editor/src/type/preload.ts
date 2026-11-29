@@ -81,7 +81,8 @@ export type ComponentsList = {
 };
 
 export type ComponentActionRequest = {
-  action: "install" | "remove";
+  /** accept-trt-license は NVIDIA TensorRT の使用許諾への同意を記録するだけ（component は見ない）。 */
+  action: "install" | "remove" | "accept-trt-license";
   component: ComponentActionTarget;
   /** rust-plan の plan id。 */
   name?: string;

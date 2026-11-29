@@ -17,7 +17,7 @@
 # is taken from there: the ONNX and plans are made on this PC with the installed PyTorch (tools\rust\export_onnx.py),
 # KATARIBE_TORCH_FIND_LINKS = local wheel folder used instead of download.pytorch.org.
 param(
-    [Parameter(Mandatory)][ValidateSet('list', 'install', 'remove')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('list', 'install', 'remove', 'accept-trt-license')][string]$Action,
     [ValidateSet('pytorch', 'trt-python', 'rust', 'rust-plan', 'uv-cache')][string]$Component,
     [string]$Name,
     [ValidateSet('auto', 'cuda', 'cpu')][string]$Backend = 'auto',
@@ -593,7 +593,8 @@ function Do-InstallRust {
 }
 
 function Install-RustFrom($source) {
-    if (!(Test-RustTrtPresent)) { Assert-TrtLicense }
+    # The license covers using TensorRT, not only downloading it: ask even when the Python version's DLLs are shared.
+    Assert-TrtLicense
     New-Item -ItemType Directory -Force $rustDir | Out-Null
     $oldVersion = Read-RustVersionFile
     $newExe = Get-RustExeVersion $source.exe
@@ -687,6 +688,7 @@ function Do-RemoveUvCache {
 
 try {
     if ($Action -eq 'list') { Do-List; exit 0 }
+    if ($Action -eq 'accept-trt-license') { Set-TrtLicenseConsent $stateDir 'editor'; Emit 'DONE 0'; exit 0 }
     if (!$Component) { Fail 'bad-argument' '-Component is required.' }
     switch ("$Action/$Component") {
         'install/pytorch'    { Do-InstallPytorch }

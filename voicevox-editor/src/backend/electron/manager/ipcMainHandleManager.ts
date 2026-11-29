@@ -338,9 +338,9 @@ class IpcMainHandleManager {
 
       RUN_COMPONENT_ACTION: async (_, { request }) => {
         const home = kataribeHome(appDirPath);
-        const stopEngine = enginePartsInUse(readEngineBackend(home)).includes(
-          request.component,
-        );
+        const stopEngine =
+          request.action !== "accept-trt-license" &&
+          enginePartsInUse(readEngineBackend(home)).includes(request.component);
         if (stopEngine)
           await Promise.all(
             Object.values(engineProcessManager.killEngineAll()),

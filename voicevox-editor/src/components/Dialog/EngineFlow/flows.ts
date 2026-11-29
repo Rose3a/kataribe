@@ -184,7 +184,10 @@ async function askTrtConsent(
   list: ComponentsList,
   downloadBytes: number,
 ): Promise<boolean> {
-  view.message = `NVIDIA TensorRT を NVIDIA の公式サーバーから${downloadBytes > 0 ? `約 ${formatBytes(downloadBytes)} ` : ""}ダウンロードします。正式な内容はリンク先の原文です。`;
+  view.message =
+    downloadBytes > 0
+      ? `NVIDIA TensorRT を NVIDIA の公式サーバーから約 ${formatBytes(downloadBytes)} ダウンロードします。正式な内容はリンク先の原文です。`
+      : `Rust 版エンジンは NVIDIA TensorRT を使います（この PC にある Python 版のものを共有するので、ダウンロードはしません）。正式な内容はリンク先の原文です。`;
   view.lines = [];
   view.links = [
     {
@@ -198,7 +201,11 @@ async function askTrtConsent(
   };
   const answer = await ask(view, [
     { text: "やめる" },
-    { text: "ダウンロードして続ける", variant: "primary", needsCheck: true },
+    {
+      text: downloadBytes > 0 ? "ダウンロードして続ける" : "同意して続ける",
+      variant: "primary",
+      needsCheck: true,
+    },
   ]);
   const agreed = answer === 1 && view.checkbox.checked;
   view.links = undefined;
@@ -214,8 +221,9 @@ function trtConsentNeeded(
   if (list.trtLicense.accepted) return undefined;
   if (request.action === "install" && request.component === "trt-python")
     return row(list, "trt-python").approxInstallBytes;
+  // 使用許諾は使うことにもかかる：Python 版の DLL を共有してダウンロードしないときも聞く（0 バイト）
   if (request.action === "install" && request.component === "rust")
-    return list.rustNeedsTrtDownload ? 550e6 : undefined;
+    return list.rustNeedsTrtDownload ? 550e6 : 0;
   if (request.action === "remove" && request.component === "trt-python")
     return row(list, "rust").installed && list.rustOwnTrtMissing
       ? 550e6
@@ -349,6 +357,17 @@ export async function switchToRust(store: Store): Promise<boolean> {
           describeComponentError(result),
         );
         return false;
+      }
+    }
+    if (info.rustAvailable) {
+      // 前の版で同意を聞かずに導入された Rust 版：使う前に一度だけ聞いて記録する
+      const list = await window.backend.listComponents();
+      if (!list.trtLicense.accepted) {
+        if (!(await askTrtConsent(view, list, 0))) return false;
+        await window.backend.runComponentAction({
+          action: "accept-trt-license",
+          component: "rust",
+        });
       }
     }
     showBusy(view, "Rust 版エンジンを起動しています");
