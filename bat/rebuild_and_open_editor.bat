@@ -93,6 +93,19 @@ if not exist "%TARGET%" (
   if "%NO_PAUSE%"=="0" if /i not "%CI_WAS_SET%"=="true" timeout /t 10 /nobreak >nul
   exit /b 4
 )
+rem The editor starts the engine itself through irodori-engine.exe (as in the
+rem portable release), so the engine follows the editor's choice of Python / Rust
+rem and no "engine not found" error appears at startup.
+set "UNPACKED=%EDITOR_DIR%\dist_electron\win-unpacked"
+set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+if not exist "%CSC%" goto :engine_by_bat
+"%CSC%" /nologo /codepage:65001 /optimize+ /target:exe /platform:anycpu "/out:%UNPACKED%\irodori-engine.exe" "%EDITOR_DIR%\build\IrodoriEngineBootstrap.cs" >> "%LOG%" 2>&1
+if errorlevel 1 goto :engine_by_bat
+(echo ..\..\..\irodori-tts)> "%UNPACKED%\irodori-engine-path.txt"
+goto :open_editor
+
+:engine_by_bat
+echo Could not compile irodori-engine.exe; starting the engine separately.
 if not exist "%ENGINE_BAT%" (
   echo Engine launcher was not found: "%ENGINE_BAT%"
   exit /b 6
@@ -103,6 +116,8 @@ if errorlevel 1 (
   echo Failed to start engine launcher: "%ENGINE_BAT%"
   exit /b 6
 )
+
+:open_editor
 start "" "%TARGET%"
 if errorlevel 1 (
   echo Failed to start launcher: "%TARGET%"

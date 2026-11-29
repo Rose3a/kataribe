@@ -6,6 +6,7 @@ import { buildComponentsArgs } from "@/backend/electron/components";
 import {
   getEngineBackendInfo,
   handleRustEngineFailure,
+  kataribeHome,
   readEngineBackend,
   writeEngineBackend,
 } from "@/backend/electron/engineBackend";
@@ -108,4 +109,20 @@ test("TensorRT の使用許諾への同意は引数にだけ渡る", () => {
   expect(
     buildComponentsArgs({ action: "install", component: "rust" }),
   ).not.toContain("-AcceptTrtLicense");
+});
+
+test("kataribeHome は配布版と手元のビルドの両方で同じフォルダを返す", () => {
+  fs.mkdirSync(path.join(home, "irodori-tts"), { recursive: true });
+  touch(path.join(home, "tools", "components.ps1"));
+  const portable = path.join(home, "editor");
+  const local = path.join(
+    home,
+    "voicevox-editor",
+    "dist_electron",
+    "win-unpacked",
+  );
+  fs.mkdirSync(portable, { recursive: true });
+  fs.mkdirSync(local, { recursive: true });
+  expect(kataribeHome(portable)).toBe(path.resolve(home));
+  expect(kataribeHome(local)).toBe(path.resolve(home));
 });

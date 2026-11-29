@@ -15,8 +15,23 @@ import type {
   EngineFallbackNotice,
 } from "@/type/preload";
 
-/** kataribe のフォルダ（エディタのフォルダの 1 つ上）。 */
+/**
+ * kataribe のフォルダ。配布版はエディタのフォルダ（editor\）の 1 つ上、手元でビルドした版は
+ * voicevox-editor\dist_electron\win-unpacked\ の 3 つ上なので、irodori-tts\ と
+ * tools\components.ps1 があるところまで上にたどる。見つからなければ 1 つ上。
+ */
 export function kataribeHome(appDirPath: string): string {
+  let dir = path.resolve(appDirPath);
+  for (let i = 0; i < 6; i++) {
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+    if (
+      fs.existsSync(path.join(dir, "irodori-tts")) &&
+      fs.existsSync(path.join(dir, "tools", "components.ps1"))
+    )
+      return dir;
+  }
   return path.resolve(appDirPath, "..");
 }
 
