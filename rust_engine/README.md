@@ -50,6 +50,10 @@ kataribe の音声合成エンジン（Python の `irodori-tts/wrapper/editor_en
   TensorRT の DLL は `kataribe-rs fetch-trt <フォルダ>` で NVIDIA のパッケージ置き場から必要な分だけ取得（約 550 MB の通信、展開後 約 830 MB）。
   DLL の探し順：`KATARIBE_NVINFER` → Python 版の venv の `tensorrt_libs`（共有）→ `<kataribe>\.localust-engine	rt` → exe の隣の `trt`。`kataribe-rs version` は `{"version":…,"trt":…}` を出す。
 - **Python 版の部品なしで動かすとき**：音声デコーダは `<plans>\codec_decoder.plan`（無ければ同じ場所の `codec_decoder.onnx` から初回起動時に作る。`kataribe-rs build-plans <plans> <plans> codec_decoder` で先に作ってもよい。Python 版の `.cache	rt-codec` は最後の代わり）。トークナイザーは `<plans>	okenizer` → `<plans>\models\<id>	okenizer` → `<box>\.localust-engine	okenizer` → exe 隣の `tokenizer` → HF キャッシュの順（`tokenizer.json` が直下か `tokenizer\` の下にあればよい）。MeCab は `<box>\.localenv` の fugashi・unidic-lite、辞書データは `<box>\irodori-tts\wrapper\data` を読む。
+- **版の番号（main.rs の定数、`kataribe-rs version` と `/irodori/backend` に出る）**：
+  `ENGINE_COMPAT` は main のエディタ・前処理・API との互換の版。Rust が main の変更に追いついたときに手で上げる。
+  `PLAN_FORMAT` は plan の入出力名と model.json の形式の版（model.json などの `plan_format`、無ければ 1）。古い plan が使えなくなる変更で上げ、合わないと「作り直しが必要」と出す。
+  `ENGINE_VERSION`（0.1.3）は元にした kataribe の版、`TRT_VERSION` は同梱する TensorRT の版。
 - **設定**：Python 版の設定（`irodori-tts/editor-settings.json`）は初回だけ写す。その後は別々（`work/rust_engine/rust-settings.json`）。
 
 ## 含めていないもの

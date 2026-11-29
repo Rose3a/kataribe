@@ -47,6 +47,17 @@ pub struct ModelEntry {
 pub struct Registry {
     pub root: PathBuf,
     pub entries: Vec<ModelEntry>,
+    /// models skipped because their plans are of another plan_format (a message each)
+    pub outdated: Vec<String>,
+    /// the plans' common json (codec_encoder.json, watermark.json) is of another plan_format
+    pub outdated_common: Vec<String>,
+}
+
+/// `plan_format` of a json file next to plans (missing counts as 1); an error message in Japanese when it is not ours.
+pub fn plan_format_error(path: &Path) -> Option<String> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let found = v.get("plan_format").and_then(|x| x.as_u64()).unwrap_or(1) as u32;
+    (found != crate::PLAN_FORMAT).then(|| format!("plan の形式が古いので作り直しが必要です (plan_format {found} → {}): {}", crate::PLAN_FORMAT, path.display()))
 }
 
 fn hf_url(repo: &str) -> String {
@@ -61,8 +72,14 @@ impl Registry {
     /// Look for models under `root` (the plans folder). `default_dit` is the DiT plan of the legacy layout.
     pub fn scan(root: &Path, default_dit: &Path) -> Registry {
         let mut entries = Vec::new();
+        let (mut outdated, mut outdated_common) = (Vec::new(), Vec::new());
+        for f in ["codec_encoder.json", "watermark.json"] {
+            outdated_common.extend(plan_format_error(&root.join(f)));
+        }
         // a model.json straight in the plans folder: the folder is one model
-        if let Some(mut e) = Self::read_dir(root, root, false) {
+        if let Some(msg) = plan_format_error(&root.join("model.json")) {
+            outdated.push(msg);
+        } else if let Some(mut e) = Self::read_dir(root, root, false) {
             if !e.dit.exists() {
                 e.dit = default_dit.to_path_buf();
             }
@@ -83,6 +100,10 @@ impl Registry {
             let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
             for d in dirs {
+                if let Some(msg) = plan_format_error(&d.join("model.json")) {
+                    outdated.push(msg);
+                    continue;
+                }
                 if let Some(e) = Self::read_dir(&d, root, true) {
                     if !entries.iter().any(|x: &ModelEntry| x.id == e.id) {
                         entries.push(e);
@@ -90,7 +111,7 @@ impl Registry {
                 }
             }
         }
-        Registry { root: root.to_path_buf(), entries }
+        Registry { root: root.to_path_buf(), entries, outdated, outdated_common }
     }
 
     fn dit_of(dir: &Path, default_dit: &Path) -> PathBuf {

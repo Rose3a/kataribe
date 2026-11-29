@@ -47,6 +47,12 @@ pub fn kataribe_home() -> PathBuf {
 
 /// Engine version (the editor reads it from /irodori/backend and from `version`).
 pub const ENGINE_VERSION: &str = "0.1.3";
+/// Compatibility with main's editor / text preprocessing / API (GET /irodori/backend "compat").
+/// Raise it by hand whenever this engine catches up with a change in main.
+pub const ENGINE_COMPAT: u32 = 1;
+/// Format of the plans: input/output binding names and the model.json layout (`plan_format` in model.json and the
+/// plans' common json). Raise it whenever a change makes older plans unusable; a missing value counts as 1.
+pub const PLAN_FORMAT: u32 = 1;
 
 /// Where nvinfer_11.dll is looked for, in order: KATARIBE_NVINFER, the Python side's TensorRT (shared, so it is
 /// not kept twice), the engine's own copy (`fetch-trt` puts it there), and `trt\` next to the exe.
@@ -194,7 +200,7 @@ fn main() -> Result<()> {
     }
     match args.get(1).map(String::as_str) {
         Some("version" | "--version") => {
-            println!("{}", serde_json::json!({"version": ENGINE_VERSION, "trt": fetch_trt::TRT_VERSION}));
+            println!("{}", serde_json::json!({"version": ENGINE_VERSION, "trt": fetch_trt::TRT_VERSION, "plan_format": PLAN_FORMAT, "compat": ENGINE_COMPAT}));
         }
         Some("fetch-trt") => std::process::exit(fetch_trt::run(&args[2..])),
         Some("probe") => {

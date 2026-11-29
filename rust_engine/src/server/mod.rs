@@ -429,6 +429,15 @@ impl App {
             plans_root: cfg.plans.clone(),
         };
         let registry = models::Registry::scan(&cfg.plans, &cfg.dit);
+        if !registry.outdated_common.is_empty() {
+            bail!("{}", registry.outdated_common.join(" / "));
+        }
+        for m in &registry.outdated {
+            eprintln!("[rust-engine] {m}");
+        }
+        if registry.entries.is_empty() && !registry.outdated.is_empty() {
+            bail!("{}", registry.outdated.join(" / "));
+        }
         if registry.entries.is_empty() {
             bail!("{} にモデルの plan がありません（plans/models/<id>/model.json か、text.plan などを直接置いてください）", cfg.plans.display());
         }
@@ -1605,7 +1614,7 @@ impl App {
                     Reply::json(200, &if path.ends_with("/speakers") { self.mix_speakers() } else { self.mix_recipes() })
                 }
                 (Method::Get, "/irodori/backend") => Reply::json(200, &json!({
-                    "backend": "rust", "version": ENGINE_VERSION,
+                    "backend": "rust", "version": ENGINE_VERSION, "compat": crate::ENGINE_COMPAT,
                     "features": {"speaker_train": false, "timeline": false, "model_storage": true, "model_switch": true},
                 })),
                 (Method::Get, "/irodori/storage") => {
