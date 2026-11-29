@@ -166,7 +166,6 @@ export const api: Sandbox = {
       backend: "python" as const,
       rustAvailable: false,
       pytorchPresent: true,
-      needsChoice: false,
     });
   },
   setEngineBackend() {

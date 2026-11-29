@@ -24,8 +24,6 @@ export type EngineBackendInfo = {
   rustAvailable: boolean;
   /** Python 版の部品（PyTorch）が残っているか。消してあれば Python 版は動かせない。 */
   pytorchPresent: boolean;
-  /** エンジンが 1 つも導入されていない（初回）。エンジンを選ぶ画面を先に出す。 */
-  needsChoice: boolean;
   /** Rust 版が起動に失敗して自動で戻した（または戻せなかった）ときの知らせ。見たら ackEngineFallback で消す。 */
   fallbackNotice?: EngineFallbackNotice;
 };

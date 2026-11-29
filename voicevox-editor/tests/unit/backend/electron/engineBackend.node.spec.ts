@@ -6,7 +6,6 @@ import { buildComponentsArgs } from "@/backend/electron/components";
 import {
   getEngineBackendInfo,
   handleRustEngineFailure,
-  needsEngineChoice,
   readEngineBackend,
   writeEngineBackend,
 } from "@/backend/electron/engineBackend";
@@ -96,16 +95,6 @@ test("components.ps1 の引数は許可した値だけ通す", () => {
   expect(() =>
     buildComponentsArgs({ action: "remove", component: "x" as never }),
   ).toThrow();
-});
-
-test("どちらのエンジンも未導入なら初回の選択が要り、PyTorch か Rust 版があれば要らない", () => {
-  expect(needsEngineChoice(home)).toBe(true);
-  expect(getEngineBackendInfo(home).needsChoice).toBe(true);
-  installTorch();
-  expect(needsEngineChoice(home)).toBe(false);
-  fs.rmSync(path.join(home, ".local"), { recursive: true, force: true });
-  installRust();
-  expect(needsEngineChoice(home)).toBe(false);
 });
 
 test("TensorRT の使用許諾への同意は引数にだけ渡る", () => {

@@ -1,4 +1,4 @@
-param([ValidateSet('auto','cuda','cpu','radeon')][string]$Backend='auto', [switch]$Check, [switch]$Force, [switch]$Quick, [switch]$All)
+param([ValidateSet('auto','cuda','cpu','radeon')][string]$Backend='auto', [switch]$Check, [switch]$Force, [switch]$Quick, [switch]$All, [switch]$FoundationOnly)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'components-lib.ps1')
 $box = Split-Path $PSScriptRoot -Parent
@@ -142,7 +142,9 @@ try {
         return $nodeDir
     }
     $hadTorch = Test-Path -LiteralPath (Join-Path $stateDir 'venv\Lib\site-packages\torch\__init__.py')
-    $withPytorch = [bool]($All -or $hadTorch -or $Backend -eq 'radeon')
+    # The first setup installs the PyTorch (Python) engine as before. -FoundationOnly installs just the shared base
+    # (Python, uv, MeCab, tokenizers ...); PyTorch can be added later from the editor (tools\components.ps1).
+    $withPytorch = [bool](-not $FoundationOnly -or $All -or $hadTorch -or $Backend -eq 'radeon')
     # A moved venv has absolute interpreter paths. Preserve it instead of reusing it.
     if (Test-Path (Join-Path $stateDir 'venv')) {
         $target = [IO.Path]::GetFullPath((Join-Path $stateDir 'venv'))
@@ -152,13 +154,10 @@ try {
     if (Test-Path $stateFile) { Remove-Item -LiteralPath $stateFile }
     Run-Uv @('python','install','3.11.9')
     Run-Uv @('venv','--python','3.11.9', (Join-Path $stateDir 'venv'))
-    # A fresh setup installs only the foundation (Python, uv, MeCab, tokenizers ...) that the Rust engine shares.
-    # PyTorch and TensorRT are added from the editor for the engine the user chooses.
-    # Radeon (DirectML) and -All keep the full setup, and so does a box that already had torch.
     if ($withPytorch) {
         Install-PytorchPart $python $Backend $PSScriptRoot
     } else {
-        Write-Host '[FOUNDATION] Installing the shared foundation only (PyTorch is added when the PyTorch engine is chosen)...' -ForegroundColor Cyan
+        Write-Host '[FOUNDATION] Installing the shared foundation only (PyTorch can be added from the editor)...' -ForegroundColor Cyan
     }
     Install-Foundation $python $PSScriptRoot
     if (Test-Path -LiteralPath $prebuiltEditor -PathType Leaf) {

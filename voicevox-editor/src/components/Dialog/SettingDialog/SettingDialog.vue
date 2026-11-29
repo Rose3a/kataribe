@@ -523,7 +523,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watchEffect } from "vue";
+import { computed, ref, watch, watchEffect } from "vue";
 import FileNameTemplateDialog from "./FileNameTemplateDialog.vue";
 import ToggleCell from "./ToggleCell.vue";
 import ButtonToggleCell from "./ButtonToggleCell.vue";
@@ -584,6 +584,11 @@ const loadEngineBackend = async () => {
   }
 };
 void loadEngineBackend();
+// 「Python 版に切り替える」ボタンなど、この画面の外でエンジンが切り替わっても、表示を合わせる
+watch(
+  () => irodoriBackendInfo.value.backend,
+  () => void loadEngineBackend(),
+);
 const engineBackendOptions = computed(() => [
   {
     label: pytorchPresent.value

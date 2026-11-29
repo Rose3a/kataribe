@@ -21,7 +21,6 @@ import { getEngineAndVvppController } from "./engineAndVvppController";
 import {
   handleRustEngineFailure,
   kataribeHome,
-  needsEngineChoice,
   readEngineBackend,
 } from "./engineBackend";
 import {
@@ -268,11 +267,7 @@ initializeEngineInfoManager({
   defaultEngineDir: appDirPath,
   vvppEngineDir,
 });
-initializeEngineProcessManager({
-  onEngineProcessError,
-  // 初回（PyTorch も Rust 版も未導入）は、エディタが使うエンジンを選んで導入するまで起動しない
-  shouldSkipStart: () => needsEngineChoice(kataribeHome(appDirPath)),
-});
+initializeEngineProcessManager({ onEngineProcessError });
 initializeVvppManager({ vvppEngineDir, tmpDir: app.getPath("temp") });
 
 initializeAppStateController();

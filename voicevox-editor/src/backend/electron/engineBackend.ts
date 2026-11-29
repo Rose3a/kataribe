@@ -104,17 +104,8 @@ export function rustInstalled(home: string): boolean {
   );
 }
 
-/**
- * エンジンが 1 つも導入されていない（初回セットアップは土台だけで、PyTorch も Rust 版も未導入）。
- * すでに PyTorch が入っている既存の環境は対象外（何も変わらない）。
- */
-export function needsEngineChoice(home: string): boolean {
-  return !pytorchPresent(home) && !rustInstalled(home);
-}
-
 export function getEngineBackendInfo(home: string): EngineBackendInfo {
   return {
-    needsChoice: needsEngineChoice(home),
     backend: readEngineBackend(home),
     rustAvailable: rustInstalled(home),
     pytorchPresent: pytorchPresent(home),

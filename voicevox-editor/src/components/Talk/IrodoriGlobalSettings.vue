@@ -14,6 +14,23 @@
         :disable="locked"
         class="q-mb-sm"
       />
+      <div v-if="canInstallTensorrt" class="q-mb-sm">
+        <QBtn
+          dense
+          outline
+          noCaps
+          color="primary"
+          icon="download"
+          label="TensorRT を入れる"
+          :disable="locked"
+          data-testid="install-tensorrt"
+          @click="installTensorrt"
+        />
+        <span class="text-caption q-ml-sm"
+          >NVIDIA GPU で高速に動かす部品です。入れると「NVIDIA /
+          TensorRT」を選べます。</span
+        >
+      </div>
       <QSelect
         v-model="settings.model"
         outlined
@@ -329,6 +346,10 @@ import IrodoriStorageManager from "./IrodoriStorageManager.vue";
 import SwitchToPythonButton from "@/components/Dialog/EngineFlow/SwitchToPythonButton.vue";
 import { useStore } from "@/store";
 import { isElectron } from "@/helpers/platform";
+import {
+  formatBytes,
+  performComponentAction,
+} from "@/components/Dialog/EngineFlow/flows";
 import { createEngineUrl } from "@/domain/url";
 import { clearAudioCache, setAudioCacheLimitMb } from "@/store/audioGenerate";
 import {
@@ -815,6 +836,29 @@ async function openFolder(folder: "models" | "speakers") {
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
   }
+}
+
+// Python 版の TensorRT（NVIDIA 専用の高速化）。CUDA は使えるのに TensorRT が選べないときに、ここから入れる。
+// 入れるときは NVIDIA の使用許諾への同意を取り、この GPU 用の plan を作り、エンジンを再起動する。
+const canInstallTensorrt = computed(
+  () =>
+    isElectron &&
+    availableBackends.value.cuda === true &&
+    availableBackends.value.trt !== true,
+);
+async function installTensorrt() {
+  const list = await window.backend.listComponents();
+  const trt = list.components.find((c) => c.id === "trt-python");
+  const done = await performComponentAction(store, {
+    title: "TensorRT を入れる",
+    message: `Python 版を NVIDIA の TensorRT で高速に動かすための部品を入れます（約 ${formatBytes(trt?.approxInstallBytes ?? 2.4e9)}）。入れたあと、この GPU 用の plan を作るので数分かかり、エンジンを再起動します。`,
+    confirmText: "入れる",
+    request: { action: "install", component: "trt-python" },
+    busyText: "TensorRT を入れています",
+    doneText: () =>
+      "TensorRT を入れました。「Python 版の計算方法」で NVIDIA / TensorRT を選べます。",
+  });
+  if (done) await run(false);
 }
 
 async function run(save: boolean, refreshSpeakers = false) {

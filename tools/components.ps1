@@ -13,8 +13,8 @@
 #              trt-fetch-unsupported, trt-fetch-failed, trt-license-required, install-failed, remove-failed, bad-argument.
 # Stop the engine before install / remove of a part it uses: the editor does that, and this script refuses when it finds
 # a process running from the part.
-# Environment (development): KATARIBE_RS_SOURCE = folder with kataribe-rs.exe (or target\release\kataribe-rs.exe) and plans\,
-# KATARIBE_RS_CODEC_ONNX = codec_decoder.onnx to put in plans (a plan is built from it at install),
+# Environment (development): KATARIBE_RS_SOURCE = folder with kataribe-rs.exe (or target\release\kataribe-rs.exe); only the exe
+# is taken from there: the ONNX and plans are made on this PC with the installed PyTorch (tools\rust\export_onnx.py),
 # KATARIBE_TORCH_FIND_LINKS = local wheel folder used instead of download.pytorch.org.
 param(
     [Parameter(Mandatory)][ValidateSet('list', 'install', 'remove')][string]$Action,
@@ -211,10 +211,11 @@ function Do-List {
     if (Test-Path -LiteralPath $rustDir) {
         foreach ($e in Get-ChildItem -LiteralPath $rustDir -Force) { if ($e.Name -ne 'plans') { $rustBytes += Get-DirBytes $e.FullName } }
     }
+    # The exe is taken from the source; the plans are made here (about 5 GB, and about 5 GB more in the work folder meanwhile).
     [int64]$rustInstallBytes = 0
     $rustNote = ''
     if ($source -and $source.kind -eq 'env') {
-        $rustInstallBytes = (Get-Item -LiteralPath $source.exe).Length + (Get-DirBytes $source.plans)
+        $rustInstallBytes = (Get-Item -LiteralPath $source.exe).Length + 5000000000
         if (!(Test-RustTrtPresent)) { $rustInstallBytes += 800000000 }
     } elseif ($source) {
         $rustNote = 'release'
@@ -242,7 +243,7 @@ function Do-List {
         [pscustomobject]@{ id = 'trt-python'; installed = [bool]$trtInstalled; bytes = $trtBytes
             approxInstallBytes = (Get-DefaultInstallBytes 'trt-python' $backend); canInstall = $torchInstalled; note = '' },
         [pscustomobject]@{ id = 'rust'; installed = [bool]$rustInstalled; bytes = $rustBytes
-            approxInstallBytes = $rustInstallBytes; canInstall = [bool]$source; note = $rustNote }
+            approxInstallBytes = $rustInstallBytes; canInstall = [bool]($source -and $torchInstalled); note = $(if ($source -and !$torchInstalled) { 'pytorch-required' } else { $rustNote }) }
     )
     $version = $null
     try { $version = Get-Content -LiteralPath (Join-Path $rustDir 'version.json') -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
@@ -330,10 +331,19 @@ function Do-InstallTrtPython {
     Assert-TrtLicense
     Prepare-Uv
     Emit-Progress 3 'Installing TensorRT for Python'
-    $script:progressFrom = 5; $script:progressTo = 92
+    $script:progressFrom = 5; $script:progressTo = 68
     $script:expectedBytes = Get-DefaultInstallBytes 'trt-python' ''
     try { Run-Uv @('pip', 'install', '--python', $python, '-r', (Join-Path $box 'irodori-tts\requirements-trt.txt')) } catch { Fail 'install-failed' $_.Exception.Message }
-    if ($DryRun) { Emit 'DONE 0'; return }
+    if ($DryRun) { Emit 'CMD trt_prepare.py (codec and DiT plans)'; Emit 'DONE 0'; return }
+    # The plans the Python engine would build on its first TensorRT synthesis: the codec and the selected model's DiT.
+    $checkpoint = ''
+    try { $checkpoint = (Get-SelectedModel).checkpoint } catch {}
+    $script:progressFrom = 70; $script:progressTo = 98; $script:progressText = 'Building the TensorRT plans for this GPU'
+    $script:expectedBytes = 600000000
+    Emit-Progress 70 $script:progressText
+    $env:KATARIBE_HOME = $box
+    try { Run-Tool $python @('-I', '-X', 'utf8', (Join-Path $PSScriptRoot 'trt_prepare.py'), $checkpoint) @((Join-Path $box '.cache\trt'), (Join-Path $box '.cache\trt-codec')) }
+    catch { Fail 'install-failed' $_.Exception.Message }
     Emit-Progress 100 'Done'
     Emit ("DONE " + (Get-DirBytes (Join-Path $sitePackages 'tensorrt_libs')))
 }
@@ -393,7 +403,7 @@ function Fetch-RustTokenizer {
     if (!$cfg -or !(Test-Path -LiteralPath $python -PathType Leaf)) { return }
     $dir = Join-Path $rustDir 'tokenizer'
     if (Test-Path -LiteralPath (Join-Path $dir 'tokenizer\tokenizer.json')) { return }
-    Emit-Progress 89 'Fetching the tokenizer'
+    Emit-Progress 9 'Fetching the tokenizer'
     $patterns = (@($cfg.patterns) | ForEach-Object { "'" + $_ + "'" }) -join ', '
     $script = Join-Path ([IO.Path]::GetTempPath()) ('kataribe-tokenizer-' + [guid]::NewGuid().ToString('N') + '.py')
     $escaped = $dir.Replace('\', '/')
@@ -402,48 +412,109 @@ function Fetch-RustTokenizer {
     if ($LASTEXITCODE -ne 0) { Fail 'install-failed' 'Could not download the tokenizer from Hugging Face.' }
 }
 
-# The codec decoder plan is built for this GPU: put codec_decoder.onnx in plans (KATARIBE_RS_CODEC_ONNX for now) and build the
-# plan now (about 70 s) instead of letting the first start sit silent for that long.
-function Build-RustCodecPlan {
-    $plan = Join-Path $rustPlans 'codec_decoder.plan'
-    if (Test-Path -LiteralPath $plan) { return }
-    $onnx = Join-Path $rustPlans 'codec_decoder.onnx'
-    if (!(Test-Path -LiteralPath $onnx) -and $env:KATARIBE_RS_CODEC_ONNX -and (Test-Path -LiteralPath $env:KATARIBE_RS_CODEC_ONNX)) {
-        Copy-Item -LiteralPath $env:KATARIBE_RS_CODEC_ONNX -Destination $onnx -Force
-    }
-    if (!(Test-Path -LiteralPath $onnx)) {
-        Emit 'LOG codec_decoder.onnx is not in the plans; the engine falls back to the Python side codec cache if there is one.'
-        return
-    }
-    $script:progressFrom = 90; $script:progressTo = 98; $script:progressText = 'Building the codec plan for this GPU (about 70 s)'
-    $script:expectedBytes = 130000000
-    Emit-Progress 90 $script:progressText
-    try { Run-Tool $rustExe @('build-plans', $rustPlans, $rustPlans, 'codec_decoder') @($rustPlans) }
-    catch { Fail 'install-failed' $_.Exception.Message }
-    if (!(Test-Path -LiteralPath $plan)) { Fail 'install-failed' 'The codec plan was not built.' }
+# ---- Rust engine: the exe comes from the source; ONNX and plans are made on this PC with the installed PyTorch ---------
+
+# Runs a Python stage of tools\rust\export_onnx.py. "STEP <text>" lines become the progress text; the percentage moves
+# from $From to $To by elapsed time against $EstimateSeconds (the stage has no other measure).
+function Run-PyStage([string[]]$Arguments, [int]$From, [int]$To, [int]$EstimateSeconds, [string]$Text) {
+    if ($DryRun) { Emit ("CMD python " + ($Arguments -join ' ')); return }
+    $out = [IO.Path]::GetTempFileName(); $err = [IO.Path]::GetTempFileName()
+    $started = Get-Date
+    $stepText = $Text
+    try {
+        $env:KATARIBE_HOME = $box
+        $p = Start-Process -FilePath $python -ArgumentList (($Arguments | ForEach-Object { Quote-Arg $_ }) -join ' ') `
+            -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err -WorkingDirectory $box
+        $null = $p.Handle
+        $seen = 0
+        while (!$p.HasExited) {
+            Start-Sleep -Milliseconds 1500
+            $lines = @(Get-Content -LiteralPath $out -Encoding UTF8 -ErrorAction SilentlyContinue)
+            for ($i = $seen; $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -match '^STEP (.*)$') { $stepText = $Matches[1] }
+                elseif ($lines[$i].Trim()) { Emit ("LOG " + $lines[$i].Trim()) }
+            }
+            $seen = $lines.Count
+            $ratio = [Math]::Min(0.95, ((Get-Date) - $started).TotalSeconds / [double]$EstimateSeconds)
+            Emit-Progress ([int]($From + ($To - $From) * $ratio)) $stepText
+        }
+        $p.WaitForExit()
+        if ($p.ExitCode -ne 0) {
+            $tail = (@(Get-Content -LiteralPath $err -Tail 8 -ErrorAction SilentlyContinue) -join ' | ')
+            throw "export failed ($($p.ExitCode)): $($Arguments[0..2] -join ' '): $tail"
+        }
+    } finally { Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue }
 }
 
-function Copy-WithProgress([string]$From, [string]$To, [int]$P0, [int]$P1, [string]$Text) {
-    # robocopy resumes and skips files that are already identical; its exit codes below 8 mean success.
-    New-Item -ItemType Directory -Force $To | Out-Null
-    [int64]$total = Get-DirBytes $From
-    $p = Start-Process -FilePath 'robocopy.exe' -ArgumentList @((Quote-Arg $From), (Quote-Arg $To), '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/R:2', '/W:2') `
-        -NoNewWindow -PassThru -RedirectStandardOutput ([IO.Path]::GetTempFileName())
-    $null = $p.Handle
-    while (!$p.HasExited) {
-        Start-Sleep -Milliseconds 1500
-        if ($total -gt 0) { Emit-Progress ([int]($P0 + ($P1 - $P0) * [Math]::Min(1.0, [double](Get-DirBytes $To) / [double]$total))) $Text }
+function Get-SelectedModel {
+    if ($DryRun) { return [pscustomobject]@{ checkpoint = 'model.safetensors'; id = 'model'; label = 'model'; source = 'model' } }
+    $env:KATARIBE_HOME = $box
+    $text = (& $python -I -X utf8 (Join-Path $PSScriptRoot 'rust\select_model.py')) -join ''
+    if ($LASTEXITCODE -ne 0 -or !$text) { Fail 'install-failed' 'Could not find the model the Python engine has selected.' }
+    return ($text | ConvertFrom-Json)
+}
+
+function Build-RustPlans {
+    # Everything below runs on the PyTorch the user has installed; the work folder (ONNX, several GB) is deleted afterwards.
+    if (!(Test-Path -LiteralPath (Join-Path $sitePackages 'torch\__init__.py'))) { Fail 'pytorch-required' 'PyTorch is needed to make the Rust engine plans on this PC.' }
+    if (!$DryRun) {
+        & $python -c "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 1)"
+        if ($LASTEXITCODE -ne 0) { Fail 'cuda-required' 'The Rust engine needs an NVIDIA GPU with CUDA PyTorch.' }
     }
-    $p.WaitForExit()
-    if ($p.ExitCode -ge 8) { Fail 'install-failed' "robocopy failed ($($p.ExitCode)): $From" }
+    $model = Get-SelectedModel
+    Emit ("LOG model: " + $model.label)
+    $work = Join-Path $rustDir 'build-tmp'
+    $onnx = Join-Path $work 'onnx'
+    $built = Join-Path $work 'plans'
+    if (!$DryRun) { if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }; New-Item -ItemType Directory -Force $onnx, $built | Out-Null }
+    $export = Join-Path $PSScriptRoot 'rust\export_onnx.py'
+    $sharedPlans = (Test-Path -LiteralPath (Join-Path $rustPlans 'codec_decoder.plan')) -and (Test-Path -LiteralPath (Join-Path $rustPlans 'watermark.plan')) -and (Test-Path -LiteralPath (Join-Path $rustPlans 'codec_encoder.plan'))
+    $src = @('--source', $model.source)
+    $jsonArgs = @('-I', '-X', 'utf8', $export, 'json', $built, '--checkpoint', $model.checkpoint, '--id', $model.id, '--label', $model.label) + $src
+    Run-PyStage $jsonArgs 9 10 5 'Checking the model'
+    Run-PyStage @('-I', '-X', 'utf8', $export, 'encoders', $onnx, '--checkpoint', $model.checkpoint) 10 40 240 'Exporting the model parts'
+    Run-PyStage @('-I', '-X', 'utf8', $export, 'dit', $onnx, '--checkpoint', $model.checkpoint) 40 54 150 'Exporting the DiT'
+    if (!$sharedPlans) {
+        Run-PyStage @('-I', '-X', 'utf8', $export, 'codec_decoder', $onnx, '--checkpoint', $model.checkpoint) 54 57 40 'Exporting the audio decoder'
+        Run-PyStage @('-I', '-X', 'utf8', $export, 'codec_encoder', $onnx, '--checkpoint', $model.checkpoint) 57 60 40 'Exporting the reference audio encoder'
+        Run-PyStage @('-I', '-X', 'utf8', $export, 'watermark', $onnx, '--checkpoint', $model.checkpoint) 60 63 40 'Exporting the watermark'
+        Run-PyStage @('-I', '-X', 'utf8', $export, 'voice_latents', $built) 63 63 10 'Converting voice latents'
+    }
+    # build-plans builds every ONNX in the folder, one plan after the other (it prints "<name>: <s>s, <MB>")
+    $stems = if ($DryRun) { @() } else { @(Get-ChildItem -LiteralPath $onnx -Filter '*.onnx' | ForEach-Object { $_.BaseName }) }
+    $script:progressFrom = 64; $script:progressTo = 94; $script:progressText = 'Building the TensorRT plans for this GPU'
+    $script:expectedBytes = 2700000000
+    Emit-Progress 64 $script:progressText
+    try { Run-Tool $rustExe @('build-plans', $onnx, $built) @($built) } catch { Fail 'install-failed' $_.Exception.Message }
+    if ($DryRun) { return }
+    Emit-Progress 95 'Placing the plans'
+    foreach ($stem in $stems) { if (!(Test-Path -LiteralPath (Join-Path $built "$stem.plan"))) { Fail 'install-failed' "The plan for $stem was not built." } }
+    $modelDir = Join-Path (Join-Path $rustPlans 'models') $model.id
+    New-Item -ItemType Directory -Force $modelDir, $rustPlans | Out-Null
+    $perModel = @('text', 'dur', 'kv', 'adaln', 'dit', 'caption', 'speaker', 'prefix')
+    foreach ($stem in $perModel) {
+        $f = Join-Path $built "$stem.plan"
+        if (Test-Path -LiteralPath $f) { Copy-Item -LiteralPath $f -Destination $modelDir -Force }
+    }
+    Copy-Item -LiteralPath (Join-Path $onnx 'assets.safetensors') -Destination $modelDir -Force
+    Copy-Item -LiteralPath (Join-Path $built 'model.json') -Destination $modelDir -Force
+    if (!$sharedPlans) {
+        foreach ($f in @('codec_decoder.plan', 'codec_encoder.plan', 'watermark.plan', 'codec_encoder.json', 'watermark.json')) {
+            $src2 = if (Test-Path -LiteralPath (Join-Path $built $f)) { Join-Path $built $f } else { Join-Path $onnx $f }
+            if (Test-Path -LiteralPath $src2) { Copy-Item -LiteralPath $src2 -Destination $rustPlans -Force }
+        }
+        if (Test-Path -LiteralPath (Join-Path $built 'voice_latents')) { Copy-Item -LiteralPath (Join-Path $built 'voice_latents') -Destination $rustPlans -Recurse -Force }
+    }
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 function Do-InstallRust {
     Assert-NotRunning 'rust'
     $source = Get-RustSource
     if (!$source) { Fail 'rust-source-missing' 'No Rust engine distribution is published yet (set KATARIBE_RS_SOURCE for development).' }
+    if (!(Test-Path -LiteralPath $python -PathType Leaf)) { Fail 'venv-missing' 'The Python environment is missing.' }
     if ($source.kind -eq 'release') {
-        # Release zip: kataribe-rs.exe plus plans\. Not published yet; this is the shape the release should have.
+        # Release zip: kataribe-rs.exe only (the plans are made here). Not published yet.
         Emit-Progress 2 'Downloading the Rust engine'
         $tmp = Join-Path $stateDir ('downloads\rust-' + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Force $tmp | Out-Null
@@ -454,7 +525,7 @@ function Do-InstallRust {
             Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'x') -Force
             $root = Join-Path $tmp 'x'
             if (!(Test-Path (Join-Path $root 'kataribe-rs.exe'))) { $root = (Get-ChildItem $root -Directory | Select-Object -First 1).FullName }
-            $source = [pscustomobject]@{ kind = 'env'; exe = (Join-Path $root 'kataribe-rs.exe'); plans = (Join-Path $root 'plans'); dir = $root }
+            $source = [pscustomobject]@{ kind = 'env'; exe = (Join-Path $root 'kataribe-rs.exe'); dir = $root }
             Install-RustFrom $source
         } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
         return
@@ -463,27 +534,26 @@ function Do-InstallRust {
 }
 
 function Install-RustFrom($source) {
-    if (!(Test-Path -LiteralPath $source.plans -PathType Container)) {
-        Fail 'rust-plans-missing' 'This version does not provide TensorRT plans yet.'
-    }
     if (!(Test-RustTrtPresent)) { Assert-TrtLicense }
-    if ($DryRun) { Emit "CMD copy $($source.exe) -> $rustExe"; Emit "CMD robocopy $($source.plans) -> $rustPlans"; Emit 'DONE 0'; return }
+    if (!(Test-Path -LiteralPath (Join-Path $sitePackages 'torch\__init__.py'))) { Fail 'pytorch-required' 'PyTorch is needed to make the Rust engine plans on this PC.' }
     New-Item -ItemType Directory -Force $rustDir | Out-Null
-    Set-Content -LiteralPath $partialMarker -Value 'installing' -Encoding ASCII
+    if (!$DryRun) { Set-Content -LiteralPath $partialMarker -Value 'installing' -Encoding ASCII }
     Emit-Progress 2 'Copying the engine'
-    Copy-Item -LiteralPath $source.exe -Destination $rustExe -Force
-    foreach ($dll in Get-ChildItem -LiteralPath $source.dir -Filter '*.dll' -File -ErrorAction SilentlyContinue) {
-        Copy-Item -LiteralPath $dll.FullName -Destination $rustDir -Force
-    }
-    Copy-WithProgress $source.plans $rustPlans 4 75 'Copying the plans'
+    if (!$DryRun) {
+        Copy-Item -LiteralPath $source.exe -Destination $rustExe -Force
+        foreach ($dll in Get-ChildItem -LiteralPath $source.dir -Filter '*.dll' -File -ErrorAction SilentlyContinue) {
+            Copy-Item -LiteralPath $dll.FullName -Destination $rustDir -Force
+        }
+    } else { Emit "CMD copy $($source.exe) -> $rustExe" }
     if (Test-RustTrtPresent) {
-        Emit-Progress 80 'TensorRT DLLs are already available'
-    } else {
-        Emit-Progress 76 'Fetching the TensorRT DLLs'
-        Fetch-Trt 76 88
+        Emit-Progress 8 'TensorRT DLLs are already available (shared)'
+    } elseif (!$DryRun) {
+        Emit-Progress 3 'Fetching the TensorRT DLLs'
+        Fetch-Trt 3 9
     }
     Fetch-RustTokenizer
-    Build-RustCodecPlan
+    Build-RustPlans
+    if ($DryRun) { Emit 'DONE 0'; return }
     $version = @{ version = 'unknown'; trt = $null }
     try {
         $text = (& $rustExe version) -join ''

@@ -7,7 +7,6 @@
  *   動いたら、PyTorch を消して容量を空けるか聞く（既定は消さない）。
  * - PyTorch を消してある状態で Python 版に戻す・学習を使うときは、その場で入れ直す。
  * - 動作確認に失敗したら、PyTorch が残っていれば Python 版に戻す。
- * - 初回（どちらのエンジンも未導入）は、起動を試みる前に使うエンジンを選んでもらい、選んだ方だけ導入する。
  * - NVIDIA の TensorRT をダウンロードする前には、使用許諾へのリンクとチェックボックスで同意をもらう。
  */
 import { Dialog } from "quasar";
@@ -50,6 +49,9 @@ const ERROR_TEXT: Record<string, string> = {
   "trt-fetch-unsupported":
     "この Rust 版エンジンは TensorRT の部品を取得できません。",
   "trt-fetch-failed": "TensorRT の部品を取得できませんでした。",
+  "pytorch-required":
+    "Rust 版の導入には PyTorch が必要です（この PC で ONNX と plan を作るため）。先に容量の画面から PyTorch を入れてください。",
+  "cuda-required": "Rust 版には NVIDIA GPU と CUDA 版の PyTorch が必要です。",
   "trt-license-required":
     "NVIDIA TensorRT の使用許諾への同意が必要です。もう一度操作して、同意してください。",
   "remove-failed": "削除できないファイルがありました。",
@@ -60,6 +62,11 @@ const ERROR_TEXT: Record<string, string> = {
 export function describeComponentError(result: ComponentJobResult): string {
   const base = ERROR_TEXT[result.errorCode ?? ""] ?? "処理に失敗しました。";
   return result.errorMessage ? `${base}\n詳細: ${result.errorMessage}` : base;
+}
+
+/** すでに案内のダイアログが開いているときは、重ねて開かない。 */
+function flowBusy(): boolean {
+  return activeFlowView.value != undefined;
 }
 
 function openFlow(view: EngineFlowView) {
@@ -269,6 +276,7 @@ async function switchToPythonIn(
 
 /** Python 版に切り替える（設定・理由の「Python 版に切り替える」ボタンから）。 */
 export async function switchToPython(store: Store): Promise<boolean> {
+  if (flowBusy()) return false;
   const view = createFlowView("Python 版エンジンに切り替え");
   const flow = openFlow(view);
   showBusy(view, "部品の状態を確認しています");
@@ -291,6 +299,7 @@ export async function switchToPython(store: Store): Promise<boolean> {
 
 /** Rust 版に切り替える。未導入なら導入から。成功したら true。 */
 export async function switchToRust(store: Store): Promise<boolean> {
+  if (flowBusy()) return false;
   const view = createFlowView("Rust 版エンジンに切り替え");
   const flow = openFlow(view);
   showBusy(view, "部品の状態を確認しています");
@@ -303,11 +312,13 @@ export async function switchToRust(store: Store): Promise<boolean> {
         await say(
           view,
           "Rust 版エンジンを導入できません",
-          ERROR_TEXT["rust-source-missing"],
+          rust.note === "pytorch-required"
+            ? ERROR_TEXT["pytorch-required"]
+            : ERROR_TEXT["rust-source-missing"],
         );
         return false;
       }
-      view.message = `Rust 版エンジン（Nightly 版）を導入して切り替えます。${approx(rust.approxInstallBytes)}のディスク容量を使い、数分かかることがあります。導入しても、今の Python 版は消えません。`;
+      view.message = `Rust 版エンジン（Nightly 版）を導入して切り替えます。この PC の PyTorch で、いま使っているモデルの ONNX を書き出し、この GPU 用の TensorRT plan を作るので、10 分ほどかかります（途中で作る一時ファイルを含め、約 ${formatBytes(rust.approxInstallBytes)} のディスク容量を使います）。導入しても、今の Python 版は消えません。`;
       const answer = await ask(view, [
         { text: "やめる" },
         { text: "導入して切り替える", variant: "primary" },
@@ -364,7 +375,7 @@ export async function switchToRust(store: Store): Promise<boolean> {
       }
       return false;
     }
-    await offerPytorchRemoval(store, view);
+    await say(view, "Rust 版エンジンに切り替えました", "動作を確認しました。");
     return true;
   } catch (e) {
     await say(view, "切り替えられませんでした", String(e));
@@ -372,55 +383,6 @@ export async function switchToRust(store: Store): Promise<boolean> {
   } finally {
     flow.hide();
   }
-}
-
-/** 切り替えが動いたあと、PyTorch を消して容量を空けるか聞く（既定は消さない）。 */
-async function offerPytorchRemoval(store: Store, view: EngineFlowView) {
-  const list = await window.backend.listComponents();
-  const torch = row(list, "pytorch");
-  view.title = "Rust 版エンジンに切り替えました";
-  if (!torch.installed) {
-    await say(view, view.title, "動作を確認しました。");
-    return;
-  }
-  view.message =
-    "動作を確認しました。PyTorch の部品を消して容量を空けますか？話者学習と ASR タイムラインは使えなくなります（Python 版に切り替えるとき、その場で入れ直します）。";
-  view.lines = [
-    `消す部品: PyTorch 一式（${formatBytes(torch.bytes)}）`,
-    `uv のキャッシュ全体: ${formatBytes(list.uvCacheBytes)}（PyTorch の wheel が残っていると、消しても容量が空きません）`,
-  ];
-  view.checkbox = {
-    label:
-      "uv のキャッシュに残った PyTorch の wheel も消す（残すと入れ直しが速い）",
-    checked: false,
-  };
-  const answer = await ask(view, [
-    { text: "いいえ（残す）", variant: "primary" },
-    { text: "消す", variant: "danger" },
-  ]);
-  const purge = view.checkbox.checked;
-  view.checkbox = undefined;
-  view.lines = [];
-  if (answer !== 1) return;
-  const result = await runJob(
-    store,
-    view,
-    { action: "remove", component: "pytorch", purgeCache: purge },
-    "PyTorch を消しています",
-  );
-  if (!result.ok) {
-    await say(
-      view,
-      "PyTorch を消せませんでした",
-      describeComponentError(result),
-    );
-    return;
-  }
-  await say(
-    view,
-    "PyTorch を消しました",
-    `${formatBytes(result.bytes ?? torch.bytes)} を空けました。`,
-  );
 }
 
 export type ComponentActionOptions = {
@@ -442,6 +404,7 @@ export async function performComponentAction(
   store: Store,
   options: ComponentActionOptions,
 ): Promise<boolean> {
+  if (flowBusy()) return false;
   const view = createFlowView(options.title);
   view.message = options.message;
   view.lines = options.lines ?? [];
@@ -533,86 +496,6 @@ export async function handleEngineFallback(store: Store): Promise<void> {
         await switchToPythonIn(store, view);
       }
     }
-  } finally {
-    flow.hide();
-  }
-}
-
-/**
- * 初回（PyTorch も Rust 版も未導入）に、使うエンジンを選んでもらい、選んだ方だけ導入して起動する。
- * NVIDIA GPU が無ければ Rust 版は出さない。Rust 版の配布物が無いときも出さない。
- * エンジンの起動は main が止めてあるので、導入のあと restartEngine で起動する。
- */
-export async function chooseEngineIfNeeded(store: Store): Promise<void> {
-  const info = await window.backend.getEngineBackend();
-  if (!info.needsChoice) return;
-  const view = createFlowView("使うエンジンを選んでください");
-  const flow = openFlow(view);
-  showBusy(view, "このPCを確認しています");
-  try {
-    const list = await window.backend.listComponents();
-    const torch = row(list, "pytorch");
-    const rust = row(list, "rust");
-    const rustOffered = list.nvidiaGpu && rust.canInstall;
-    // PyTorch 版は PyTorch 本体と、Python 版のモデル（約 3 GB）を取得する
-    const torchBytes = torch.approxInstallBytes + 4.3e9 - 0.5e9;
-    const torchLine = `PyTorch 版（全機能）: 話者学習・ASR タイムラインが使えます。${list.nvidiaGpu ? "NVIDIA GPU（CUDA）で動かします。" : "CPU で動かします（遅めです）。"}約 ${formatBytes(torchBytes)}。`;
-    const rustLine = `Rust 版（軽い・速い）: NVIDIA GPU 専用の Nightly 版です。話者学習・ASR タイムラインは使えません。約 ${formatBytes(rust.approxInstallBytes)}。`;
-    view.lines = rustOffered ? [rustLine, torchLine] : [torchLine];
-    view.message = rustOffered
-      ? "kataribe の音声合成エンジンを 1 つ導入します。あとから設定で、もう一方を追加・不要な方を削除できます。NVIDIA GPU が見つかったので、軽くて速い Rust 版をおすすめします（話者学習が要るなら PyTorch 版）。"
-      : `kataribe の音声合成エンジン（PyTorch 版）を導入します。${list.nvidiaGpu ? "Rust 版は配布物がまだ公開されていないため、今は選べません。" : "NVIDIA GPU が見つからないため、Rust 版は選べません。"}`;
-    const index = await ask(
-      view,
-      rustOffered
-        ? [
-            { text: "PyTorch 版を入れる" },
-            { text: "Rust 版を入れる（おすすめ）", variant: "primary" },
-          ]
-        : [{ text: "PyTorch 版を入れる", variant: "primary" }],
-    );
-    const choice: "python" | "rust" =
-      rustOffered && index === 1 ? "rust" : "python";
-    view.lines = [];
-    let request: ComponentActionRequest;
-    if (choice === "rust") {
-      const needsConsent = trtConsentNeeded(list, {
-        action: "install",
-        component: "rust",
-      });
-      if (needsConsent != undefined) {
-        if (!(await askTrtConsent(view, list, needsConsent))) {
-          // 同意しなければ導入できない。もう一度選んでもらう
-          flow.hide();
-          return chooseEngineIfNeeded(store);
-        }
-      }
-      request = {
-        action: "install",
-        component: "rust",
-        acceptTrtLicense: needsConsent != undefined || undefined,
-      };
-    } else {
-      request = { action: "install", component: "pytorch" };
-    }
-    const result = await runJob(
-      store,
-      view,
-      request,
-      choice === "rust"
-        ? "Rust 版エンジンを導入しています"
-        : "PyTorch 版を導入しています",
-    );
-    if (!result.ok) {
-      await say(view, "導入できませんでした", describeComponentError(result));
-      flow.hide();
-      return chooseEngineIfNeeded(store);
-    }
-    showBusy(view, "エンジンを起動しています");
-    await window.backend.setEngineBackend(choice);
-    // main が止めていたエンジンを起動する。起動したら、あとの起動処理（POST_ENGINE_START）が待つ
-    for (const engineId of store.state.engineIds)
-      await window.backend.restartEngine(engineId);
   } finally {
     flow.hide();
   }

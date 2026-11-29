@@ -144,7 +144,7 @@ const items = computed<Item[]>(() => {
       key: "pytorch",
       label: "PyTorch 一式（torch・torchaudio・torchvision など）",
       caption:
-        "Python 版エンジン・話者学習・ASR タイムラインに必要です。Python 本体・MeCab・トークナイザーなどの土台は Rust 版も使うので消えません。",
+        "Python 版エンジン・話者学習・ASR タイムラインに必要です。Python 本体・MeCab・トークナイザーなどの土台は Rust 版も使うので消えません。消すと、新しいモデルの追加（Rust 版用の plan を作る）や TensorRT の更新で、PyTorch の入れ直しが必要になります。",
       sizeText: torch.installed
         ? formatBytes(torch.bytes)
         : `入れると約 ${formatBytes(torch.approxInstallBytes)}`,
@@ -170,7 +170,7 @@ const items = computed<Item[]>(() => {
           performComponentAction(store, {
             title: "PyTorch を消す",
             message:
-              "PyTorch の部品を消して容量を空けます。話者学習と ASR タイムラインは使えなくなります。Python 版に切り替えるとき、その場で入れ直します。",
+              "PyTorch の部品を消して容量を空けます。話者学習と ASR タイムラインは使えなくなります。Python 版に切り替えるとき、その場で入れ直します。消すと、新しいモデルの追加や TensorRT の更新でも、PyTorch の入れ直しが必要になります。",
             lines: [`消す量: ${formatBytes(torch.bytes)}`],
             confirmText: "消す",
             danger: true,
@@ -190,7 +190,7 @@ const items = computed<Item[]>(() => {
       key: "trt-python",
       label: "Python 用 TensorRT",
       caption:
-        "Python 版の TensorRT（高速化）用です。消しても Rust 版は自分用の DLL を使います。",
+        "Python 版の TensorRT（高速化）用です。Rust 版が入っているときは、消す前に Rust 版用の DLL を別に取得します。",
       sizeText: trt.installed
         ? formatBytes(trt.bytes)
         : `入れると約 ${formatBytes(trt.approxInstallBytes)}`,
@@ -199,12 +199,13 @@ const items = computed<Item[]>(() => {
       install: () =>
         void act(() =>
           performComponentAction(store, {
-            title: "Python 用 TensorRT を入れる",
-            message: `TensorRT を入れます（約 ${formatBytes(trt.approxInstallBytes)}）。`,
+            title: "TensorRT を入れる",
+            message: `Python 版を NVIDIA の TensorRT で高速に動かすための部品を入れます（約 ${formatBytes(trt.approxInstallBytes)}）。入れたあと、この GPU 用の plan を作るので数分かかり、エンジンを再起動します。`,
             confirmText: "入れる",
             request: { action: "install", component: "trt-python" },
             busyText: "TensorRT を入れています",
-            doneText: () => "TensorRT を入れました。",
+            doneText: () =>
+              "TensorRT を入れました。設定の「Python 版の計算方法」で NVIDIA / TensorRT を選べます。",
           }),
         ),
       remove: () =>
