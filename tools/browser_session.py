@@ -376,7 +376,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="validate paths without starting services")
     parser.add_argument("--no-pause", action="store_true", help="accepted for launcher compatibility")
     parser.add_argument("--debug", action="store_true", help="stream engine/UI logs and timings to the console")
+    parser.add_argument("--engine", choices=("python", "rust"), default=None,
+                        help="use this engine for this session (default: the editor's choice in .local\\engine-backend.json)")
     args = parser.parse_args(argv)
+    if args.engine:
+        # serve_editor_engine.bat reads it before the saved choice
+        os.environ["KATARIBE_ENGINE_BACKEND"] = args.engine
     if args.debug:
         global DEBUG
         DEBUG = True
