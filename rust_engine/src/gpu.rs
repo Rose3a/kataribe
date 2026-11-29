@@ -179,6 +179,52 @@ impl Gpu {
     }
 }
 
+/// Whole-GPU memory through the CUDA driver (cuMemGetInfo): (used, total) in bytes. None without CUDA.
+pub fn vram_info() -> Option<(usize, usize)> {
+    static CTX: std::sync::OnceLock<Option<Arc<CudaContext>>> = std::sync::OnceLock::new();
+    let ctx = CTX.get_or_init(|| CudaContext::new(0).ok()).as_ref()?;
+    let (free, total) = ctx.mem_get_info().ok()?;
+    Some((total - free, total))
+}
+
+/// Watches whole-GPU use on a thread while a line is generated, to report its peak.
+pub struct VramSampler {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    peak: Arc<std::sync::atomic::AtomicUsize>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VramSampler {
+    pub fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let peak = Arc::new(AtomicUsize::new(vram_info().map(|v| v.0).unwrap_or(0)));
+        let (s, p) = (stop.clone(), peak.clone());
+        let handle = std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                if let Some((used, _)) = vram_info() {
+                    p.fetch_max(used, Ordering::Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        VramSampler { stop, peak, handle: Some(handle) }
+    }
+
+    /// Stop sampling; the highest whole-GPU use seen (bytes).
+    pub fn finish(mut self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if let Some((used, _)) = vram_info() {
+            self.peak.fetch_max(used, Ordering::Relaxed);
+        }
+        self.peak.load(Ordering::Relaxed)
+    }
+}
+
 pub enum DevBuf {
     Cuda(CudaSlice<u8>),
     /// 8-byte aligned host memory (so f32 / i64 views are aligned) and its length in bytes

@@ -78,6 +78,15 @@ pub fn nvinfer_dll() -> PathBuf {
     c.iter().find(|p| p.exists()).or(c.first()).cloned().unwrap_or_default()
 }
 
+/// Debug console (like the Python editor engine's debug mode): KATARIBE_DEBUG=1 or IRODORI_DEBUG=1.
+/// Prints per-line timings, the access log and VRAM use; nothing changes when it is off.
+pub fn debug_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| ["KATARIBE_DEBUG", "IRODORI_DEBUG"].iter().any(|k| {
+        std::env::var(k).map(|v| !matches!(v.trim().to_lowercase().as_str(), "" | "0" | "false" | "no")).unwrap_or(false)
+    }))
+}
+
 /// Where check commands write their WAVs: KATARIBE_OUT_DIR if set (keeps capture folders read-only), else `default`.
 pub fn out_dir(default: &std::path::Path) -> PathBuf {
     match std::env::var_os("KATARIBE_OUT_DIR") {

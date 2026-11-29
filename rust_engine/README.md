@@ -54,6 +54,7 @@ kataribe の音声合成エンジン（Python の `irodori-tts/wrapper/editor_en
   `ENGINE_COMPAT` は main のエディタ・前処理・API との互換の版。Rust が main の変更に追いついたときに手で上げる。
   `PLAN_FORMAT` は plan の入出力名と model.json の形式の版（model.json などの `plan_format`、無ければ 1）。古い plan が使えなくなる変更で上げ、合わないと「作り直しが必要」と出す。
   `ENGINE_VERSION`（0.1.3）は元にした kataribe の版、`TRT_VERSION` は同梱する TensorRT の版。
+- **デバッグ表示**：`KATARIBE_DEBUG=1`（または `IRODORI_DEBUG=1`）で、Python 版の debug と同じ形の `[irodori] synth done: total=… rtf=… | phases: …` と `[voicevox] "POST /… HTTP/1.1" 200 -`（アクセスログ）、`[irodori] vram: …`（GPU 全体の使用量・このエンジンの増分・バッファ・1 行ごとのピーク。読み込み時・合成後・待機で解放したとき）を出す。切っているときの出力は変わらない。
 - **設定**：Python 版の設定（`irodori-tts/editor-settings.json`）は初回だけ写す。その後は別々（`work/rust_engine/rust-settings.json`）。
 
 ## 含めていないもの

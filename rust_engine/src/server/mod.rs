@@ -538,6 +538,7 @@ impl App {
                 p.chunk_frames = Some(150);
             }
             self.log(format!("plans loaded in {:.2}s ({})", t.elapsed().as_secs_f64(), m.id));
+            vram_line("loaded", Some((p.bufs.bytes(), p.scratch.bytes())), None);
             st.pipeline = Some(p);
         }
         let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(st.pipeline.as_mut().unwrap()))) {
@@ -569,11 +570,13 @@ impl App {
                 st.released = true;
                 drop(st);
                 self.log("idle: unloaded the plans (low VRAM)");
+                vram_line("unloaded", None, None);
                 continue;
             }
             if !st.released && idle >= (if low { Duration::from_secs(1) } else { IDLE_RELEASE }) {
                 if let Some(p) = st.pipeline.as_mut() {
                     p.release();
+                    vram_line("idle-release", Some((p.bufs.bytes(), p.scratch.bytes())), None);
                 }
                 st.released = true;
             }
@@ -862,10 +865,18 @@ impl App {
         let prepare_ms = t_request.elapsed().as_secs_f64() * 1e3 - audio_in_ms;
         let t_synth = Instant::now();
         let lookahead = req.lookahead_line.is_some();
-        let out = self.with_pipeline(|p| match sink {
-            Some(s) => p.synth_stream(&req, s),
-            None => p.synth(&req),
-        })?;
+        let sampler = crate::debug_on().then(crate::gpu::VramSampler::start);
+        let mut pools = None;
+        let out = self.with_pipeline(|p| {
+            let r = match sink {
+                Some(s) => p.synth_stream(&req, s),
+                None => p.synth(&req),
+            };
+            pools = Some((p.bufs.bytes(), p.scratch.bytes()));
+            r
+        });
+        let peak = sampler.map(|s| s.finish());
+        let out = out?;
         self.log(format!("synth done: frames={} audio={:.2}s total={:.0}ms passes={} length_check={} prefix={} lookahead={} speaker={}",
                          out.latent_steps, out.audio.len() as f64 / 48000.0, out.times.total, out.times.passes,
                          out.length_check, prefix_frames.map(|f| format!("{f} frames")).unwrap_or_else(|| "none".into()), lookahead,
@@ -885,8 +896,60 @@ impl App {
                          tm.text, tm.dur, tm.kv, tm.adaln, tm.sample, tm.plan, tm.trim, tm.decode, tm.watermark, tm.total,
                          (synth_wall_ms - tm.total).max(0.0), t_wav.elapsed().as_secs_f64() * 1e3, tm.passes,
                          t_request.elapsed().as_secs_f64() * 1e3));
+        if crate::debug_on() {
+            let (backend, model) = {
+                let s = self.settings.lock().unwrap();
+                (py_repr(s.get("backend")), py_repr(s.get("model")))
+            };
+            let q = |k: &str| py_repr(query.get(k));
+            let total = t_request.elapsed().as_secs_f64();
+            let audio_s = out.audio.len() as f64 / 48000.0;
+            let rtf = if audio_s > 0.0 { format!("{:.2}x", total / audio_s) } else { "-".into() };
+            let speaker_label = if speaker_name.is_empty() { "話者なし".to_string() } else { speaker_name.clone() };
+            let s = |ms: f64| format!("{:.2}s", ms / 1e3);
+            let phases = format!("prepare={} text={} dur={} kv={} adaln={} sample_rf={} trim={} decode_latent={} watermark={} wav={}",
+                                 s(prepare_ms), s(tm.text), s(tm.dur), s(tm.kv), s(tm.adaln), s(tm.sample), s(tm.trim), s(tm.decode),
+                                 s(tm.watermark), s(t_wav.elapsed().as_secs_f64() * 1e3));
+            println!("[irodori] synth done: total={total:.2}s audio={audio_s:.2}s rtf={rtf} wav={}B speaker={speaker_label} text={}chars steps={} schedule={} seconds={} seed={} cfg={}/{}/{} cfg_range={} backend={backend} model={model} | phases: {phases}",
+                     wav.len(), raw.chars().count(), q("irodori_steps"), q("irodori_schedule"), q("irodori_seconds"), q("irodori_seed"),
+                     q("irodori_cfg_text"), q("irodori_cfg_caption"), q("irodori_cfg_speaker"), q("irodori_cfg_range"));
+            vram_line("synth", pools, peak);
+        }
         Ok((wav, out.audio))
     }
+}
+
+/// Python's str() of a JSON value (None / True / [a, b] ...), for the debug lines.
+fn py_repr(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => "None".into(),
+        Some(Value::Bool(b)) => if *b { "True".into() } else { "False".into() },
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(a)) => format!("[{}]", a.iter().map(|x| py_repr(Some(x))).collect::<Vec<_>>().join(", ")),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Debug mode: one VRAM line. used/total/free are the whole GPU (cuMemGetInfo); engine is the growth since the
+/// first reading in this process (plans, workspaces, TensorRT's own memory), buffers/scratch the pools this
+/// engine allocated, peak the highest whole-GPU use while the line was generated.
+fn vram_line(event: &str, pools: Option<(usize, usize)>, peak: Option<usize>) {
+    if !crate::debug_on() {
+        return;
+    }
+    static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let Some((used, total)) = crate::gpu::vram_info() else { return };
+    let base = *BASE.get_or_init(|| used);
+    let mb = |b: usize| b as f64 / 1048576.0;
+    let mut line = format!("[irodori] vram: {event} used={:.0}MB/{:.0}MB free={:.0}MB engine={:+.0}MB",
+                           mb(used), mb(total), mb(total - used), mb(used) - mb(base));
+    if let Some((bufs, scratch)) = pools {
+        line += &format!(" buffers={:.0}MB scratch={:.0}MB", mb(bufs), mb(scratch));
+    }
+    if let Some(p) = peak {
+        line += &format!(" peak={:.0}MB", mb(p));
+    }
+    println!("{line}");
 }
 
 fn to_tokens(t: kataribe_frontend::Tokens) -> Tokens {
@@ -944,7 +1007,16 @@ fn cors(req: &tiny_http::Request) -> Vec<Header> {
     h
 }
 
+/// Debug mode: the access log in the Python engine's form (BaseHTTPRequestHandler: "METHOD target HTTP/1.1" status -),
+/// so the launcher's LOG_SKIP_PATTERNS drop the same lines.
+fn access_log(req: &tiny_http::Request, status: u16) {
+    if crate::debug_on() {
+        eprintln!("[voicevox] \"{} {} HTTP/1.1\" {status} -", req.method(), req.url());
+    }
+}
+
 fn respond(req: tiny_http::Request, status: u16, body: Vec<u8>, ctype: &str, extra: Vec<Header>) {
+    access_log(&req, status);
     let mut r = Response::from_data(body).with_status_code(StatusCode(status)).with_header(hdr("Content-Type", ctype));
     for h in cors(&req).into_iter().chain(extra) {
         r = r.with_header(h);
@@ -1825,6 +1897,7 @@ impl App {
         }
         let mut headers = vec![hdr("Content-Type", "application/x-irodori-pcm-stream"), hdr("Cache-Control", "no-store")];
         headers.extend(extra);
+        access_log(&req, 200);
         let resp = Response::new(StatusCode(200), headers, ChanReader { rx, buf: Vec::new(), pos: 0 }, None, None);
         let _ = req.respond(resp);
         let _ = worker.join();
@@ -1853,6 +1926,10 @@ pub fn run(cfg: ServerConfig) -> Result<()> {
                 app.log(format!("front-end warm-up failed: {e:#}"));
             }
         });
+    }
+    if crate::debug_on() {
+        println!("[irodori] debug mode: per-line timings, access log and VRAM are shown (KATARIBE_DEBUG / IRODORI_DEBUG)");
+        vram_line("startup", None, None);
     }
     if std::env::var_os("KATARIBE_PRELOAD").is_some() {
         app.with_pipeline(|_| Ok(())).context("preload")?;
