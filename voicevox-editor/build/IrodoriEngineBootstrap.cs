@@ -29,6 +29,15 @@ class EngineBootstrap {
    return Run(box, python, "-u " + command, root, false);
   } catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
  }
+ // "debugConsole": true in the same file opens a console window that shows the engine log live
+ // (tools\debug_console.py) and starts the engine with IRODORI_DEBUG=1 / KATARIBE_DEBUG=1.
+ static bool ReadDebugConsole(string box) {
+  try {
+   string text = File.ReadAllText(Path.Combine(box,".local","engine-backend.json"));
+   return Regex.IsMatch(text, "\"debugConsole\"[ \t\r\n]*:[ \t\r\n]*true");
+  } catch(Exception) {}
+  return false;
+ }
  static string ReadBackend(string box) {
   try {
    string text = File.ReadAllText(Path.Combine(box,".local","engine-backend.json"));
@@ -63,8 +72,14 @@ class EngineBootstrap {
   start.EnvironmentVariables["IRODORI_OUT_DIR"]=Path.Combine(box,"outputs");
   Directory.CreateDirectory(Path.Combine(box,"logs"));
   start.RedirectStandardOutput=true; start.RedirectStandardError=true;
-  using(var log = new StreamWriter(Path.Combine(box,"logs","engine-" + Process.GetCurrentProcess().Id + ".log"),true)) {
+  // Both engines write UTF-8 (the default would read it as the OEM code page)
+  start.StandardOutputEncoding=System.Text.Encoding.UTF8; start.StandardErrorEncoding=System.Text.Encoding.UTF8;
+  bool debug = ReadDebugConsole(box);
+  if (debug) { start.EnvironmentVariables["IRODORI_DEBUG"]="1"; start.EnvironmentVariables["KATARIBE_DEBUG"]="1"; }
+  string logPath = Path.Combine(box,"logs","engine-" + Process.GetCurrentProcess().Id + ".log");
+  using(var log = new StreamWriter(logPath,true)) {
    log.AutoFlush=true;
+   if (debug) OpenDebugConsole(box, logPath);
    using(var process = new Process()) {
     process.StartInfo=start;
     process.OutputDataReceived += (s,e) => { if(e.Data!=null) { lock(log) log.WriteLine(e.Data); Console.WriteLine(e.Data); } };
@@ -73,5 +88,17 @@ class EngineBootstrap {
     process.WaitForExit(); return process.ExitCode;
    }
   }
+ }
+ // A separate visible console window; closing it does not stop the engine, and it closes itself when the engine stops.
+ static void OpenDebugConsole(string box, string logPath) {
+  try {
+   string python = Path.Combine(box,".local","venv","Scripts","python.exe");
+   string script = Path.Combine(box,"tools","debug_console.py");
+   if (!File.Exists(python) || !File.Exists(script)) return;
+   // ShellExecute gives the console app a window of its own even when this process already sits in a hidden console
+   var console = new ProcessStartInfo(python, "-X utf8 -u \"" + script + "\" --log \"" + logPath + "\" --pid " + Process.GetCurrentProcess().Id);
+   console.WorkingDirectory=box; console.UseShellExecute=true; console.WindowStyle=ProcessWindowStyle.Normal;
+   Process.Start(console);
+  } catch(Exception ex) { Console.Error.WriteLine("[engine] debug console not started: " + ex.Message); }
  }
 }

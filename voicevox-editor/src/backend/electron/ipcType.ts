@@ -166,6 +166,11 @@ export type IpcIHData = {
     return: void;
   };
 
+  SET_DEBUG_CONSOLE: {
+    args: [obj: { enabled: boolean }];
+    return: void;
+  };
+
   ACK_ENGINE_FALLBACK: {
     args: [];
     return: void;

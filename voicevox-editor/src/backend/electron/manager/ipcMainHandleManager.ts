@@ -9,6 +9,7 @@ import {
   getEngineBackendInfo,
   kataribeHome,
   readEngineBackend,
+  writeDebugConsole,
   writeEngineBackend,
 } from "../engineBackend";
 import { getEngineAndVvppController } from "../engineAndVvppController";
@@ -326,6 +327,10 @@ class IpcMainHandleManager {
 
       SET_ENGINE_BACKEND: (_, { backend }) => {
         writeEngineBackend(kataribeHome(appDirPath), backend);
+      },
+
+      SET_DEBUG_CONSOLE: (_, { enabled }) => {
+        writeDebugConsole(kataribeHome(appDirPath), enabled);
       },
 
       ACK_ENGINE_FALLBACK: () => {

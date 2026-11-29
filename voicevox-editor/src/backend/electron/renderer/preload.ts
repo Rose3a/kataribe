@@ -192,6 +192,10 @@ const api: Sandbox = {
     return ipcRendererInvokeProxy.SET_ENGINE_BACKEND({ backend });
   },
 
+  setDebugConsole: (enabled) => {
+    return ipcRendererInvokeProxy.SET_DEBUG_CONSOLE({ enabled });
+  },
+
   ackEngineFallback: () => {
     return ipcRendererInvokeProxy.ACK_ENGINE_FALLBACK();
   },

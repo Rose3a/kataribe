@@ -11,3 +11,5 @@ numpy==2.4.6
 # Bunsetsu token split (irodori-tts/wrapper/bunsetsu.py): MeCab and the light UniDic.
 fugashi==1.5.2
 unidic-lite==1.0.8
+# Debug console window (tools/debug_console.py): colored engine log. Works as plain text without it.
+rich>=13

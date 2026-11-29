@@ -5,6 +5,8 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import { buildComponentsArgs } from "@/backend/electron/components";
 import {
   getEngineBackendInfo,
+  readDebugConsole,
+  writeDebugConsole,
   handleRustEngineFailure,
   kataribeHome,
   readEngineBackend,
@@ -131,4 +133,18 @@ test("buildComponentsArgs は使用許諾の同意の記録だけを通す", () 
   expect(
     buildComponentsArgs({ action: "accept-trt-license", component: "rust" }),
   ).toEqual(["-Action", "accept-trt-license"]);
+});
+
+test("デバッグコンソールの設定は backend の切り替えで消えず、backend も壊さない", () => {
+  installRust();
+  expect(readDebugConsole(home)).toBe(false);
+  writeDebugConsole(home, true);
+  expect(readDebugConsole(home)).toBe(true);
+  expect(getEngineBackendInfo(home).backend).toBe("python");
+  writeEngineBackend(home, "rust");
+  expect(readDebugConsole(home)).toBe(true);
+  expect(readEngineBackend(home)).toBe("rust");
+  writeDebugConsole(home, false);
+  expect(readEngineBackend(home)).toBe("rust");
+  expect(getEngineBackendInfo(home).debugConsole).toBe(false);
 });

@@ -20,6 +20,7 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 import console_ui
+import debug_metrics
 from voicevox_engine import (Handler, VoicevoxAdapter, ROOT, ENGINE_UUID_NAMESPACE,
                               TINY_PNG, SESSION_TOKEN, MAX_BODY_BYTES, MAX_TEXT_CHARS,
                               DEFAULT_SPEAKER_NAME, _speaker_resource_index,
@@ -598,6 +599,10 @@ class EditorAdapter:
         line = "synth done: " + " ".join(parts)
         if phases:
             line += " | phases: " + " ".join(phases)
+        # デバッグコンソール用の計測行（docs/DEBUG_CONSOLE.md）。IRODORI_DEBUG=1 のときだけ
+        debug_metrics.emit_timing(total=elapsed, audio=audio_seconds or None, chars=len(text),
+                                  steps=query.get("irodori_steps"), speaker=speaker_label,
+                                  backend=backend, model=model, phases=phases)
         console_ui.synth_done(
             f"[irodori] {line}", speaker=speaker_label, total=elapsed,
             audio=audio_seconds or None, rtf=(elapsed / audio_seconds if audio_seconds else None),
@@ -881,6 +886,7 @@ class EditorAdapter:
                     with self.state_lock:
                         self.delegate = delegate
                 self._set_progress("complete", 100, active=False)
+                debug_metrics.emit_vram("loaded")
         except Exception as exc:
             self._runtime_log(f"preload failed: {exc}")
             self._set_progress("preload failed", 100, active=False)
@@ -1201,6 +1207,7 @@ class EditorAdapter:
                     self.logs.clear()
                     self._phase_marks = []
                 self._set_progress("validating synthesis", 0)
+                debug_metrics.vram_begin()
                 wav = self._synthesize(query, speaker_id)
                 self._remember_take(take_key, query, speaker_id, wav)
                 return wav

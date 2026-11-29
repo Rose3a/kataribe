@@ -166,10 +166,14 @@ export const api: Sandbox = {
       backend: "python" as const,
       rustAvailable: false,
       pytorchPresent: true,
+      debugConsole: false,
     });
   },
   setEngineBackend() {
     throw new Error(`Not supported on Browser version: setEngineBackend`);
+  },
+  setDebugConsole() {
+    return Promise.resolve();
   },
   ackEngineFallback() {
     return Promise.resolve();

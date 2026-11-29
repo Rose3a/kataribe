@@ -335,15 +335,78 @@ def _main_phases(text: str | None) -> list[str]:
     return kept
 
 
+_skip_synth_done = False
+
+
+def _seconds(text: str) -> float:
+    try:
+        return float(text.rstrip("s"))
+    except ValueError:
+        return 1.0
+
+
+def _timing_markup(tag: str, line: str) -> str:
+    """デバッグコンソール用の `[timing]` 行（docs/DEBUG_CONSOLE.md）。結果 1 行と内訳 1 行にする。"""
+    kv = dict(re.findall(r"(\S+?)=(\S*)", line[len("[timing]"):]))
+    phases = [f"{k[len('phase.'):]}={v}s" for k, v in kv.items() if k.startswith("phase.")]
+    # 0.01 秒未満の段階は出さない（従来の _main_phases と同じ）
+    phases = [p for p in phases if _seconds(p.split("=", 1)[1]) >= 0.01]
+
+    def num(key):
+        try:
+            return float(kv.get(key, "").rstrip("sx"))
+        except ValueError:
+            return None
+    total, audio, rtf = num("total"), num("audio"), num("rtf")
+    try:
+        chars = int(kv.get("chars", "0"))
+    except ValueError:
+        chars = 0
+    lines = _synth_lines(kv.get("speaker", "?").replace("_", " "), total or 0.0, audio, rtf, chars,
+                         kv.get("steps"), kv.get("backend"), kv.get("model"), kv.get("seq"), phases)
+    # _synth_lines の 2 行目は "seed=" を出す欄。デバッグでは通し番号 (#seq) を見せる
+    lines[1] = lines[1].replace("seed=", "#")
+    return "\n".join([f"{tag}{lines[0]}", f"{'':<7}{lines[1]}"])
+
+
+def _vram_markup(tag: str, line: str) -> str:
+    kv = dict(re.findall(r"(\S+?)=(\S*)", line[len("[vram]"):]))
+    try:
+        used, total = int(kv["used_mb"]), int(kv["total_mb"])
+    except (KeyError, ValueError):
+        return f"{tag}[{DIM}]{esc(line)}[/]"
+    ratio = used / total if total else 0.0
+    style = "red" if ratio > 0.9 else "yellow" if ratio > 0.8 else "green"
+    event = {"synth": "生成後", "loaded": "読込後", "idle": "待機中"}.get(kv.get("event", ""), kv.get("event", ""))
+    text = f"VRAM {event}  GPU 全体 [bold {style}]{used / 1024:.1f}[/]/{total / 1024:.1f} GB ({ratio:.0%})"
+    for key, name in (("self_mb", "エンジン"), ("peak_mb", "この行の最大"), ("alloc_mb", "確保中")):
+        if key in kv:
+            try:
+                text += f" · {name} {int(kv[key]) / 1024:.2f} GB"
+            except ValueError:
+                pass
+    return f"{'':<7}[{DIM}]{text}[/]" if kv.get("event") != "synth" else f"{'':<7}[{DIM}]{text}[/]"
+
+
 def log_line_markup(label: str, line: str) -> str:
     """素のログ 1 行を rich のマークアップにする（複数行になることがある）。
 
     見やすさのため、合成の結果の行にまとめられる細かい行（[runtime] の各段階・info:）と、
     成功したポーリング（GET・OPTIONS・audio_query の 2xx）は空文字にして出さない。
     どれもログファイルには残る。失敗（2xx 以外）は必ず出す。"""
+    global _skip_synth_done
     line = line.rstrip()
     tag = f"[{DIM}]{esc(f'{label:<7}')}[/]"
     low = line.lower()
+    if label == "engine":
+        if line.startswith("[timing] "):
+            _skip_synth_done = True  # 直後の従来の "synth done:" 行は重複なので出さない
+            return _timing_markup(tag, line)
+        if line.startswith("[vram] "):
+            return _vram_markup(tag, line)
+        if _skip_synth_done and line.startswith("[irodori] synth done: "):
+            _skip_synth_done = False
+            return ""
     if label != "engine":
         style = "red" if "error" in low or "failed" in low else "green" if "ready in" in low else DIM
         return f"{tag}[{style}]{esc(line)}[/]"

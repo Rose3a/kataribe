@@ -24,6 +24,8 @@ export type EngineBackendInfo = {
   rustAvailable: boolean;
   /** Python 版の部品（PyTorch）が残っているか。消してあれば Python 版は動かせない。 */
   pytorchPresent: boolean;
+  /** 設定の「デバッグコンソールを表示」（エンジンのログと速度・VRAM を別の窓に出す）。 */
+  debugConsole: boolean;
   /** Rust 版が起動に失敗して自動で戻した（または戻せなかった）ときの知らせ。見たら ackEngineFallback で消す。 */
   fallbackNotice?: EngineFallbackNotice;
 };
@@ -212,6 +214,8 @@ export interface Sandbox {
   getEngineBackend(): Promise<EngineBackendInfo>;
   /** 選択を保存する（反映にはエンジンの再起動が要る）。 */
   setEngineBackend(backend: EngineBackend): Promise<void>;
+  /** デバッグコンソールの表示の切り替えを保存する（反映にはエンジンの再起動が要る）。 */
+  setDebugConsole(enabled: boolean): Promise<void>;
   /** 「Rust 版が起動できなかった」知らせを見たことにする。 */
   ackEngineFallback(): Promise<void>;
   /** 部品（PyTorch・TensorRT・Rust 版）の有無と容量。 */

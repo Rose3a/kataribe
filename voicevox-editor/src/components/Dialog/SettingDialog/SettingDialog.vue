@@ -79,6 +79,13 @@
                   :disable="engineBackendBusy"
                   :options="engineBackendOptions"
                 />
+                <ToggleCell
+                  title="デバッグコンソールを表示"
+                  description="エンジンのログ（1 行ごとの生成時間とその内訳、GPU のメモリ使用量）を別の黒い窓に出します。窓を閉じてもエンジンは止まりません。切り替えるとエンジンを再起動します。"
+                  :modelValue="debugConsole"
+                  :disable="engineBackendBusy"
+                  @update:modelValue="changeDebugConsole"
+                />
               </div>
               <!-- Irodori runtime card -->
               <div class="setting-card">
@@ -552,7 +559,11 @@ import type {
 } from "@/type/preload";
 import { createLogger } from "@/helpers/log";
 import SwitchToPythonButton from "@/components/Dialog/EngineFlow/SwitchToPythonButton.vue";
-import { showAlertDialog } from "@/components/Dialog/Dialog";
+import {
+  hideAllLoadingScreen,
+  showAlertDialog,
+  showLoadingScreen,
+} from "@/components/Dialog/Dialog";
 import {
   switchToPython,
   switchToRust,
@@ -579,6 +590,7 @@ const loadEngineBackend = async () => {
     engineBackend.value = info.backend;
     rustAvailable.value = info.rustAvailable;
     pytorchPresent.value = info.pytorchPresent;
+    debugConsole.value = info.debugConsole;
   } catch (e) {
     warn(`Failed to read the engine backend: ${String(e)}`);
   }
@@ -589,6 +601,27 @@ watch(
   () => irodoriBackendInfo.value.backend,
   () => void loadEngineBackend(),
 );
+const debugConsole = ref(false);
+const changeDebugConsole = async (value: boolean) => {
+  if (engineBackendBusy.value) return;
+  engineBackendBusy.value = true;
+  showLoadingScreen({ message: "エンジンを再起動しています" });
+  try {
+    await window.backend.setDebugConsole(value);
+    debugConsole.value = value;
+    await store.actions.RESTART_ENGINES({ engineIds: store.state.engineIds });
+  } catch (e) {
+    warn(`Failed to change the debug console: ${String(e)}`);
+    await showAlertDialog({
+      title: "デバッグコンソールを切り替えられませんでした",
+      message: String(e),
+    });
+  } finally {
+    hideAllLoadingScreen();
+    engineBackendBusy.value = false;
+    await loadEngineBackend();
+  }
+};
 const engineBackendOptions = computed(() => [
   {
     label: pytorchPresent.value

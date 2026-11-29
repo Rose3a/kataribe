@@ -48,6 +48,40 @@ export function rustEnginePaths(home: string): { exe: string; plans: string } {
   };
 }
 
+/** engine-backend.json の中身（backend と debugConsole）。壊れていれば空。 */
+function readSelectionFile(home: string): {
+  backend?: unknown;
+  debugConsole?: unknown;
+} {
+  try {
+    return JSON.parse(fs.readFileSync(selectionFile(home), "utf8")) as {
+      backend?: unknown;
+      debugConsole?: unknown;
+    };
+  } catch {
+    return {};
+  }
+}
+
+/** 設定の「デバッグコンソールを表示」。ブートストラップがエンジンを起動するときに読む。 */
+export function readDebugConsole(home: string): boolean {
+  return readSelectionFile(home).debugConsole === true;
+}
+
+export function writeDebugConsole(home: string, enabled: boolean) {
+  const file = selectionFile(home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const current = readSelectionFile(home);
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      backend: current.backend === "rust" ? "rust" : "python",
+      debugConsole: enabled,
+    }),
+    "utf8",
+  );
+}
+
 export function readEngineBackend(home: string): EngineBackend {
   try {
     const value = JSON.parse(fs.readFileSync(selectionFile(home), "utf8")) as {
@@ -125,6 +159,7 @@ export function getEngineBackendInfo(home: string): EngineBackendInfo {
     rustAvailable: rustInstalled(home),
     pytorchPresent: pytorchPresent(home),
     fallbackNotice: readFallbackNotice(home),
+    debugConsole: readDebugConsole(home),
   };
 }
 
@@ -135,7 +170,9 @@ export function writeEngineBackend(home: string, backend: EngineBackend) {
     throw new Error("Rust 版エンジンが導入されていません");
   const file = selectionFile(home);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify({ backend }), "utf8");
+  // debugConsole など、ほかの項目は残す
+  const keep = readDebugConsole(home) ? { debugConsole: true } : {};
+  fs.writeFileSync(file, JSON.stringify({ backend, ...keep }), "utf8");
 }
 
 /**
