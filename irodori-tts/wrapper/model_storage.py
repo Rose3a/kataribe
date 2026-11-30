@@ -169,7 +169,7 @@ class ModelStorage:
             repo = hf_repo_of(folder)
             if repo in REQUIRED_REPOS:
                 result.append(self._entry("hf", folder, REQUIRED_REPOS[repo], repo,
-                                          "required", False, "常に必要な部品です"))
+                                          "required", False, "常に必要なコンポーネントです"))
                 continue
             is_tts = repo in KNOWN_REPOS or "irodori-tts" in repo.lower()
             if not is_tts:
@@ -319,7 +319,7 @@ class ModelStorage:
     def _build_entry(self, kind: str, folder: Path, busy: bool) -> dict:
         return self._entry(kind, folder, "TensorRT 変換の作業フォルダ（失敗・中断の残り）",
                            _rel(folder), "stale", not busy,
-                           "変換中は消せません" if busy else "変換が終わると通常は自動で消えます。残っているものは不要です")
+                           "変換中は削除できません" if busy else "変換が終わると通常は自動で削除されます。残っているものは不要です")
 
     def _legacy_entries(self) -> list[dict]:
         if not self.legacy_plan.is_file():

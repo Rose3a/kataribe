@@ -37,7 +37,7 @@ def build_components_args(request: dict) -> list[str]:
     if not isinstance(request, dict):
         raise ValueError("request must be an object")
     action, component = request.get("action"), request.get("component")
-    if action == "accept-trt-license":  # 同意を記録するだけ（部品は見ない）
+    if action == "accept-trt-license":  # 同意を記録するだけ（コンポーネントは見ない）
         return ["-Action", "accept-trt-license"]
     if action not in ("install", "remove"):
         raise ValueError(f"unknown action: {action}")
@@ -57,7 +57,7 @@ def build_components_args(request: dict) -> list[str]:
 
 
 def engine_parts_in_use(backend: str) -> list[str]:
-    """動いているエンジンが使っている部品。導入・削除の前にエンジンを止める。"""
+    """動いているエンジンが使っているコンポーネント。インストール・削除の前にエンジンを止める。"""
     return ["rust", "rust-plan", "trt-python"] if backend == "rust" else ["pytorch", "trt-python"]
 
 
@@ -141,7 +141,7 @@ class BoxState:
 
 
 class ComponentJob:
-    """部品の導入・削除を 1 つずつ走らせ、進み具合を覚える（components.ts の ComponentJob と同じ）。"""
+    """コンポーネントのインストール・削除を 1 つずつ走らせ、進み具合を覚える（components.ts の ComponentJob と同じ）。"""
 
     def __init__(self, box: Path):
         self.box = box

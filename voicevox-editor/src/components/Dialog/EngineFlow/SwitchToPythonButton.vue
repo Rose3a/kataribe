@@ -1,6 +1,6 @@
 <!--
   Rust 版で使えない機能の理由の横に置く「Python 版に切り替える」ボタン。
-  PyTorch を消してあれば、その場で入れ直す確認が出る（flows.ts）。
+  PyTorch が削除されていれば、その場で再インストールする確認が出る（flows.ts）。
 -->
 <template>
   <QBtn

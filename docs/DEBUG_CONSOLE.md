@@ -1,7 +1,7 @@
 # デバッグコンソール（エンジンのログの出し方の約束）
 
 設定の「デバッグコンソールを表示」をオンにすると、エンジンを起動するとき `IRODORI_DEBUG=1`（Rust 版には
-`KATARIBE_DEBUG=1` も）を渡し、別の黒い窓（`tools/debug_console.py`）にエンジンのログを流す。
+`KATARIBE_DEBUG=1` も）を渡し、別ウィンドウ（コンソール画面、`tools/debug_console.py`）にエンジンのログを流す。
 窓を閉じてもエンジンは止まらない。エンジンが止まると窓は「停止しました」と出して閉じる。
 
 エンジンは標準出力へ、1 行 1 件で書く（ブートストラップが `logs\engine-<pid>.log` にも残す）。
@@ -45,4 +45,4 @@
 ## 設定
 
 `.local\engine-backend.json` に `"debugConsole": true` を書く（`{"backend":"python","debugConsole":true}`）。
-ブートストラップ（`irodori-engine.exe`）が読み、エンジンを起動し直したときに反映される。
+ブートストラップ（`irodori-engine.exe`）が読み、エンジンを再起動したときに反映される。

@@ -22,7 +22,7 @@ ENGINE_HOST = "127.0.0.1"
 # 既定は従来どおり（エンジン 50125 / UI 5173）。試験などで別のポートを使うときだけ環境変数で変える
 ENGINE_PORT = int(os.environ.get("KATARIBE_ENGINE_PORT") or 50125)
 UI_PORT = int(os.environ.get("KATARIBE_UI_PORT") or 5173)
-# エディタ（ブラウザ版）がエンジンの切り替えや部品の導入を頼む、このセッションの制御サーバー（tools/session_control.py）
+# エディタ（ブラウザ版）がエンジンの切り替えやコンポーネントのインストールを頼む、このセッションの制御サーバー（tools/session_control.py）
 CONTROL_PORT = int(os.environ.get("KATARIBE_CONTROL_PORT") or 50126)
 BROWSER_URL = f"http://127.0.0.1:{UI_PORT}"
 STARTUP_TIMEOUT = 90.0
@@ -368,7 +368,7 @@ class BrowserSession:
             if switched:
                 self.start_engine()
             else:
-                self.engine_wanted = False  # 画面が「PyTorch を入れ直して戻す」を出す
+                self.engine_wanted = False  # 画面が「PyTorch を再インストールして戻す」を出す
         finally:
             self.control._engine_lock.release()
 

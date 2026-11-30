@@ -6,7 +6,7 @@
         トークンの話者埋め込み）を作ります。モデル本体は変えずに話者ファイルだけを学習するので、TensorRT
         でもそのまま使えます。音声と同じ名前の .txt
         があればセリフとして使い、無い音声は Haas-ja で書き起こします。1〜30
-        秒の音声を合計 10 分以上入れるのがおすすめです。
+        秒の音声を合計 10 分以上用意するのがおすすめです。
       </p>
       <p class="text-warning q-mb-none">
         使えるのは、話者本人または権利者から許可を得た音声だけです（README
@@ -339,9 +339,9 @@
               v-if="!options.haasAvailable"
               class="text-caption text-warning q-mt-sm"
             >
-              書き起こし（Haas-ja）が入っていません。テキストの無い音声を使うには、エンジンフォルダの
+              書き起こし（Haas-ja）がインストールされていません。テキストの無い音声を使うには、エンジンフォルダの
               bat\haas_setup.bat を一度実行してください（約 1.2GB
-              のモデルと、別の Python 環境を入れます）。
+              のモデルと、別の Python 環境をインストールします）。
             </div>
           </section>
 
@@ -873,9 +873,9 @@ const errors = computed(() => {
     const value: unknown = form.value[key];
     const lim = limitsFor(key);
     if (typeof value !== "number" || !Number.isFinite(value))
-      out[key] = "数を入れてください";
+      out[key] = "数値を入力してください";
     else if (INT_KEYS.has(key) && !Number.isInteger(value))
-      out[key] = "整数を入れてください";
+      out[key] = "整数を入力してください";
     else if (lim && (value < lim[0] || value > lim[1]))
       out[key] = `範囲 ${formatNumber(lim[0])}〜${formatNumber(lim[1])}`;
     else if (key === "warmup" && value >= form.value.steps)
@@ -884,7 +884,7 @@ const errors = computed(() => {
   return out;
 });
 const startBlocker = computed(() => {
-  if (name.value.trim().length === 0) return "話者の名前を入れてください。";
+  if (name.value.trim().length === 0) return "話者の名前を入力してください。";
   if (dataDir.value.trim().length === 0)
     return "音声のフォルダを選んでください。";
   if (baseModel.value.length === 0) return "ベースモデルを選んでください。";

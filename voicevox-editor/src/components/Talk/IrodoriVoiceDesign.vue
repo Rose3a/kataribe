@@ -109,7 +109,7 @@
           >「{{ currentVoice?.name }}」を削除しますか？</QCardSection
         >
         <QCardSection class="q-pt-none">
-          保存した声のファイルを消します。元に戻せません。この声を使っているセリフは、話者を選び直す必要があります。
+          保存した声のファイルを削除します。元に戻せません。この声を使っているセリフは、話者を選び直す必要があります。
         </QCardSection>
         <QCardActions align="right">
           <QBtn v-close-popup flat label="削除しない" />

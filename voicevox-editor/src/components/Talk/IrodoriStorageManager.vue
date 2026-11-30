@@ -42,7 +42,7 @@
           :loading="deleting"
           @click="remove(staleIds)"
         />
-        <QBtn flat label="やめる" @click="confirmId = ''" />
+        <QBtn flat label="キャンセル" @click="confirmId = ''" />
       </div>
     </div>
     <div v-if="message" class="text-caption text-positive q-mb-sm">
@@ -90,7 +90,7 @@
                   :loading="deleting"
                   @click="remove([entry.id])"
                 />
-                <QBtn flat label="やめる" @click="confirmId = ''" />
+                <QBtn flat label="キャンセル" @click="confirmId = ''" />
               </QItemLabel>
             </QItemSection>
             <QItemSection side top class="items-end">
@@ -209,7 +209,7 @@ async function remove(ids: string[]) {
   try {
     const result = await deleteIrodoriStorage(props.endpoint, ids);
     storage.value = result;
-    message.value = `${formatBytes(result.freedBytes ?? 0)} を空けました`;
+    message.value = `${formatBytes(result.freedBytes ?? 0)} を解放しました`;
     emit("deleted");
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
