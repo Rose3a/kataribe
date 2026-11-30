@@ -167,7 +167,7 @@ export function writeEngineBackend(home: string, backend: EngineBackend) {
   if (backend !== "python" && backend !== "rust")
     throw new Error(`unknown engine backend: ${String(backend)}`);
   if (backend === "rust" && !rustInstalled(home))
-    throw new Error("Rust 版エンジンが導入されていません");
+    throw new Error("Rust 版エンジンがインストールされていません");
   const file = selectionFile(home);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   // debugConsole など、ほかの項目は残す

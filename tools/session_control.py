@@ -114,7 +114,7 @@ class BoxState:
         if backend not in ("python", "rust"):
             raise ValueError(f"unknown engine backend: {backend}")
         if backend == "rust" and not self.rust_installed():
-            raise ValueError("Rust 版エンジンが導入されていません")
+            raise ValueError("Rust 版エンジンがインストールされていません")
         self.local.mkdir(parents=True, exist_ok=True)
         current = self._read("engine-backend.json")
         current["backend"] = backend
@@ -173,13 +173,13 @@ class ComponentJob:
         for line in out.splitlines():
             if line.startswith("{"):
                 return json.loads(line)
-        raise RuntimeError(f"部品の一覧を読めませんでした（終了コード {process.returncode}）: {err[:300]}")
+        raise RuntimeError(f"コンポーネント一覧の取得に失敗しました（終了コード {process.returncode}）: {err[:300]}")
 
     def run(self, request: dict) -> dict:
         args = build_components_args(request)
         with self._lock:
             if self._state["running"]:
-                raise RuntimeError("別の部品の処理が動いています")
+                raise RuntimeError("別のコンポーネント処理が実行中です")
             self._state = {"running": True, "percent": 0, "text": "", "log": ""}
         size = error_code = error_message = None
         try:

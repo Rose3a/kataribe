@@ -104,7 +104,7 @@ def main() -> int:
             # 取りこぼしの残りを流してから終わる
             if pending.strip():
                 show(pending)
-            print("\nエンジンが停止しました。この窓は 5 秒後に閉じます。", flush=True)
+            print("\nエンジンが停止しました。このウィンドウは 5 秒後に閉じます。", flush=True)
             time.sleep(5)
             return 0
         time.sleep(POLL)

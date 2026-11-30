@@ -13,7 +13,7 @@ const BASE = `http://127.0.0.1:${PORT}`;
 export class ControlUnavailableError extends Error {
   constructor() {
     super(
-      "ブラウザ版の制御サーバーにつながりません。open_browser.bat から起動してください",
+      "ブラウザ版の制御サーバーに接続できません。open_browser.bat から起動してください。",
     );
   }
 }

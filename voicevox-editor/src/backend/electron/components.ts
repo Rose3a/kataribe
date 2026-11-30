@@ -105,7 +105,7 @@ export async function listComponents(home: string): Promise<ComponentsList> {
   });
   if (!json)
     throw new Error(
-      `部品の一覧を読めませんでした（終了コード ${result.code}）: ${result.stderr.slice(0, 300)}`,
+      `コンポーネント一覧の取得に失敗しました（終了コード ${result.code}）: ${result.stderr.slice(0, 300)}`,
     );
   return JSON.parse(json) as ComponentsList;
 }
@@ -127,7 +127,8 @@ export class ComponentJob {
     home: string,
     request: ComponentActionRequest,
   ): Promise<Omit<ComponentJobResult, "engineStopped">> {
-    if (this.state.running) throw new Error("別の部品の処理が動いています");
+    if (this.state.running)
+      throw new Error("別のコンポーネント処理が実行中です");
     const args = buildComponentsArgs(request);
     this.state = { running: true, percent: 0, text: "", log: "" };
     let bytes: number | undefined;

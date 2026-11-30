@@ -123,7 +123,7 @@ setup_env(args.checkpoint)
 
 # ---------------------------------------------------------------------------------------------------------------
 if args.stage == "dit":
-    step("DiT（音声を作る本体）を書き出しています")
+    step("DiT（音声生成モデル本体）をエクスポートしています")
     work = args.out / "dit_work"
     work.mkdir(exist_ok=True)
     label = "fallback_adaln"
@@ -147,7 +147,7 @@ torch.backends.cudnn.allow_tf32 = False
 
 # ---------------------------------------------------------------------------------------------------------------
 if args.stage == "codec_decoder":
-    step("音声デコーダを書き出しています")
+    step("音声デコーダをエクスポートしています")
     import trt_codec
     weights = trt_codec.codec_weights()
     codec = trt_codec._load_codec(weights, None)
@@ -165,7 +165,7 @@ if args.stage == "codec_decoder":
 
 # ---------------------------------------------------------------------------------------------------------------
 if args.stage == "codec_encoder":
-    step("参照音声のエンコーダを書き出しています")
+    step("参照音声エンコーダをエクスポートしています")
     import copy
     import trt_codec
     from irodori_tts.codec import DACVAECodec
@@ -201,7 +201,7 @@ if args.stage == "codec_encoder":
 
 # ---------------------------------------------------------------------------------------------------------------
 if args.stage == "watermark":
-    step("透かし（SilentCipher）を書き出しています")
+    step("電子透かし（SilentCipher）をエクスポートしています")
     import torchaudio
     from irodori_tts.watermark import IRODORI_WATERMARK_PAYLOAD, SilentCipherWatermarker
     wm = SilentCipherWatermarker(device="cuda")
@@ -426,7 +426,7 @@ def mask_of(length, valid):
 
 with torch.inference_mode():
     # ---- RoPE tables (constants)
-    step("RoPE の表を作っています")
+    step("RoPE テーブルを生成しています")
     freq = model._rope_freqs(750, torch.device(dev))
     short = model._rope_freqs(96, torch.device(dev))
     assert torch.equal(short.real, freq.real[:96]) and torch.equal(short.imag, freq.imag[:96]), "RoPE table is not prefix-consistent"
@@ -448,11 +448,11 @@ with torch.inference_mode():
     caption_dim = int(cfg.caption_dim or cfg.text_dim)
     latent_dim = int(cfg.latent_dim)
 
-    step("テキストの部分を書き出しています")
+    step("テキストエンコーダをエクスポートしています")
     ids = torch.randint(5, 2000, (1, 256), device=dev, dtype=torch.int64)
     export("text", TextEnc(), (ids, mask_of(256, 24)), ["ids", "mask"], ["text_state"], None, dynamo=True)
 
-    step("長さの予測を書き出しています")
+    step("発話長予測モデルをエクスポートしています")
     dp = model.duration_predictor
     dp._caption_vec = types.MethodType(caption_vec_fp32, dp)
     lc = 512
@@ -469,13 +469,13 @@ with torch.inference_mode():
     names = list(f)
     export("dur", Dur(), tuple(f[n] for n in names), names, ["log_frames", "token_frames"], None)
 
-    step("文脈の K/V を書き出しています")
+    step("コンテキスト K/V をエクスポートしています")
     b3 = (rnd(3, 48, text_dim), rnd(3, 16, speaker_dim), rnd(3, 1, caption_dim))
     export("kv", KV(), b3, ["text_state", "speaker_state", "caption_state"], [f"kv_{i}" for i in range(6)],
            {"text_state": {0: "b", 1: "lt"}, "speaker_state": {0: "b", 1: "ls"}, "caption_state": {0: "b", 1: "lc"},
             **{f"kv_{i}": {1: "b", 2: "l"} for i in range(6)}})
 
-    step("時間ごとの調整値を書き出しています")
+    step("タイムステップ調整値（AdaLN）をエクスポートしています")
     steps_t = torch.linspace(1.0, 0.0, 17, device=dev)[:-1].to(bf)
     export("adaln", Adaln(), (steps_t,), ["t"], ["table"], {"t": {0: "s"}, "table": {0: "s"}})
 
@@ -495,7 +495,7 @@ with torch.inference_mode():
         enc_tab = assets["enc_rope"].to(dev)
 
     if model.latent_prefix_encoder is not None:
-        step("前のセリフの続き（prefix）を書き出しています")
+        step("前発話コンテキスト（prefix）をエクスポートしています")
         pre_tab = assets["prefix_rope"].to(dev)
         frames = (375 // patch) * patch
         n = frames // patch
@@ -504,12 +504,12 @@ with torch.inference_mode():
                {"latent": {1: "p"}, "enc_rope": {0: "n"}, "prefix_rope": {0: "n"}, "k": {2: "n"}, "v": {2: "n"}})
 
     if model.caption_encoder is not None:
-        step("キャプションの部分を書き出しています")
+        step("キャプションエンコーダをエクスポートしています")
         cids = torch.randint(5, 2000, (1, 512), device=dev, dtype=torch.int64)
         export("caption", CaptionEnc(), (cids, mask_of(512, 12)), ["ids", "mask"], ["caption_state"], None, dynamo=True)
 
     if model.speaker_encoder is not None:
-        step("参照音声の話者エンコーダを書き出しています")
+        step("参照音声の話者エンコーダをエクスポートしています")
         n = 94
         lat = rnd(1, n * patch, latent_dim)
         export("speaker", SpeakerEnc(), (lat, enc_tab[:n]), ["latent", "enc_rope"], ["speaker_state"],

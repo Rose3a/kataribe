@@ -71,10 +71,10 @@
               </div>
               <!-- エンジンの種類 -->
               <div class="setting-card">
-                <h5 class="headline">使うエンジン（Python 版 / Rust 版）</h5>
+                <h5 class="headline">使用エンジン（Python 版 / Rust 版）</h5>
                 <SelectCell
                   v-model="engineBackendComputed"
-                  title="使うエンジン"
+                  title="使用エンジン"
                   :description="engineBackendDescription"
                   :disable="engineBackendBusy"
                   :options="engineBackendOptions"
@@ -82,7 +82,7 @@
                 <ToggleCell
                   v-if="isElectron"
                   title="デバッグコンソールを表示"
-                  description="エンジンのログ（1 行ごとの生成時間とその内訳、GPU のメモリ使用量）を別の黒い窓に出します。窓を閉じてもエンジンは止まりません。切り替えるとエンジンを再起動します。"
+                  description="エンジンのログ（1 行ごとの生成時間とその内訳、GPU のメモリ使用量）を別ウィンドウ（コンソール画面）に表示します。ウィンドウを閉じてもエンジンは停止しません。切り替えるとエンジンを再起動します。"
                   :modelValue="debugConsole"
                   :disable="engineBackendBusy"
                   @update:modelValue="changeDebugConsole"
@@ -627,13 +627,13 @@ const engineBackendOptions = computed(() => [
   {
     label: pytorchPresent.value
       ? "Python（安定版）"
-      : "Python（安定版・PyTorch を消してあります）",
+      : "Python（安定版・PyTorch 未インストール）",
     value: "python",
   },
   {
     label: rustAvailable.value
       ? "Rust（Nightly 版）"
-      : "Rust（Nightly 版・未導入）",
+      : "Rust（Nightly 版・未インストール）",
     value: "rust",
   },
 ]);
@@ -642,10 +642,10 @@ const engineBackendDescription = computed(
     "Rust（Nightly 版）は開発中の高速なエンジンです。話者学習・ASR タイムラインなど使えない機能があります。切り替えるとエンジンを再起動します。" +
     (rustAvailable.value
       ? ""
-      : "Rust 版を選ぶと、その場で導入するか確認します。") +
+      : "Rust 版を選ぶと、インストールするかどうかを確認します。") +
     (pytorchPresent.value
       ? ""
-      : "Python 版に戻すときは、PyTorch を入れ直します。"),
+      : "Python 版に戻すときは、PyTorch を再インストールします。"),
 );
 const engineBackendComputed = computed({
   get: () => engineBackend.value,

@@ -7,7 +7,7 @@
         v-model="settings.backend"
         outlined
         dense
-        label="Python 版の計算方法（CPU / CUDA / TensorRT）"
+        label="Python 版の実行バックエンド（CPU / CUDA / TensorRT）"
         :options="backends"
         emitValue
         mapOptions
@@ -21,13 +21,14 @@
           noCaps
           color="primary"
           icon="download"
-          label="TensorRT を入れる"
+          label="TensorRT をインストール"
           :disable="locked"
           data-testid="install-tensorrt"
           @click="installTensorrt"
         />
         <span class="text-caption q-ml-sm"
-          >NVIDIA GPU で高速に動かす部品です。入れると「NVIDIA /
+          >NVIDIA GPU
+          で高速に推論するためのランタイムです。インストールすると「NVIDIA /
           TensorRT」を選べます。</span
         >
       </div>
@@ -257,7 +258,7 @@
       </div>
       <QExpansionItem
         v-model="storageOpen"
-        label="モデル・キャッシュの容量（確認 / 削除）と部品"
+        label="モデル・キャッシュの容量とコンポーネント管理"
         dense
         class="q-mt-sm"
       >
@@ -848,13 +849,13 @@ async function installTensorrt() {
   const list = await window.backend.listComponents();
   const trt = list.components.find((c) => c.id === "trt-python");
   const done = await performComponentAction(store, {
-    title: "TensorRT を入れる",
-    message: `Python 版を NVIDIA の TensorRT で高速に動かすための部品を入れます（約 ${formatBytes(trt?.approxInstallBytes ?? 2.4e9)}）。入れたあと、この GPU 用の plan を作るので数分かかり、エンジンを再起動します。`,
-    confirmText: "入れる",
+    title: "TensorRT をインストール",
+    message: `Python 版を NVIDIA の TensorRT で高速に推論するためのランタイムをインストールします（約 ${formatBytes(trt?.approxInstallBytes ?? 2.4e9)}）。インストール後にこの GPU 用の plan を生成するため数分かかり、エンジンを再起動します。`,
+    confirmText: "インストール",
     request: { action: "install", component: "trt-python" },
-    busyText: "TensorRT を入れています",
+    busyText: "TensorRT をインストールしています",
     doneText: () =>
-      "TensorRT を入れました。「Python 版の計算方法」で NVIDIA / TensorRT を選べます。",
+      "TensorRT をインストールしました。「Python 版の実行バックエンド」で NVIDIA / TensorRT を選べます。",
   });
   if (done) await run(false);
 }
