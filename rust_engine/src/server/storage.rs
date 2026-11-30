@@ -200,7 +200,7 @@ impl Storage {
             }
             let Some(repo) = hf_repo_of(&folder) else { continue };
             if let Some((_, label)) = REQUIRED_REPOS.iter().find(|(r, _)| *r == repo) {
-                out.push(entry(b, "hf", &folder, label, &repo, "required", false, "常に必要な部品です"));
+                out.push(entry(b, "hf", &folder, label, &repo, "required", false, "常に必要なコンポーネントです"));
                 continue;
             }
             let is_tts = KNOWN_REPOS.iter().any(|(r, _)| *r == repo) || repo.to_lowercase().contains("irodori-tts");
@@ -281,7 +281,7 @@ impl Storage {
                 let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if name.starts_with("build-") {
                     out.push(entry(b, build_kind, &folder, "TensorRT 変換の作業フォルダ（失敗・中断の残り）", &rel(&folder, b),
-                                   "stale", !usage.busy, "変換が終わると通常は自動で消えます。残っているものは不要です"));
+                                   "stale", !usage.busy, "変換が終わると通常は自動で削除されます。残っているものは不要です"));
                     continue;
                 }
                 let identity: Value = std::fs::read_to_string(folder.join("ready.json")).ok()

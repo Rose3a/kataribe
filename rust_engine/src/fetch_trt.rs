@@ -265,7 +265,7 @@ fn run_inner(args: &[String]) -> Result<u64> {
     }
     let mut jobs = Vec::new();
     for n in &names {
-        let e = dir.iter().find(|e| e.name.ends_with(&format!("/{n}"))).ok_or_else(|| anyhow!("{n} が配布物に入っていません"))?;
+        let e = dir.iter().find(|e| e.name.ends_with(&format!("/{n}"))).ok_or_else(|| anyhow!("{n} がパッケージに含まれていません"))?;
         let sha = HASHES.iter().find(|(k, _)| k == n).map(|(_, v)| *v).ok_or_else(|| anyhow!("{n} の検証値がありません"))?;
         jobs.push((e, sha, out.join(n)));
     }
