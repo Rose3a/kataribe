@@ -81,7 +81,7 @@ Add-Type -AssemblyName System.Drawing
 $icon = Join-Path $stageRoot 'kataribe.ico'
 $stream = [IO.File]::Create($icon)
 try { [Drawing.Icon]::ExtractAssociatedIcon((Join-Path $unpacked 'kataribe.exe')).Save($stream) } finally { $stream.Dispose() }
-& $csc /nologo /codepage:65001 /optimize+ /target:winexe /platform:anycpu "/win32icon:$icon" /reference:System.Windows.Forms.dll "/out:$(Join-Path $stage 'kataribe.exe')" (Join-Path $PSScriptRoot 'Launcher.cs')
+& $csc /nologo /codepage:65001 /optimize+ /target:winexe /platform:anycpu "/win32icon:$icon" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$(Join-Path $stage 'kataribe.exe')" (Join-Path $PSScriptRoot 'Launcher.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Launcher compile failed.' }
 & $csc /nologo /codepage:65001 /optimize+ /target:exe /platform:anycpu "/out:$(Join-Path $stage 'editor\irodori-engine.exe')" (Join-Path $editorDir 'build\IrodoriEngineBootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Engine bootstrap compile failed.' }

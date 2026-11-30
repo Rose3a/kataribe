@@ -124,7 +124,7 @@ rem (csc output differs on every build); after changing tools\Launcher.cs, delet
 if exist "%ROOT%kataribe.exe" goto :launcher_ready
 if exist "%CSC%" (
   powershell.exe -NoProfile -Command "Add-Type -AssemblyName System.Drawing; $s=[IO.File]::Create('%ROOT%logs\kataribe.ico'); try { [Drawing.Icon]::ExtractAssociatedIcon('%TARGET%').Save($s) } finally { $s.Dispose() }" >> "%LOG%" 2>&1
-  "%CSC%" /nologo /codepage:65001 /optimize+ /target:winexe /platform:anycpu "/win32icon:%ROOT%logs\kataribe.ico" /reference:System.Windows.Forms.dll "/out:%ROOT%kataribe.exe" "%ROOT%tools\Launcher.cs" >> "%LOG%" 2>&1
+  "%CSC%" /nologo /codepage:65001 /optimize+ /target:winexe /platform:anycpu "/win32icon:%ROOT%logs\kataribe.ico" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:%ROOT%kataribe.exe" "%ROOT%tools\Launcher.cs" >> "%LOG%" 2>&1
   if errorlevel 1 echo Could not update "%ROOT%kataribe.exe" ^(see "%LOG%"^).
   del "%ROOT%logs\kataribe.ico" >nul 2>&1
 )
