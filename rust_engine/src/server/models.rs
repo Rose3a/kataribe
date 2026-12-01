@@ -57,7 +57,7 @@ pub struct Registry {
 pub fn plan_format_error(path: &Path) -> Option<String> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let found = v.get("plan_format").and_then(|x| x.as_u64()).unwrap_or(1) as u32;
-    (found != crate::PLAN_FORMAT).then(|| format!("plan の形式が古いので作り直しが必要です (plan_format {found} → {}): {}", crate::PLAN_FORMAT, path.display()))
+    (found != crate::PLAN_FORMAT).then(|| format!("plan の形式が古いため再生成が必要です (plan_format {found} → {}): {}", crate::PLAN_FORMAT, path.display()))
 }
 
 fn hf_url(repo: &str) -> String {

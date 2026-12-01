@@ -262,7 +262,7 @@ impl Storage {
             let (status, note) = if in_use {
                 ("in_use", "選択中のモデルの plan です")
             } else {
-                ("unused", "このモデルを選ぶと使います（消すと使えなくなります。作り直すには build-plans が要ります）")
+                ("unused", "このモデルを選ぶと使用します（削除すると利用できなくなります。再生成には build-plans が必要です）")
             };
             out.push(entry(b, "trt", &m.dir, &format!("TensorRT plan: {}", m.label), &format!("{} · {}", m.id, m.precision), status,
                            !in_use && !usage.busy, note));
@@ -293,7 +293,7 @@ impl Storage {
                 let (status, note) = if active {
                     ("in_use", "読み込み中のモデルが使っています")
                 } else {
-                    ("unused", "Python 版エンジンで使うときに再利用します（消すと次回変換し直し）")
+                    ("unused", "Python 版エンジンで再利用します（削除すると次回再変換されます）")
                 };
                 out.push(entry(b, kind, &folder, label, &detail, status, !active && !usage.busy, note));
             }

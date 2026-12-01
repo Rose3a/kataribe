@@ -130,7 +130,7 @@ fn read_directory(agent: &ureq::Agent, url: &str) -> Result<Vec<Entry>> {
     let (mut o, mut out) = (0usize, Vec::new());
     for _ in 0..n {
         if cd.len() < o + 46 || &cd[o..o + 4] != b"PK\x01\x02" {
-            bail!("zip の目次が壊れています");
+            bail!("zip アーカイブのファイル一覧が壊れています");
         }
         let (nl, el, cl) = (le16(&cd, o + 28), le16(&cd, o + 30), le16(&cd, o + 32));
         out.push(Entry {
@@ -247,20 +247,20 @@ fn run_inner(args: &[String]) -> Result<u64> {
     let mut names = vec!["nvinfer_11.dll".to_string(), "nvonnxparser_11.dll".to_string(), "nvinfer_builder_resource_ptx_11.dll".to_string()];
     match &sm {
         Some(s) => progress(1, &format!("GPU は sm{s} です")),
-        None => progress(1, "GPU を確認できないため、汎用のビルド資源だけ取得します"),
+        None => progress(1, "GPU を確認できないため、汎用ビルド用ファイルのみ取得します"),
     }
 
     let agent = agent();
     progress(2, "NVIDIA のパッケージ一覧を確認しています");
     let url = wheel_url(&agent)?;
-    progress(3, "ファイルの目次を取得しています");
+    progress(3, "パッケージ内のファイル一覧を取得しています");
     let dir = read_directory(&agent, &url)?;
     if let Some(s) = &sm {
         let n = format!("nvinfer_builder_resource_sm{s}_11.dll");
         if dir.iter().any(|e| e.name.ends_with(&format!("/{n}"))) {
             names.push(n);
         } else {
-            progress(3, &format!("sm{s} 専用のビルド資源はありません。汎用のものを使います"));
+            progress(3, &format!("sm{s} 専用のビルド用ファイルがないため、汎用ファイルを使用します"));
         }
     }
     let mut jobs = Vec::new();
@@ -293,7 +293,7 @@ fn run_inner(args: &[String]) -> Result<u64> {
                 });
                 match r {
                     Ok(()) => break,
-                    Err(err) if attempt < 3 => progress(pct(before), &format!("{file} をやり直します（{err:#}）")),
+                    Err(err) if attempt < 3 => progress(pct(before), &format!("{file} の取得を再試行しています（{err:#}）")),
                     Err(err) => return Err(err),
                 }
             }

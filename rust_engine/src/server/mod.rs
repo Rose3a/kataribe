@@ -174,8 +174,8 @@ fn query_schema(key: &str) -> Option<Value> {
 
 /// The editor's feature flags (GET /irodori/backend) say these are missing; a client that asks anyway gets 501.
 fn unsupported_message(path: &str) -> String {
-    let what = if path.contains("speaker-train") || path.contains("pick-folder") { "話者の学習" } else { "ASR のタイムライン（口パク）" };
-    format!("{what}は、この Rust 版エンジンではまだ使えません（GET /irodori/backend の features を確認してください）")
+    let what = if path.contains("speaker-train") || path.contains("pick-folder") { "話者学習" } else { "ASR タイムライン（口パク）" };
+    format!("{what}は、この Rust 版エンジンでは未対応です（GET /irodori/backend の features を確認してください）")
 }
 
 fn field_error(loc: &str, msg: String, kind: &str, input: Option<&Value>) -> Value {
@@ -1487,7 +1487,7 @@ impl App {
             "speakerFolder": self.speaker_folder().to_string_lossy(),
             // this engine's own list: every model it has plans for, and the strings that select each
             "engineModels": self.registry.read().unwrap().entries.iter().map(|m| m.summary()).collect::<Vec<_>>(),
-            "asr": {"available": false, "reason": "Rust 版のエンジンでは口パクの ASR はまだ使えません"},
+            "asr": {"available": false, "reason": "Rust 版エンジンでは口パクの ASR は未対応です"},
             "modelInfo": info,
             "tokenSplit": {"threshold": threshold, "applies": threshold != "none", "modelTokenizer": model.tokenizer_repo,
                            "bunsetsu": settings.get("token_split_bunsetsu").cloned().unwrap_or(json!(false)),
