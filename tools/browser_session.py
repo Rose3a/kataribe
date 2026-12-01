@@ -407,6 +407,9 @@ class BrowserSession:
                 raise RuntimeError(f"browser UI exited with code {self.browser.returncode}")
             if self.engine_wanted and engine_ready() and _browser_ready():
                 return
+            # Rust 版が起動に失敗して PyTorch も無い場合、ブラウザ画面で再インストール案内を出せるよう進む
+            if not self.engine_wanted and self.control.state.fallback_notice() is not None and _browser_ready():
+                return
             time.sleep(POLL_INTERVAL)
         raise RuntimeError("services did not become ready before timeout")
 

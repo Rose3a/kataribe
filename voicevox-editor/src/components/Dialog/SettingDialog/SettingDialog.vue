@@ -82,7 +82,7 @@
                 <ToggleCell
                   v-if="isElectron"
                   title="デバッグコンソールを表示"
-                  description="エンジンのログ（1 行ごとの生成時間とその内訳、GPU のメモリ使用量）を別ウィンドウ（コンソール画面）に表示します。ウィンドウを閉じてもエンジンは停止しません。切り替えるとエンジンを再起動します。"
+                  description="エンジンのログ（1 行ごとの生成時間と内訳、GPU メモリ使用量）を別のコンソールウィンドウに表示します。ウィンドウを閉じてもエンジンは停止しません。切り替えるとエンジンを再起動します。"
                   :modelValue="debugConsole"
                   :disable="engineBackendBusy"
                   @update:modelValue="changeDebugConsole"
@@ -569,22 +569,23 @@ import {
   switchToPython,
   switchToRust,
 } from "@/components/Dialog/EngineFlow/flows";
-import {
-  IRODORI_FEATURE_UNAVAILABLE_REASON,
-  irodoriBackendInfo,
-} from "@/domain/irodori";
+import { irodoriBackendInfo } from "@/domain/irodori";
 import { useRootMiscSetting } from "@/composables/useRootMiscSetting";
 import { isElectron, isProduction } from "@/helpers/platform";
 import { ExhaustiveError } from "@/type/utility";
 
 const dialogOpened = defineModel<boolean>("dialogOpened");
 
-// 使うエンジン（Python 版 / Rust 版）。選択はファイルに保存され、エンジンの再起動で反映される。
-// Rust 版が未導入なら選んだときに導入から案内する（EngineFlow/flows.ts）。
+const store = useStore();
+const { warn } = createLogger("SettingDialog");
+
+// 使用エンジン（Python 版 / Rust 版）。選択はファイルに保存され、エンジンの再起動で反映される。
+// Rust 版が未インストールなら選択時にインストールから案内する（EngineFlow/flows.ts）。
 const engineBackend = ref<EngineBackend>("python");
 const rustAvailable = ref(false);
 const pytorchPresent = ref(true);
 const engineBackendBusy = ref(false);
+const debugConsole = ref(false);
 const loadEngineBackend = async () => {
   try {
     const info = await window.backend.getEngineBackend();
@@ -602,7 +603,6 @@ watch(
   () => irodoriBackendInfo.value.backend,
   () => void loadEngineBackend(),
 );
-const debugConsole = ref(false);
 const changeDebugConsole = async (value: boolean) => {
   if (engineBackendBusy.value) return;
   engineBackendBusy.value = true;
@@ -639,13 +639,13 @@ const engineBackendOptions = computed(() => [
 ]);
 const engineBackendDescription = computed(
   () =>
-    "Rust（Nightly 版）は開発中の高速なエンジンです。話者学習・ASR タイムラインなど使えない機能があります。切り替えるとエンジンを再起動します。" +
+    "Rust（Nightly 版）は開発中の高速エンジンです。話者学習・ASR タイムラインなど一部の機能には未対応です。切り替えるとエンジンを再起動します。" +
     (rustAvailable.value
       ? ""
-      : "Rust 版を選ぶと、インストールするかどうかを確認します。") +
+      : "未インストールの場合は、選択時にインストール確認が表示されます。") +
     (pytorchPresent.value
       ? ""
-      : "Python 版に戻すときは、PyTorch を再インストールします。"),
+      : "Python 版へ戻す際は、PyTorch を再インストールします。"),
 );
 const engineBackendComputed = computed({
   get: () => engineBackend.value,
@@ -670,9 +670,6 @@ const changeEngineBackend = async (value: EngineBackend) => {
     await loadEngineBackend();
   }
 };
-
-const store = useStore();
-const { warn } = createLogger("SettingDialog");
 
 const engineIds = computed(() => store.state.engineIds);
 const engineManifests = computed(() => store.state.engineManifests);
@@ -874,7 +871,7 @@ const lipSyncTimelineOptions = computed(() => [
 const lipSyncTimelineDescription = computed(() =>
   timelineAvailable.value
     ? ""
-    : `ASR は${IRODORI_FEATURE_UNAVAILABLE_REASON}。`,
+    : "Rust 版エンジンでは ASR を利用できません（この画面の「使用エンジン」から Python 版に切り替えてください）。",
 );
 const lipSyncTimelineComputed = computed({
   // 使えないエンジンでは、保存されている値が asr でも推定として扱う

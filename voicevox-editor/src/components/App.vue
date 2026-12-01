@@ -292,11 +292,15 @@ onMounted(async () => {
         startupStage.value = `話者情報を読み込み中・・・ ${completed}/${total}`;
       },
     });
-    // Rust 版エンジンが起動できず Python 版に戻っていたら、その知らせを出す
-    void handleEngineFallback(store);
-    // 接続したエンジンが、このエディタより古い互換番号なら知らせる
-    if (engineStart.success) void checkEngineCompat(store);
-    if (!engineStart.success) {
+    // Rust 版エンジンが起動できず Python 版に戻っていたら、その通知を出し（必要なら再インストールを待つ）
+    const fallbackHandled = await handleEngineFallback(store);
+    const enginesReady =
+      engineStart.success ||
+      (fallbackHandled &&
+        engineIds.every((id) => store.state.engineStates[id] === "READY"));
+    // 接続したエンジンが、このエディタより古い互換番号なら通知する
+    if (enginesReady) void checkEngineCompat(store);
+    if (!enginesReady) {
       throw new Error("エンジンの準備が完了しませんでした");
     }
 

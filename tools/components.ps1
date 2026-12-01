@@ -170,8 +170,8 @@ function Get-RunningFrom([string]$Needle, [string[]]$ProcessNames) {
 
 function Assert-NotRunning([string]$Component) {
     $hits = @()
-    if ($Component -in @('pytorch', 'trt-python')) { $hits = Get-RunningFrom $venv @('python.exe', 'pythonw.exe') }
-    if ($Component -in @('rust', 'rust-plan')) { $hits = Get-RunningFrom $rustDir @('kataribe-rs.exe') }
+    if ($Component -in @('pytorch', 'trt-python')) { $hits += @(Get-RunningFrom $venv @('python.exe', 'pythonw.exe')) }
+    if ($Component -in @('rust', 'rust-plan', 'trt-python')) { $hits += @(Get-RunningFrom $rustDir @('kataribe-rs.exe')) }
     if ($hits.Count -gt 0) { Fail 'engine-running' "The engine is still running (PID $($hits -join ', ')). Stop it first." }
 }
 
@@ -338,7 +338,7 @@ function Do-InstallPytorch {
     catch { Fail 'install-failed' $_.Exception.Message }
     Emit-Progress 95 'Collecting runtime notices'
     & $python (Join-Path $PSScriptRoot 'generate_runtime_licenses.py') | Out-Null
-    Emit-Progress 94 'Checking torch'
+    Emit-Progress 98 'Checking torch'
     & $python -c "import torch; print(torch.__version__)" | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail 'install-failed' 'torch was installed but cannot be imported.' }
     Set-ComponentStateValue $stateDir 'pytorch' @{ removed = $false }
@@ -457,11 +457,16 @@ function Fetch-RustTokenizer {
     $dir = Join-Path $rustDir 'tokenizer'
     if (Test-Path -LiteralPath (Join-Path $dir 'tokenizer\tokenizer.json')) { return }
     Emit-Progress 9 'Fetching the tokenizer'
-    $patterns = (@($cfg.patterns) | ForEach-Object { "'" + $_ + "'" }) -join ', '
     $script = Join-Path ([IO.Path]::GetTempPath()) ('kataribe-tokenizer-' + [guid]::NewGuid().ToString('N') + '.py')
-    $escaped = $dir.Replace('\', '/')
-    Set-Content -LiteralPath $script -Encoding ASCII -Value "from huggingface_hub import snapshot_download`nsnapshot_download('$($cfg.repo)', revision='$($cfg.revision)', allow_patterns=[$patterns], local_dir='$escaped')"
-    try { & $python $script | Out-Null } finally { Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue }
+    $pyCode = @'
+import json, sys
+from huggingface_hub import snapshot_download
+snapshot_download(sys.argv[1], revision=sys.argv[2], allow_patterns=json.loads(sys.argv[3]), local_dir=sys.argv[4])
+'@
+    [IO.File]::WriteAllText($script, $pyCode, (New-Object System.Text.UTF8Encoding $false))
+    $patternsJson = ConvertTo-Json -InputObject @($cfg.patterns) -Compress
+    try { & $python -X utf8 $script ([string]$cfg.repo) ([string]$cfg.revision) $patternsJson $dir | Out-Null }
+    finally { Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue }
     if ($LASTEXITCODE -ne 0) { Fail 'install-failed' 'Could not download the tokenizer from Hugging Face.' }
 }
 
@@ -492,6 +497,11 @@ function Run-PyStage([string[]]$Arguments, [int]$From, [int]$To, [int]$EstimateS
             Emit-Progress ([int]($From + ($To - $From) * $ratio)) $stepText
         }
         $p.WaitForExit()
+        $lines = @(Get-Content -LiteralPath $out -Encoding UTF8 -ErrorAction SilentlyContinue)
+        for ($i = $seen; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^STEP (.*)$') { $stepText = $Matches[1] }
+            elseif ($lines[$i].Trim()) { Emit ("LOG " + $lines[$i].Trim()) }
+        }
         if ($p.ExitCode -ne 0) {
             $tail = (@(Get-Content -LiteralPath $err -Tail 8 -ErrorAction SilentlyContinue) -join ' | ')
             throw "export failed ($($p.ExitCode)): $($Arguments[0..2] -join ' '): $tail"
@@ -523,16 +533,16 @@ function Build-RustPlans([bool]$Fresh, $ExeVersion) {
     $export = Join-Path $PSScriptRoot 'rust\export_onnx.py'
     $sharedPlans = (!$Fresh) -and (Test-Path -LiteralPath (Join-Path $rustPlans 'codec_decoder.plan')) -and (Test-Path -LiteralPath (Join-Path $rustPlans 'watermark.plan')) -and (Test-Path -LiteralPath (Join-Path $rustPlans 'codec_encoder.plan'))
     $src = @('--source', $model.source)
-    $jsonArgs = @('-I', '-X', 'utf8', $export, 'json', $built, '--checkpoint', $model.checkpoint, '--id', $model.id, '--label', $model.label) + $src
-    if ($ExeVersion -and $ExeVersion.plan_format) { $jsonArgs += @('--plan-format', [string]$ExeVersion.plan_format) }
+    $planFmtArgs = if ($ExeVersion -and $ExeVersion.plan_format) { @('--plan-format', [string]$ExeVersion.plan_format) } else { @() }
+    $jsonArgs = @('-I', '-X', 'utf8', $export, 'json', $built, '--checkpoint', $model.checkpoint, '--id', $model.id, '--label', $model.label) + $src + $planFmtArgs
     Run-PyStage $jsonArgs 9 10 5 'Checking the model'
     Run-PyStage @('-I', '-X', 'utf8', $export, 'encoders', $onnx, '--checkpoint', $model.checkpoint) 10 40 240 'Exporting the model parts'
     Run-PyStage @('-I', '-X', 'utf8', $export, 'dit', $onnx, '--checkpoint', $model.checkpoint) 40 54 150 'Exporting the DiT'
     if (!$sharedPlans) {
         Run-PyStage @('-I', '-X', 'utf8', $export, 'codec_decoder', $onnx, '--checkpoint', $model.checkpoint) 54 57 40 'Exporting the audio decoder'
-        Run-PyStage @('-I', '-X', 'utf8', $export, 'codec_encoder', $onnx, '--checkpoint', $model.checkpoint) 57 60 40 'Exporting the reference audio encoder'
-        Run-PyStage @('-I', '-X', 'utf8', $export, 'watermark', $onnx, '--checkpoint', $model.checkpoint) 60 63 40 'Exporting the watermark'
-        Run-PyStage @('-I', '-X', 'utf8', $export, 'voice_latents', $built) 63 63 10 'Converting voice latents'
+        Run-PyStage (@('-I', '-X', 'utf8', $export, 'codec_encoder', $onnx, '--checkpoint', $model.checkpoint) + $planFmtArgs) 57 60 40 'Exporting the reference audio encoder'
+        Run-PyStage (@('-I', '-X', 'utf8', $export, 'watermark', $onnx, '--checkpoint', $model.checkpoint) + $planFmtArgs) 60 63 40 'Exporting the watermark'
+        Run-PyStage @('-I', '-X', 'utf8', $export, 'voice_latents', (Join-Path $built 'voice_latents')) 63 63 10 'Converting voice latents'
     }
     # build-plans builds every ONNX in the folder, one plan after the other (it prints "<name>: <s>s, <MB>")
     $stems = if ($DryRun) { @() } else { @(Get-ChildItem -LiteralPath $onnx -Filter '*.onnx' | ForEach-Object { $_.BaseName }) }
@@ -598,7 +608,12 @@ function Install-RustFrom($source) {
     New-Item -ItemType Directory -Force $rustDir | Out-Null
     $oldVersion = Read-RustVersionFile
     $newExe = Get-RustExeVersion $source.exe
-    $rebuild = [bool]((Test-RustPlansStale $oldVersion $newExe) -or !(Test-Path -LiteralPath (Join-Path $rustPlans 'models')))
+    $hasSharedPlans = (Test-Path -LiteralPath (Join-Path $rustPlans 'codec_decoder.plan')) -and
+        (Test-Path -LiteralPath (Join-Path $rustPlans 'codec_encoder.plan')) -and
+        (Test-Path -LiteralPath (Join-Path $rustPlans 'watermark.plan'))
+    $modelsRoot = Join-Path $rustPlans 'models'
+    $hasModelPlans = (Test-Path -LiteralPath $modelsRoot) -and (@(Get-ChildItem -LiteralPath $modelsRoot -Force -Directory -ErrorAction SilentlyContinue).Count -gt 0)
+    $rebuild = [bool]((Test-RustPlansStale $oldVersion $newExe) -or !$hasSharedPlans -or !$hasModelPlans)
     if ($rebuild -and !(Test-Path -LiteralPath (Join-Path $sitePackages 'torch\__init__.py'))) { Fail 'pytorch-required' 'PyTorch is needed to make the Rust engine plans on this PC.' }
     # The exe is copied again on every install, so pressing "install" again updates it; compatible plans and DLLs stay.
     if (!$DryRun -and $rebuild) { Set-Content -LiteralPath $partialMarker -Value 'installing' -Encoding ASCII }
@@ -669,7 +684,14 @@ function Do-RemoveRustPlan {
     } else {
         if (!(Test-Path -LiteralPath $target)) { Fail 'bad-argument' "No such plan: $Name" }
         $bytes = Get-DirBytes $target
-        if (!$DryRun) { Remove-Quietly $target }
+        if (!$DryRun) {
+            Remove-Quietly $target
+            $ver = Read-RustVersionFile
+            if ($ver -and $ver.models) {
+                $ver.models = @($ver.models | Where-Object { $_.id -ne $Name })
+                $ver | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $rustDir 'version.json') -Encoding UTF8
+            }
+        }
     }
     Emit-Progress 100 'Done'
     Emit "DONE $bytes"

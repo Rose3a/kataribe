@@ -9,7 +9,7 @@ class EngineBootstrap {
    string root = Path.GetFullPath(Path.Combine(home,File.ReadAllText(Path.Combine(home,"irodori-engine-path.txt")).Trim()));
    string box = Directory.GetParent(root).FullName;
    string python = Path.Combine(box,".local","venv","Scripts","python.exe");
-   foreach(string arg in args) if (arg.Contains("\"") || arg.Contains("\n")) return 2;
+   foreach(string arg in args) if (arg.Contains("\"") || arg.Contains("\n") || arg.Contains("\r")) return 2;
    // The editor settings write .local\engine-backend.json ({"backend":"python"|"rust"}).
    // A missing file or any other value means Python (stable).
    if (ReadBackend(box) == "rust") {
@@ -17,9 +17,11 @@ class EngineBootstrap {
     if (string.IsNullOrEmpty(rsExe)) rsExe = Path.Combine(box,".local","rust-engine","kataribe-rs.exe");
     string rsPlans = Environment.GetEnvironmentVariable("KATARIBE_RS_PLANS");
     if (string.IsNullOrEmpty(rsPlans)) rsPlans = Path.Combine(box,".local","rust-engine","plans");
-    if (File.Exists(rsExe) && Directory.Exists(rsPlans))
-     return Run(box, rsExe, "serve \"" + rsPlans + "\" " + PortOf(args), Path.GetDirectoryName(rsExe), true);
-    Console.Error.WriteLine("[engine] Rust engine selected but not found (exe: " + rsExe + ", plans: " + rsPlans + "). Starting the Python engine instead.");
+    string rsDir = Path.GetDirectoryName(rsExe);
+    bool rsPartial = !string.IsNullOrEmpty(rsDir) && File.Exists(Path.Combine(rsDir,"install.partial"));
+    if (File.Exists(rsExe) && Directory.Exists(rsPlans) && !rsPartial)
+     return Run(box, rsExe, "serve \"" + rsPlans + "\" " + PortOf(args), rsDir, true);
+    Console.Error.WriteLine("[engine] Rust engine selected but not ready (exe: " + rsExe + ", plans: " + rsPlans + (rsPartial ? ", install.partial present" : "") + "). Starting the Python engine instead.");
    }
    if (!File.Exists(python) || !File.Exists(Path.Combine(box,".local","setup.json"))) {
     Console.Error.WriteLine("Run kataribe.exe at the ZIP root to complete first setup."); return 2;

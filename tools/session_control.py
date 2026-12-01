@@ -110,27 +110,32 @@ class BoxState:
             info["fallbackNotice"] = notice
         return info
 
+    def _write_json(self, name: str, payload: dict) -> None:
+        self.local.mkdir(parents=True, exist_ok=True)
+        target = self.local / name
+        tmp = self.local / f"{name}.tmp"
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, target)
+
     def write_backend(self, backend: str) -> None:
         if backend not in ("python", "rust"):
             raise ValueError(f"unknown engine backend: {backend}")
         if backend == "rust" and not self.rust_installed():
             raise ValueError("Rust 版エンジンがインストールされていません")
-        self.local.mkdir(parents=True, exist_ok=True)
         current = self._read("engine-backend.json")
         current["backend"] = backend
-        (self.local / "engine-backend.json").write_text(json.dumps(current), encoding="utf-8")
+        self._write_json("engine-backend.json", current)
         # 選んだものが --engine の指定より優先される（このセッションの途中からは）
         os.environ.pop("KATARIBE_ENGINE_BACKEND", None)
 
     def write_fallback(self, reason: str) -> bool:
-        """Rust 版が落ちたとき。PyTorch があれば選択を Python に戻して知らせを残す（戻したら True）。"""
+        """Rust 版が落ちたとき。PyTorch があれば選択を Python に戻して通知を残す（戻したら True）。"""
         switched = self.pytorch_present()
         if switched:
             self.write_backend("python")
-        self.local.mkdir(parents=True, exist_ok=True)
-        (self.local / "engine-fallback.json").write_text(json.dumps({
+        self._write_json("engine-fallback.json", {
             "reason": reason, "switchedToPython": switched,
-            "at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+            "at": datetime.now(timezone.utc).isoformat()})
         return switched
 
     def clear_fallback(self) -> None:
@@ -244,6 +249,8 @@ class SessionControl:
 
     def run_component(self, request: dict) -> dict:
         build_components_args(request)  # validate before stopping anything
+        if self.job.current["running"]:
+            raise RuntimeError("別のコンポーネント処理が実行中です")
         stopped = (request.get("action") != "accept-trt-license"
                    and request["component"] in engine_parts_in_use(self.state.active_backend()))
         if stopped:

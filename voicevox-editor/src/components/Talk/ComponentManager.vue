@@ -1,6 +1,6 @@
 <!--
   コンポーネント（PyTorch・Python 用 TensorRT・Rust 版エンジン・Rust 版の plan・uv キャッシュ）の一覧。
-  容量を確認して、インストール／削除する。Electron 版のみ（処理は tools\components.ps1）。
+  容量を確認して、インストール／削除する（処理は tools\components.ps1）。
 -->
 <template>
   <div class="components" data-testid="component-manager">
@@ -157,10 +157,10 @@ const items = computed<Item[]>(() => {
       key: "pytorch",
       label: "PyTorch 一式（torch・torchaudio・torchvision など）",
       caption:
-        "Python 版エンジン・話者学習・ASR タイムラインに必要です。Python 本体・MeCab・トークナイザーなどの共通環境は Rust 版でも使用するため削除されません。削除すると、新しいモデルの追加（Rust 版用の plan の生成）や TensorRT の更新の際に、PyTorch の再インストールが必要になります。",
+        "Python 版エンジン・話者学習・ASR タイムラインに必要です。Python 本体や MeCab などの共通環境は残りますが、削除すると新しいモデルの追加（Rust 版 plan の生成）や TensorRT 更新時に再インストールが必要になります。",
       sizeText: torch.installed
         ? formatBytes(torch.bytes)
-        : `インストールすると約 ${formatBytes(torch.approxInstallBytes)}`,
+        : `必要容量: 約 ${formatBytes(torch.approxInstallBytes)}`,
       installed: torch.installed,
       canInstall: torch.canInstall,
       removeBlocked:
@@ -206,7 +206,7 @@ const items = computed<Item[]>(() => {
         "Python 版の TensorRT（高速化）用です。Rust 版がインストールされている場合は、削除する前に Rust 版用の DLL を別途取得します。",
       sizeText: trt.installed
         ? formatBytes(trt.bytes)
-        : `インストールすると約 ${formatBytes(trt.approxInstallBytes)}`,
+        : `必要容量: 約 ${formatBytes(trt.approxInstallBytes)}`,
       installed: trt.installed,
       canInstall: trt.canInstall,
       install: () =>
@@ -244,20 +244,23 @@ const items = computed<Item[]>(() => {
       key: "rust",
       label: "Rust 版エンジン本体",
       caption: rust.installed
-        ? `kataribe-rs と TensorRT の DLL${l.rustVersion?.version ? `（v${l.rustVersion.version}）` : ""}。plan ファイルは下の項目で個別に管理しています。`
+        ? `kataribe-rs 本体と TensorRT DLL${l.rustVersion?.version ? `（v${l.rustVersion.version}）` : ""}。plan ファイルは下の項目で個別に管理しています。`
         : rust.canInstall
-          ? "Rust 版エンジンをインストールします（plan を含む）。"
-          : "リリースファイルがまだ公開されていないため、インストールできません。",
+          ? "Rust 版エンジン本体と TensorRT plan をインストールします。"
+          : rust.note === "pytorch-required"
+            ? "インストールには PyTorch が必要です（先に PyTorch をインストールしてください）。"
+            : "リリースファイルがまだ公開されていないため、インストールできません。",
       sizeText: rust.installed
         ? formatBytes(rust.bytes)
         : rust.approxInstallBytes > 0
-          ? `plan 込みで約 ${formatBytes(rust.approxInstallBytes)}`
+          ? `約 ${formatBytes(rust.approxInstallBytes)}（plan 含む）`
           : "—",
       installed: rust.installed,
       canInstall: rust.canInstall,
-      update: rust.canInstall
-        ? () => void act(() => updateRustEngine(store))
-        : undefined,
+      update:
+        rust.canInstall || rust.note === "pytorch-required"
+          ? () => void act(() => updateRustEngine(store))
+          : undefined,
       removeBlocked:
         backend.value === "rust"
           ? "現在使用中のエンジンのため削除できません。先に Python 版へ切り替えてください。"
@@ -278,7 +281,7 @@ const items = computed<Item[]>(() => {
           performComponentAction(store, {
             title: "Rust 版エンジンを削除",
             message:
-              "Rust 版エンジン本体と TensorRT の DLL を削除します。plan ファイルは削除されずに残ります。",
+              "Rust 版エンジン本体と TensorRT DLL を削除します。plan ファイルは削除されずに残ります。",
             lines: [`削除される容量: ${formatBytes(rust.bytes)}`],
             confirmText: "削除",
             danger: true,
@@ -290,6 +293,7 @@ const items = computed<Item[]>(() => {
         ),
     });
   }
+  const modelPlanCount = l.rustPlans.filter((p) => p.id !== "shared").length;
   for (const plan of l.rustPlans) {
     const shared = plan.id === "shared";
     result.push({
@@ -298,19 +302,21 @@ const items = computed<Item[]>(() => {
         ? "Rust 版の plan（共通）"
         : `Rust 版の plan: ${plan.label}`,
       caption: shared
-        ? "コーデックなど、全モデルで使う plan です。"
+        ? "コーデックなど、全モデルで共通して使う plan です。"
         : "このモデル用の TensorRT plan です。削除すると、このモデルは Rust 版で使えなくなります。",
       sizeText: formatBytes(plan.bytes),
       installed: true,
       removeBlocked:
         shared && backend.value === "rust"
-          ? "使用中のエンジンの共通 plan は削除できません"
-          : undefined,
+          ? "使用中のエンジンの共通 plan は削除できません。"
+          : !shared && backend.value === "rust" && modelPlanCount <= 1
+            ? "Rust 版エンジンで使用できるモデル plan が他にないため削除できません。先に Python 版へ切り替えてください。"
+            : undefined,
       remove: () =>
         void act(() =>
           performComponentAction(store, {
             title: "plan を削除",
-            message: `${shared ? "共通の plan" : `モデル「${plan.label}」の plan`}を削除します。${shared ? "" : "現在使用中のモデルの場合は、エンジンを再起動します。"}`,
+            message: `${shared ? "共通の plan" : `モデル「${plan.label}」の plan`}を削除します。${backend.value === "rust" ? "削除後にエンジンを再起動します。" : ""}`,
             lines: [`削除される容量: ${formatBytes(plan.bytes)}`],
             confirmText: "削除",
             danger: true,

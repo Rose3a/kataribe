@@ -4,10 +4,7 @@ import type { MaybeComputedMenuBarContent } from "./menuBarData";
 import { ensureNotNullish } from "@/type/utility";
 import { useHotkeyManager, type HotkeyAction } from "@/plugins/hotkeyPlugin";
 import type { Store } from "@/store";
-import {
-  IRODORI_FEATURE_UNAVAILABLE_REASON,
-  irodoriBackendInfo,
-} from "@/domain/irodori";
+import { irodoriBackendInfo } from "@/domain/irodori";
 import { isProduction } from "@/helpers/platform";
 
 export const useCommonMenuBarData = (store: Store) => {
@@ -368,7 +365,7 @@ export const useCommonMenuBarData = (store: Store) => {
           type: "button",
           label: speakerTrainAvailable.value
             ? "話者学習（音声から話者を作る）"
-            : `話者学習（${IRODORI_FEATURE_UNAVAILABLE_REASON}）`,
+            : "話者学習（Python 版のみ）",
           disabled: !speakerTrainAvailable.value,
           onClick() {
             void store.actions.SET_DIALOG_OPEN({

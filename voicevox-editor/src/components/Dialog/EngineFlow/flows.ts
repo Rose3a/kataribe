@@ -1,13 +1,12 @@
 /**
- * エンジンの切り替え（Python 版 / Rust 版）と、部品（PyTorch・TensorRT・Rust 版）の導入・削除の案内。
- * 1 つのダイアログ（EngineFlowDialog）の中で、確認 → 進捗 → 結果 と進める。
+ * エンジンの切り替え（Python 版 / Rust 版）と、コンポーネント（PyTorch・TensorRT・Rust 版）のインストール・削除を案内する。
+ * 1 つのダイアログ（EngineFlowDialog）の中で、確認 → 進捗 → 結果 の順に進める。
  *
- * 流れの約束：
- * - Rust 版が未導入なら、確認のうえその場で導入し、切り替えて動作確認（種類と短い合成）をする。
- *   動いたら、PyTorch を消して容量を空けるか聞く（既定は消さない）。
- * - PyTorch を消してある状態で Python 版に戻す・学習を使うときは、その場で入れ直す。
- * - 動作確認に失敗したら、PyTorch が残っていれば Python 版に戻す。
- * - NVIDIA の TensorRT をダウンロードする前には、使用許諾へのリンクとチェックボックスで同意をもらう。
+ * 仕様：
+ * - Rust 版が未インストールなら、確認のうえその場でインストールし、切り替えて動作確認（種別確認とテスト合成）を行う。
+ * - PyTorch を削除した状態で Python 版へ戻すときは、その場で再インストールする。
+ * - 動作確認に失敗した場合、PyTorch が残っていれば Python 版へ戻す。
+ * - NVIDIA TensorRT の利用・ダウンロード前には、使用許諾へのリンクとチェックボックスで同意を得る。
  */
 import { Dialog } from "quasar";
 import EngineFlowDialog from "./EngineFlowDialog.vue";
@@ -43,7 +42,7 @@ const ERROR_TEXT: Record<string, string> = {
   "rust-plans-missing":
     "このバージョンでは Rust 版用の plan（TensorRT 最適化ファイル）が用意されていないため、インストールできません。",
   "engine-running":
-    "エンジンがまだ動いているため処理できませんでした。少し待ってからもう一度お試しください。",
+    "エンジンが起動中のため処理できませんでした。少し待ってからもう一度お試しください。",
   "uv-missing": "パッケージ管理ツール（uv）を用意できませんでした。",
   "venv-missing":
     "Python の環境が見つかりません。kataribe.exe から初回セットアップをやり直してください。",
@@ -51,7 +50,7 @@ const ERROR_TEXT: Record<string, string> = {
     "この Rust 版エンジンは TensorRT ランタイムを取得できません。",
   "trt-fetch-failed": "TensorRT ランタイムの取得に失敗しました。",
   "pytorch-required":
-    "Rust 版のインストールには PyTorch が必要です（この PC で ONNX と plan を生成するため）。先に「モデル・キャッシュの容量とコンポーネント管理」から PyTorch をインストールしてください。",
+    "Rust 版のインストールには PyTorch が必要です（この PC でモデルを変換し、GPU 用の最適化ファイルを作成するため）。先に「モデル・キャッシュの容量とコンポーネント管理」から PyTorch をインストールしてください。",
   "cuda-required": "Rust 版には NVIDIA GPU と CUDA 版の PyTorch が必要です。",
   "trt-license-required":
     "NVIDIA TensorRT の使用許諾への同意が必要です。もう一度操作して、同意してください。",
@@ -142,7 +141,7 @@ const PROGRESS_TEXT: Record<string, string> = {
   "Exporting the reference audio encoder":
     "参照音声エンコーダをエクスポートしています",
   "Exporting the watermark": "電子透かしをエクスポートしています",
-  "Converting voice latents": "声づくりの声を変換しています",
+  "Converting voice latents": "声づくりで保存した音声データを変換しています",
   "Placing the plans": "plan を配置しています",
   "Downloading the Rust engine": "Rust 版エンジンをダウンロードしています",
   "Copying the engine": "エンジンをコピーしています",
@@ -303,7 +302,7 @@ async function switchToPythonIn(
   const list = await window.backend.listComponents();
   const torch = row(list, "pytorch");
   if (!torch.installed) {
-    view.message = `Python 版には PyTorch が必要です。再インストールしてから切り替えます（${approx(torch.approxInstallBytes)}のダウンロードとディスク容量。数分から十数分かかります）。`;
+    view.message = `Python 版には PyTorch が必要です。再インストールしてから切り替えます（ダウンロードと空き容量が${approx(torch.approxInstallBytes)}必要です。所要時間は数分〜十数分です）。`;
     const answer = await ask(view, [
       { text: "キャンセル" },
       { text: "再インストールして切り替える", variant: "primary" },
@@ -379,11 +378,18 @@ export async function switchToRust(store: Store): Promise<boolean> {
         );
         return false;
       }
-      view.message = `Rust 版エンジン（Nightly 版）をインストールして切り替えます。この PC の PyTorch で使用中のモデルを ONNX にエクスポートし、この GPU 用の TensorRT plan を生成するため、10 分ほどかかります（一時ファイルを含め、約 ${formatBytes(rust.approxInstallBytes)} のディスク容量を使用します）。インストール後も、Python 版はそのまま残ります。`;
+      view.message =
+        "Rust 版エンジン（Nightly 版）をインストールして切り替えます。";
+      view.lines = [
+        "この PC の PyTorch で使用中のモデルを変換し、GPU 用の TensorRT plan を生成します（所要時間: 約 10 分）。",
+        `一時ファイルを含め、約 ${formatBytes(rust.approxInstallBytes)} の空き容量が必要です。`,
+        "インストール後も、Python 版エンジンはそのまま残ります。",
+      ];
       const answer = await ask(view, [
         { text: "キャンセル" },
         { text: "インストールして切り替える", variant: "primary" },
       ]);
+      view.lines = [];
       if (answer !== 1) return false;
       const needsConsent = trtConsentNeeded(list, {
         action: "install",
@@ -425,12 +431,42 @@ export async function switchToRust(store: Store): Promise<boolean> {
     showBusy(view, "Rust 版エンジンを起動しています");
     await window.backend.setEngineBackend("rust");
     await restartEngines(store);
-    // 起動に失敗して自動で Python 版に戻された場合は、戻した旨を知らせる流れ（handleEngineFallback）に任せる
+    // 起動直後にクラッシュして main / 制御サーバー側がフォールバック通知を残していたら、ここで回収して二重ダイアログを防ぐ
+    const afterStart = await window.backend.getEngineBackend();
+    if (afterStart.fallbackNotice != undefined) {
+      const notice = afterStart.fallbackNotice;
+      await window.backend.ackEngineFallback();
+      if (notice.switchedToPython) {
+        showBusy(view, "Python 版エンジンに戻しています");
+        const engineIds = store.state.engineIds;
+        if (engineIds.some((id) => store.state.engineStates[id] !== "READY")) {
+          await store.actions.PULL_ENGINE_INFOS({ engineIds });
+          for (const engineId of engineIds)
+            store.mutations.SET_ENGINE_STATE({
+              engineId,
+              engineState: "STARTING",
+            });
+          await store.actions.POST_ENGINE_START({ engineIds });
+        }
+        await say(
+          view,
+          "Rust 版エンジンを使用できませんでした",
+          `${notice.reason}\nPython 版に戻しました。`,
+        );
+      } else {
+        await say(
+          view,
+          "Rust 版エンジンを使用できませんでした",
+          `${notice.reason}\nPyTorch が未インストールのため Python 版へ戻せません。設定の「使用エンジン」から再インストールしてください。`,
+        );
+      }
+      return false;
+    }
     const problem = await verifyEngine(store, "rust");
     if (problem != undefined) {
       const after = await window.backend.getEngineBackend();
       if (after.pytorchPresent) {
-        showBusy(view, "Python 版に戻しています");
+        showBusy(view, "Python 版エンジンに戻しています");
         await window.backend.setEngineBackend("python");
         await restartEngines(store);
         await say(
@@ -529,10 +565,12 @@ export async function performComponentAction(
  * PyTorch が残っていれば Python 版へ自動で戻っているので、エンジンを起動し直す。
  * 無いときは「PyTorch を入れ直して戻す」を出す。
  */
-export async function handleEngineFallback(store: Store): Promise<void> {
+export async function handleEngineFallback(store: Store): Promise<boolean> {
+  // 切り替え・更新などのフローダイアログがすでに開いている場合はそちらで処理する
+  if (flowBusy()) return false;
   const info = await window.backend.getEngineBackend();
   const notice = info.fallbackNotice;
-  if (notice == undefined) return;
+  if (notice == undefined) return false;
   await window.backend.ackEngineFallback();
   const view = createFlowView("Rust 版エンジンを起動できませんでした");
   const flow = openFlow(view);
@@ -568,14 +606,15 @@ export async function handleEngineFallback(store: Store): Promise<void> {
         await switchToPythonIn(store, view);
       }
     }
+    return true;
   } finally {
     flow.hide();
   }
 }
 
 /**
- * Rust 版エンジンを更新する（exe をコピーし直す）。plan の形式・書き出しの版・TensorRT が変わっていれば plan も
- * 作り直す（約 10 分、PyTorch が要る。無ければ PyTorch を入れ直してから作り直す）。互換な plan と DLL は残す。
+ * Rust 版エンジンを更新する。plan の形式・エクスポート版・TensorRT が変わっていれば plan も
+ * 再生成する（約 10 分、PyTorch が必要。未インストールなら再インストールしてから実行）。互換な plan と DLL は残す。
  */
 export async function updateRustEngine(store: Store): Promise<boolean> {
   if (flowBusy()) return false;
@@ -592,13 +631,20 @@ export async function updateRustEngine(store: Store): Promise<boolean> {
     }
     const stale = list.rustPlansStale;
     view.message = stale
-      ? `Rust 版エンジンの exe を更新します。plan の形式などが変わっているため、plan を再生成します（約 10 分${torch.installed ? "" : "。PyTorch が未インストールのため、先に PyTorch を再インストールします"}）。`
-      : "Rust 版エンジンの exe を更新します。現在の plan はそのまま利用できるため、再生成は不要です。";
+      ? `Rust 版エンジンを更新します。互換性の変更により TensorRT plan の再生成が必要です（所要時間: 約 10 分${torch.installed ? "" : "。PyTorch が未インストールのため、先に PyTorch を再インストールします"}）。`
+      : "Rust 版エンジン本体を更新します。現在の TensorRT plan はそのまま利用できるため、再生成は不要です。";
     const answer = await ask(view, [
       { text: "キャンセル" },
       { text: "更新する", variant: "primary" },
     ]);
     if (answer !== 1) return false;
+    const needsConsent = trtConsentNeeded(list, {
+      action: "install",
+      component: "rust",
+    });
+    if (needsConsent != undefined) {
+      if (!(await askTrtConsent(view, list, needsConsent))) return false;
+    }
     if (stale && !torch.installed) {
       const r = await runJob(
         store,
@@ -618,7 +664,11 @@ export async function updateRustEngine(store: Store): Promise<boolean> {
     const result = await runJob(
       store,
       view,
-      { action: "install", component: "rust" },
+      {
+        action: "install",
+        component: "rust",
+        acceptTrtLicense: needsConsent != undefined || undefined,
+      },
       "Rust 版エンジンを更新しています",
     );
     if (!result.ok) {

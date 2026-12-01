@@ -91,7 +91,7 @@ class Launcher {
    splash.ShowWindow();
   }
   if (code != 0) {
-   error = "セットアップに失敗しました。\n\n詳しくは logs\\first-setup.log を確認してください。setup.bat を実行すると、もう一度セットアップできます。";
+   error = "セットアップに失敗しました。\n\n詳しくは logs\\first-setup.log を確認してください。setup.bat を実行すると再セットアップできます。";
    return 1;
   }
   string editor = null;

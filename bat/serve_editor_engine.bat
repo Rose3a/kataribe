@@ -21,8 +21,9 @@ set "RS_EXE=%KATARIBE_RS_EXE%"
 if not defined RS_EXE set "RS_EXE=%BOX%\.local\rust-engine\kataribe-rs.exe"
 set "RS_PLANS=%KATARIBE_RS_PLANS%"
 if not defined RS_PLANS set "RS_PLANS=%BOX%\.local\rust-engine\plans"
-if exist "%RS_EXE%" if exist "%RS_PLANS%\" goto run_rust
-echo [engine] Rust engine selected but not found (exe: %RS_EXE%, plans: %RS_PLANS%). Starting the Python engine instead. >> "%BOX%\logs\browser-engine.log"
+for %%I in ("%RS_EXE%") do set "RS_DIR=%%~dpI"
+if exist "%RS_EXE%" if exist "%RS_PLANS%\" if not exist "%RS_DIR%install.partial" goto run_rust
+echo [engine] Rust engine selected but not ready (exe: %RS_EXE%, plans: %RS_PLANS%). Starting the Python engine instead. >> "%BOX%\logs\browser-engine.log"
 :run_python
 "%PYTHON%" -u "%BOX%\irodori-tts\wrapper\editor_engine.py" --host 127.0.0.1 --port %PORT% >> "%BOX%\logs\browser-engine.log" 2>&1
 exit /b %errorlevel%

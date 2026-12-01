@@ -3,7 +3,7 @@
     <div class="row items-center q-gutter-x-sm q-mb-sm">
       <div class="text-caption col">
         <template v-if="storage">
-          合計 {{ formatBytes(storage.totalBytes) }} · 古いキャッシュ
+          合計 {{ formatBytes(displayedTotalBytes) }} · 古いキャッシュ
           {{ formatBytes(staleBytes) }}
         </template>
         <template v-else-if="loading">読み込み中…</template>
@@ -129,7 +129,12 @@ import {
   fetchIrodoriStorage,
 } from "@/helpers/irodoriEngine";
 
-const props = defineProps<{ endpoint: string; disable?: boolean }>();
+const props = defineProps<{
+  endpoint: string;
+  disable?: boolean;
+  /** ComponentManager と並べて表示するとき、重複する Rust 版の plan 項目を隠す。 */
+  excludeRustPlans?: boolean;
+}>();
 const emit = defineEmits<{ deleted: [] }>();
 
 const BULK = "__bulk__";
@@ -156,9 +161,20 @@ const GROUPS: { title: string; kinds: Entry["kind"][] }[] = [
   },
   { title: "その他", kinds: ["asr"] },
 ];
+const visibleEntries = computed(() => {
+  const all = storage.value?.entries ?? [];
+  if (!props.excludeRustPlans) return all;
+  return all.filter(
+    (entry) =>
+      !(entry.kind === "trt" && entry.id.startsWith("trt:.local/rust-engine/")),
+  );
+});
+const displayedTotalBytes = computed(() =>
+  visibleEntries.value.reduce((sum, entry) => sum + entry.bytes, 0),
+);
 const groups = computed(() =>
   GROUPS.map((group) => {
-    const entries = (storage.value?.entries ?? []).filter((entry) =>
+    const entries = visibleEntries.value.filter((entry) =>
       group.kinds.includes(entry.kind),
     );
     return {
@@ -169,7 +185,7 @@ const groups = computed(() =>
   }),
 );
 const staleEntries = computed(() =>
-  (storage.value?.entries ?? []).filter(
+  visibleEntries.value.filter(
     (entry) => entry.status === "stale" && entry.deletable,
   ),
 );
@@ -209,7 +225,7 @@ async function remove(ids: string[]) {
   try {
     const result = await deleteIrodoriStorage(props.endpoint, ids);
     storage.value = result;
-    message.value = `${formatBytes(result.freedBytes ?? 0)} を解放しました`;
+    message.value = `${formatBytes(result.freedBytes ?? 0)} を解放しました。`;
     emit("deleted");
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);

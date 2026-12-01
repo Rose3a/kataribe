@@ -7,11 +7,15 @@
         v-model="settings.backend"
         outlined
         dense
-        label="Python 版の実行バックエンド（CPU / CUDA / TensorRT）"
+        :label="
+          isRustEngine
+            ? '実行バックエンド'
+            : 'Python 版の実行バックエンド（CPU / CUDA / TensorRT）'
+        "
         :options="backends"
         emitValue
         mapOptions
-        :disable="locked"
+        :disable="locked || (isRustEngine && backends.length <= 1)"
         class="q-mb-sm"
       />
       <div v-if="canInstallTensorrt" class="q-mb-sm">
@@ -36,16 +40,24 @@
         v-model="settings.model"
         outlined
         dense
-        label="モデル（ファイル名 または Hugging Face repo_id）"
-        :options="modelOptions"
+        :label="
+          isRustEngine
+            ? 'モデル（plan 作成済みのモデル）'
+            : 'モデル（ファイル名 または Hugging Face repo_id）'
+        "
+        :options="displayedModelOptions"
         emitValue
         mapOptions
-        useInput
-        fillInput
-        hideSelected
+        :useInput="!isRustEngine"
+        :fillInput="!isRustEngine"
+        :hideSelected="!isRustEngine"
         newValueMode="add-unique"
-        hint="一覧から選択（models フォルダのモデルも出ます）、または .safetensors かモデルフォルダの絶対パスを入力"
-        :disable="locked"
+        :hint="
+          isRustEngine
+            ? 'Rust 版エンジンでは、plan を作成済みのモデルのみ選択できます'
+            : '一覧から選択（models フォルダのモデルも表示されます）、または .safetensors かモデルフォルダの絶対パスを入力'
+        "
+        :disable="locked || !modelSwitchAvailable"
         class="q-mb-sm"
         @newValue="setCustomModel"
       >
@@ -53,7 +65,7 @@
           <QItemLabel
             v-if="
               scope.opt.group &&
-              scope.opt.group !== modelOptions[scope.index - 1]?.group
+              scope.opt.group !== displayedModelOptions[scope.index - 1]?.group
             "
             header
             class="q-pb-xs"
@@ -123,10 +135,12 @@
         class="q-mb-sm"
       />
       <div class="text-caption q-mb-sm">
-        4文字以上で出現度（トークナイザのスコア）が境目以下のまとまりトークン（浦和レッズ
+        4
+        文字以上で出現度（トークナイザーのスコア）が境目以下のまとまりトークン（浦和レッズ
         など）を使わず、細かいトークンに分けて読ませます。-10
-        に近いほど分ける語が増え、読めない語は減りますが、間が増えて発話が少し伸びます。出現度は
-        v4 Small 系（modernbert-ja）のものなので、そのモデルにだけ当たります。{{
+        に近いほど分割する語が増え、誤読は減りますが、間が増えて発話が少し長くなります。出現度は
+        v4 Small
+        系（modernbert-ja）のものなので、そのモデルにのみ適用されます。{{
           tokenSplitNote
         }}
       </div>
@@ -139,9 +153,9 @@
       <div class="text-caption q-mb-sm">
         助詞・助動詞のあとに自立語が来る位置でも分けて読ませます（に乗|ったら →
         に|乗った|ら、 はありますか →
-        は|ありますか）。文脈で読みが決まる語（上手・寒気など）が少し良くなります。語彙分割と同じく
+        は|ありますか）。文脈で読みが決まる語（上手・寒気など）の読み精度が少し改善します。語彙分割と同じく
         v4 Small
-        系のモデルにだけ当たり、セリフごとの語彙分割が「使う」のときに効きます。{{
+        系のモデルにのみ適用され、セリフごとの語彙分割が「使う」のときに有効です。{{
           tokenSplitBunsetsuNote
         }}
       </div>
@@ -152,11 +166,11 @@
         :disable="locked"
       />
       <div class="text-caption q-mb-sm">
-        [laughing]・&lt;sigh&gt;・(laughs)・(笑)
-        のような演技の指示を、Irodori-TTS が分かる絵文字（🤭・😮‍💨
-        など）に置き換えます。[short pause] などの間は ⏸️ の数にします。[] と
-        &lt;&gt; の中で表にないもの（効果音・話者タグなど）は消し、()
-        は表にあるときだけ置き換えます。オフにすると、タグをそのまま読み上げます（トグルを切り替えるとすぐ保存されます）。
+        [laughing]・&lt;sigh&gt;・(laughs)・(笑) のような演技指定を、Irodori-TTS
+        が対応する絵文字（🤭・😮‍💨 など）に置き換えます。[short pause] などの間は
+        ⏸️ の数に変換します。[] と &lt;&gt;
+        の中で表にないもの（効果音・話者タグなど）は削除し、()
+        は表にあるときだけ置き換えます。オフにすると、タグをそのまま読み上げます（切り替え時にすぐ保存されます）。
       </div>
       <QToggle
         v-model="streamPlayback"
@@ -165,8 +179,8 @@
         :disable="locked"
       />
       <div class="text-caption q-mb-sm">
-        長いセリフで再生が始まるまでの待ちが短くなります（トグルを切り替えるとすぐ保存されます）。
-        参照音声を使うセリフは、透かしを入れるため生成後にまとめて再生します。ストリーミング中はクリック位置からの再生や口パクは使えず、再生し終えると通常の再生になります。
+        長いセリフで再生が始まるまでの待ち時間が短くなります（切り替え時にすぐ保存されます）。
+        参照音声を使うセリフは、電子透かしを入れるため生成後にまとめて再生します。ストリーミング中はクリック位置からの再生や口パクは使えず、再生終了後に通常の再生へ戻ります。
       </div>
       <QToggle
         v-model="blockwise"
@@ -175,7 +189,8 @@
         :disable="locked || !blockwiseAvailable"
       />
       <div class="text-caption q-mb-sm">
-        直前のセリフが同じ話者で生成済みなら、その音声の最後（最大10秒）を聞かせてから作るので、セリフの間や調子が自然につながります。連続再生や書き出しのように上から順に作ると、全体が続きになります。直前のセリフを作り直すと、続くセリフも作り直しになります（トグルを切り替えるとすぐ保存されます）。{{
+        直前のセリフが同じ話者で生成済みなら、その音声の末尾（最大 10
+        秒）を参照して生成するため、セリフの間や抑揚が自然につながります。連続再生や書き出しのように上から順に生成すると、全体が自然につながります。直前のセリフを再生成すると、後続のセリフも再生成されます（切り替え時にすぐ保存されます）。{{
           blockwiseNote
         }}
       </div>
@@ -187,7 +202,9 @@
         :disable="locked || !blockwiseAvailable || !blockwise"
       />
       <div class="text-caption q-mb-sm q-ml-md">
-        次のセリフが同じ話者なら、その文も一緒に読ませて作り、このセリフの話し終わりで切ります。続きがあると分かった話し方になるので、行末が毎回言い切りになりにくくなります。生成の時間は約2倍です。次のセリフの文を直すと、このセリフも作り直しになります（トグルを切り替えるとすぐ保存されます）。
+        次のセリフが同じ話者なら、その文も合わせて生成し、このセリフの話し終わりで切り出します。続きを意識した抑揚になるため、行末が毎回言い切りになりにくくなります。生成時間は約
+        2
+        倍になります。次のセリフの文を修正すると、このセリフも再生成されます（切り替え時にすぐ保存されます）。
       </div>
       <QToggle
         v-model="lowVram"
@@ -197,15 +214,15 @@
       />
       <div class="text-caption q-mb-sm">
         ゲームなどと一緒に使うとき向けです。長い音声は 6
-        秒ずつに分けて書き出し、テキストエンコーダは CPU
-        に置き、参照音声エンコーダ・続き生成用のモデルなどは使うときだけ GPU
-        に載せ、使っていない VRAM をすぐ返します。TensorRT では、30
-        秒使わないとエンジンも解放します（次の最初の1行だけ約1秒遅れます）。v4.1
-        Small 系・RTX 3060 では、生成を続けたときの VRAM が TensorRT で 4.4GB →
-        約1.4GB（解放後は約0.3GB）、CUDA で 5.2GB → 約1.6GB
-        になり、生成は1行あたり 0.05〜0.2 秒遅くなります。TensorRT では CUDA
-        Graph
-        も使いません。音声は変わらないか、聞き分けられない程度の差です。「設定を適用」でエンジンを読み込み直します。{{
+        秒ずつに分けてデコードし、テキストエンコーダは CPU
+        に配置、参照音声エンコーダや続き生成用モデルは使用時のみ GPU
+        に読み込み、不要になった VRAM をすぐ解放します。TensorRT では 30
+        秒使わないとエンジンも解放します（次の最初の 1 行だけ約 1
+        秒遅れます）。v4.1 Small 系・RTX 3060 では、連続生成時の VRAM が
+        TensorRT で 4.4 GB → 約 1.4 GB（解放後は約 0.3 GB）、CUDA で 5.2 GB → 約
+        1.6 GB になり、生成は 1 行あたり 0.05〜0.2 秒遅くなります。TensorRT では
+        CUDA Graph
+        も使用しません。音質への影響はほとんどありません。「設定を適用」でエンジンを読み込み直します。{{
           lowVramNote
         }}
       </div>
@@ -216,8 +233,8 @@
         type="number"
         :min="0"
         :max="1024"
-        label="生成済み音声を覚えておく量（MB・0〜1024）"
-        hint="再生・書き出しで同じセリフを作り直さないよう、メモリに持っておきます。超えると使っていない順に捨てます。0 で持ちません。変えるとすぐ保存されます。25MB で約4分ぶん。"
+        label="生成済み音声のキャッシュ上限（MB・0〜1024）"
+        hint="再生や書き出しで同じセリフを再生成しないようメモリに保持します。上限を超えると古いものから破棄します。0 でキャッシュを無効にします（変更時にすぐ保存されます。25 MB で約 4 分分）。"
         :disable="locked"
         class="q-mb-md"
         @change="saveAudioCacheMb"
@@ -264,13 +281,14 @@
       >
         <ComponentManager v-if="storageOpen" class="q-pa-sm" />
         <div v-if="!storageAvailable" class="text-caption q-pa-sm">
-          モデル・キャッシュの一覧は、{{ IRODORI_FEATURE_UNAVAILABLE_REASON }}
+          モデル・キャッシュの一覧は {{ IRODORI_FEATURE_UNAVAILABLE_REASON }}
         </div>
         <IrodoriStorageManager
           v-else-if="storageOpen"
           class="q-pa-sm"
           :endpoint
           :disable="locked"
+          excludeRustPlans
           @deleted="run(false)"
         />
       </QExpansionItem>
@@ -322,8 +340,7 @@
             TensorRTはモデルに対応したGPU用plan、RadeonはDirectML環境が必要です。
           </p>
           <p>
-            初回準備はエンジンフォルダの setup_venv.bat。配置手順は同梱の
-            IRODORI_EDITOR.md を参照してください。
+            初回セットアップは kataribe.exe（または setup.bat）から行います。
           </p>
         </div>
       </QExpansionItem>
@@ -369,6 +386,7 @@ import {
 } from "@/domain/irodori";
 import type {
   IrodoriModelInfo as ModelInfo,
+  IrodoriRustModelSummary,
   IrodoriSettings as Settings,
   IrodoriStatus as Status,
   IrodoriTokenSplitState,
@@ -421,7 +439,7 @@ const lowVram = computed<boolean>({
 });
 const lowVramNote = computed(() =>
   lowVram.value && !["trt", "cuda"].includes(settings.value?.backend ?? "")
-    ? "いまのエンジンは NVIDIA（TensorRT・CUDA）ではないので効きません。"
+    ? "現在選択中のバックエンドは NVIDIA（TensorRT・CUDA）ではないため適用されません。"
     : "",
 );
 watch(defaultSteps, (value) => {
@@ -528,7 +546,7 @@ function applyAudioCacheMb(value: number | undefined) {
 function saveAudioCacheMb() {
   const value = Number(audioCacheMb.value);
   if (!Number.isInteger(value) || value < 0 || value > 1024) {
-    error.value = "覚えておく量は0〜1024の整数で入力してください";
+    error.value = "キャッシュ上限は 0〜1024 の整数で入力してください";
     applyAudioCacheMb(settings.value?.audio_cache_mb);
     return;
   }
@@ -601,24 +619,31 @@ const tokenSplitThresholds: {
   label: string;
   value: IrodoriTokenSplitThreshold;
 }[] = [
-  { label: "-13（既定・よく出る語は分けない）", value: "-13" },
+  { label: "-13（既定・頻出語は分割しない）", value: "-13" },
   { label: "-12", value: "-12" },
   { label: "-11", value: "-11" },
-  { label: "-10（ほぼすべての長い語を分ける）", value: "-10" },
-  { label: "使わない（分けない）", value: "none" },
+  { label: "-10（ほぼすべての長い語を分割する）", value: "-10" },
+  { label: "使わない（分割しない）", value: "none" },
 ];
-// 読み込み中（または選択中）のモデルに語彙分割が効くか。
+// 読み込み中（または選択中）のモデルに語彙分割が適用されるか。
 const tokenSplitNote = computed(() => {
   const state = tokenSplit.value;
   if (!state) return "";
   if (tokenSplitThreshold.value === "none") return "";
   return state.applies
-    ? "いまのモデルに効きます（セリフごとの設定が「使う」のとき）。"
-    : "いまのモデルはトークナイザが違うため、当てません。";
+    ? "現在のモデルで有効です（セリフごとの語彙分割が「使う」のとき）。"
+    : "現在のモデルはトークナイザーが異なるため適用されません。";
 });
 const modelFolder = ref("");
 // 開いたときだけ一覧を取る（フォルダサイズの集計に数秒かかる）。
 const storageOpen = ref(false);
+const isRustEngine = computed(
+  () => irodoriBackendInfo.value.backend === "rust",
+);
+const modelSwitchAvailable = computed(
+  () => irodoriBackendInfo.value.features.model_switch,
+);
+const rustEngineModels = ref<IrodoriRustModelSummary[]>([]);
 const speakerTrainAvailable = computed(
   () => irodoriBackendInfo.value.features.speaker_train,
 );
@@ -752,9 +777,48 @@ const modelOptions = ref<ModelOption[]>([
     description:
       "RFモデル 500M・スタイル指示（絵文字・キャプション）なし / MIT",
     license: "MIT",
-    note: "約1GBをダウンロードします。トークナイザが llm-jp-3 で、v4 系（modernbert-ja）とは語句の割り方が違います。語彙分割は modernbert-ja の出現度で判定するため、このモデルには当てません。既存の話者ファイル（768次元）はそのまま使えます。",
+    note: "約 1 GB をダウンロードします。トークナイザーが llm-jp-3 で、v4 系（modernbert-ja）とは語句の分割方式が異なります。語彙分割は modernbert-ja の出現度で判定するため、このモデルには適用されません。既存の話者ファイル（768 次元）はそのまま使えます。",
   },
 ]);
+// Rust 版エンジンでは plan 作成済みのモデル一覧を優先表示し、未対応モデルの誤選択を防ぐ。
+const displayedModelOptions = computed<ModelOption[]>(() => {
+  if (!isRustEngine.value || rustEngineModels.value.length === 0) {
+    return modelOptions.value;
+  }
+  const items: ModelOption[] = rustEngineModels.value.map((m) => {
+    const value = m.sources[0] ?? m.id;
+    const preset = modelOptions.value.find(
+      (opt) => opt.value === value || m.sources.includes(opt.value),
+    );
+    const flags = [
+      m.precision.toUpperCase(),
+      m.blockwise ? "Blockwise" : undefined,
+    ]
+      .filter((x): x is string => x != undefined)
+      .join(" · ");
+    return {
+      label: preset?.label ?? m.label,
+      value,
+      group: "Rust 版で利用可能なモデル（plan 作成済み）",
+      description: preset?.description ?? flags,
+      license: preset?.license,
+      note: preset?.note,
+    };
+  });
+  const current = settings.value?.model;
+  if (current && !items.some((opt) => opt.value === current)) {
+    const preset = modelOptions.value.find((opt) => opt.value === current);
+    items.push(
+      preset ?? {
+        label: current,
+        value: current,
+        group: "選択中",
+        description: current,
+      },
+    );
+  }
+  return items;
+});
 // 量子化モデルは TensorRT に変換できないので、選んだときは CUDA（無ければ CPU）へ切り替える。
 watch(
   () => settings.value?.model,
@@ -872,6 +936,7 @@ async function run(save: boolean, refreshSpeakers = false) {
     irodoriStreamPlayback.value = result.settings.stream_playback === true;
     applyAudioCacheMb(result.settings.audio_cache_mb);
     addLocalModels(result.models);
+    rustEngineModels.value = result.engineModels ?? [];
     ensureModelOption(result.settings.model);
     progress.value = result.progress;
     modelInfo.value = result.modelInfo ?? modelInfo.value;

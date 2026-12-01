@@ -137,9 +137,9 @@ export const irodoriBackendInfo = ref<IrodoriBackendInfo>({
   features: { ...IRODORI_ALL_FEATURES },
 });
 
-/** Rust 版で使えない機能に付ける理由。 */
+/** Rust 版で使えない機能に表示する案内。 */
 export const IRODORI_FEATURE_UNAVAILABLE_REASON =
-  "Rust 版エンジンでは使えません。設定で Python 版に切り替えてください";
+  "Rust 版エンジンでは利用できません。Python 版に切り替えてください。";
 
 /** 生成済み音声をメモリに持っておく量の既定（MB）。エンジンの DEFAULT_AUDIO_CACHE_MB と同じ。 */
 export const IRODORI_DEFAULT_AUDIO_CACHE_MB = 25;
@@ -256,12 +256,27 @@ export type IrodoriProgress = {
   stage: string;
 };
 
+/** Rust 版エンジンが plan を持つモデルの概要（GET /irodori/settings の engineModels）。 */
+export type IrodoriRustModelSummary = {
+  id: string;
+  label: string;
+  sources: string[];
+  precision: string;
+  quantization?: string | null;
+  blockwise: boolean;
+  prefixSeconds?: number;
+  flowParameterization?: string;
+  planFolder?: string;
+};
+
 /** GET /irodori/settings の応答。 */
 export type IrodoriStatus = {
   settings: IrodoriSettings;
   loaded: boolean;
   /** models フォルダ内のローカルモデル（フォルダからの相対パス） */
   models?: string[];
+  /** Rust 版エンジンが読み込み可能な plan 済みモデル一覧 */
+  engineModels?: IrodoriRustModelSummary[];
   modelFolder: string;
   speakerFolder: string;
   availableBackends: Record<string, boolean>;

@@ -195,8 +195,10 @@ if args.stage == "codec_encoder":
         torch.onnx.export(enc32, (example,), str(args.out / "codec_encoder.onnx"), input_names=["wav"],
                           output_names=["latent"], opset_version=18, dynamo=False, do_constant_folding=True,
                           dynamic_axes={"wav": {2: "n"}, "latent": {1: "t"}})
-    (args.out / "codec_encoder.json").write_text(
-        json.dumps({"input_rate": 44100, "hop": hop, "filters": ["high_shelf", "high_pass"]}), encoding="utf-8")
+    meta_out = {"input_rate": 44100, "hop": hop, "filters": ["high_shelf", "high_pass"]}
+    if args.plan_format:
+        meta_out["plan_format"] = int(args.plan_format)
+    (args.out / "codec_encoder.json").write_text(json.dumps(meta_out), encoding="utf-8")
     sys.exit(0)
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -247,10 +249,13 @@ if args.stage == "watermark":
         torch.onnx.export(core, (carrier, msg), str(args.out / "watermark.onnx"), input_names=["carrier", "msg"],
                           output_names=["reconst"], opset_version=18, dynamo=False, do_constant_folding=True,
                           dynamic_axes={"carrier": {3: "t"}, "msg": {3: "t"}, "reconst": {3: "t"}})
-    (args.out / "watermark.json").write_text(json.dumps({
+    wm_meta = {
         "sr": int(m.sr), "n_fft": int(cfg.N_FFT), "hop": int(cfg.HOP_LENGTH), "average_energy": float(m.average_energy_VCTK),
         "message_dim": int(m.message_dim), "message_len": int(m.message_len), "payload": list(IRODORI_WATERMARK_PAYLOAD),
-    }), encoding="utf-8")
+    }
+    if args.plan_format:
+        wm_meta["plan_format"] = int(args.plan_format)
+    (args.out / "watermark.json").write_text(json.dumps(wm_meta), encoding="utf-8")
     sys.exit(0)
 
 # ---------------------------------------------------------------------------------------------------------------
