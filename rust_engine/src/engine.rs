@@ -50,16 +50,30 @@ pub struct Dit {
     last_pointer: (u64, usize),
     last_v: (u64, usize),
     /// CUDA graphs of whole plan calls, keyed by every binding (shapes and addresses): a call whose
-    /// bindings equal the previous call's is captured once and then replayed, which skips TensorRT's
-    /// per-call kernel launches (about 0.7-1 ms of CPU per call; the GPU waited on them for short lines).
+    /// bindings have been seen before is captured once (when `allow_capture` is true) and then replayed,
+    /// skipping TensorRT's per-call kernel launches and host setup FFI.
     /// KATARIBE_CUDA_GRAPH=0 turns it off.
-    graphs: Vec<(Vec<u64>, Graph)>,
-    last_sig: Vec<u64>,
+    graphs: Vec<(u64, Vec<u64>, Graph)>,
+    next_graph_id: u64,
+    seen_sigs: Vec<Vec<u64>>,
     use_graphs: bool,
     pub graph_launches: usize,
 }
 
-const MAX_GRAPHS: usize = 4;
+const MAX_GRAPHS: usize = 8;
+
+/// Metadata for replaying a captured CUDA graph directly without repeating TensorRT shape/address FFI.
+#[derive(Clone, Copy)]
+struct GraphFastPath {
+    graph_id: u64,
+    staged_t_ptr: u64,
+    t_bytes: usize,
+    v_ptr: u64,
+    v_bytes: usize,
+    pointer_ptr: u64,
+    pointer_len: usize,
+    scratch_ptr: u64,
+}
 
 /// A captured plan call. The pipeline (and so its graphs) sits behind the server's engine mutex: it is
 /// used by one thread at a time, which is all a CUDA graph needs (cudarc binds the context on launch).
@@ -72,35 +86,46 @@ impl Dit {
     }
 
     pub fn from_engine(engine: Model) -> Self {
-        // CUDA graphs replay TensorRT plan calls; ONNX Runtime sessions always run normally
+        // With the async GPU loop (`sample_gpu`), host enqueue (~0.8 ms) is already hidden behind GPU execution,
+        // whereas capturing a fresh CUDA graph per distinct (t_len, lt) adds 5-18 ms of WDDM stall on step 1.
+        // Keep CUDA graph capture opt-in via KATARIBE_CUDA_GRAPH=1.
         let use_graphs = matches!(engine, Model::Trt(_))
-            && std::env::var("KATARIBE_CUDA_GRAPH").map(|v| v != "0").unwrap_or(true);
+            && std::env::var("KATARIBE_CUDA_GRAPH").map(|v| v == "1").unwrap_or(false);
         Dit { engine, pool: Pool::default(), calls: 0, gpu_ms: 0.0, last_pointer: (0, 0), last_v: (0, 0),
-              graphs: Vec::new(), last_sig: Vec::new(), use_graphs, graph_launches: 0 }
+              graphs: Vec::new(), next_graph_id: 1, seen_sigs: Vec::new(), use_graphs, graph_launches: 0 }
     }
 
     /// Forget the captured graphs (they point into buffers that are about to be freed).
     pub fn drop_graphs(&mut self) {
         self.graphs.clear();
-        self.last_sig.clear();
+        self.seen_sigs.clear();
     }
 
     /// Enqueue the TensorRT plan with the current bindings: replay a graph captured for exactly these bindings,
-    /// capture one when the previous call had the same bindings (TensorRT wants one normal enqueue after a
-    /// shape change before capturing), or enqueue normally.
-    fn enqueue(&mut self, gpu: &Gpu, sig: Vec<u64>) -> Result<()> {
+    /// capture one when these bindings were already seen (TensorRT wants one normal enqueue after a
+    /// shape change before capturing) and `allow_capture` is true, or enqueue normally.
+    /// Returns the graph id when a CUDA graph was launched (for fast-path replay on subsequent steps).
+    fn enqueue(&mut self, gpu: &Gpu, sig: Vec<u64>, allow_capture: bool) -> Result<Option<u64>> {
         let Model::Trt(engine) = &self.engine else { bail!("enqueue needs a TensorRT plan") };
         if !self.use_graphs {
-            return engine.enqueue(gpu.raw_stream());
+            engine.enqueue(gpu.raw_stream())?;
+            return Ok(None);
         }
-        if let Some(i) = self.graphs.iter().position(|(s, _)| *s == sig) {
-            self.graphs[i].1.0.launch()?;
+        if let Some((id, _, g)) = self.graphs.iter().find(|(_, s, _)| *s == sig) {
+            g.0.launch()?;
             self.graph_launches += 1;
-            return Ok(());
+            return Ok(Some(*id));
         }
-        if self.last_sig != sig {
-            self.last_sig = sig;
-            return engine.enqueue(gpu.raw_stream());
+        let seen = self.seen_sigs.iter().any(|s| *s == sig);
+        if !seen || !allow_capture {
+            if !seen {
+                if self.seen_sigs.len() >= MAX_GRAPHS {
+                    self.seen_sigs.remove(0);
+                }
+                self.seen_sigs.push(sig);
+            }
+            engine.enqueue(gpu.raw_stream())?;
+            return Ok(None);
         }
         use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
         let stream = &gpu.cuda().stream;
@@ -111,19 +136,46 @@ impl Dit {
             (Ok(()), Ok(Some(g))) => {
                 g.launch()?;
                 self.graph_launches += 1;
+                let id = self.next_graph_id;
+                self.next_graph_id += 1;
                 if self.graphs.len() >= MAX_GRAPHS {
                     self.graphs.remove(0);
                 }
-                self.graphs.push((sig, Graph(g)));
-                Ok(())
+                self.graphs.push((id, sig, Graph(g)));
+                Ok(Some(id))
             }
             (q, g) => {
                 // this plan cannot be captured: run it normally from now on
                 eprintln!("[kataribe] CUDA graph capture failed ({:?} / {:?}); plain enqueue from now on", q.err(), g.err());
                 self.use_graphs = false;
-                engine.enqueue(gpu.raw_stream())
+                engine.enqueue(gpu.raw_stream())?;
+                Ok(None)
             }
         }
+    }
+
+    /// Fast-path replay for a step whose shapes and bindings are unchanged from the captured graph:
+    /// updates only the staged adaLN buffer and launches the graph directly (zero TensorRT FFI calls).
+    fn replay_fast(&mut self, gpu: &Gpu, fp: &GraphFastPath, mod_ptr: u64, scratch: &Pool) -> Result<Option<(u64, usize)>> {
+        if !self.use_graphs
+            || scratch.peek_ptr(gpu, "shared") != Some(fp.scratch_ptr)
+            || self.pool.peek_ptr(gpu, "t") != Some(fp.staged_t_ptr)
+            || self.pool.peek_ptr(gpu, "v") != Some(fp.v_ptr)
+            || (fp.pointer_ptr != 0 && self.pool.peek_ptr(gpu, "pointer") != Some(fp.pointer_ptr))
+        {
+            return Ok(None);
+        }
+        let Some((_, _, g)) = self.graphs.iter().find(|(id, _, _)| *id == fp.graph_id) else {
+            return Ok(None);
+        };
+        gpu.dtod(fp.staged_t_ptr, mod_ptr, fp.t_bytes)?;
+        g.0.launch()?;
+        self.graph_launches += 1;
+        self.last_v = (fp.v_ptr, fp.v_bytes);
+        if fp.pointer_ptr != 0 {
+            self.last_pointer = (fp.pointer_ptr, fp.pointer_len);
+        }
+        Ok(Some((fp.v_ptr, fp.v_bytes)))
     }
 
     pub fn max_batch(&self) -> usize {
@@ -185,17 +237,24 @@ impl Dit {
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_trt(&mut self, gpu: &Gpu, xp: u64, t_len: usize, mod_ptr: u64, stat: &DitStatic,
                        scratch: &mut Pool, ms: Vec<i64>) -> Result<(u64, usize)> {
+        let (vp, vbytes, _) = self.enqueue_trt_ext(gpu, xp, t_len, mod_ptr, stat, scratch, &ms, true)?;
+        Ok((vp, vbytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_trt_ext(&mut self, gpu: &Gpu, xp: u64, t_len: usize, mod_ptr: u64, stat: &DitStatic,
+                       scratch: &mut Pool, ms: &[i64], allow_capture: bool) -> Result<(u64, usize, Option<GraphFastPath>)> {
         let b = stat.batch;
         let Model::Trt(e) = &self.engine else { unreachable!() };
         e.set_input_shape("x", &[b as i64, t_len as i64, LATENT_DIM as i64])?;
-        e.set_input_shape("t", &ms)?;
+        e.set_input_shape("t", ms)?;
         // signature of every binding: a graph is replayed only for exactly the same shapes and addresses
         let mut sig: Vec<u64> = vec![b as u64, t_len as u64];
+        let t_bytes = ms.iter().product::<i64>() as usize * 2;
         let mod_ptr = if self.use_graphs {
             // a graph bakes in addresses: copy this step's adaLN rows into one fixed buffer
-            let bytes = ms.iter().product::<i64>() as usize * 2;
-            let staged = self.pool.ptr(gpu, "t", bytes)?;
-            gpu.dtod(staged, mod_ptr, bytes)?;
+            let staged = self.pool.ptr(gpu, "t", t_bytes)?;
+            gpu.dtod(staged, mod_ptr, t_bytes)?;
             staged
         } else {
             mod_ptr
@@ -224,6 +283,7 @@ impl Dit {
         e.set_address("v", vp)?;
         sig.extend([xp, vp]);
         self.last_v = (vp, vbytes);
+        let mut pointer_info = (0u64, 0usize);
         if e.has("pointer") {
             let pshape = e.shape("pointer")?;
             let pbytes = pshape.iter().product::<i64>().max(1) as usize * 4;
@@ -231,10 +291,22 @@ impl Dit {
             let Model::Trt(e) = &self.engine else { unreachable!() };
             e.set_address("pointer", pp)?;
             sig.push(pp);
-            self.last_pointer = (pp, pshape.iter().product::<i64>().max(0) as usize);
+            let plen = pshape.iter().product::<i64>().max(0) as usize;
+            self.last_pointer = (pp, plen);
+            pointer_info = (pp, plen);
         }
-        self.enqueue(gpu, sig)?;
-        Ok((vp, vbytes))
+        let graph_id = self.enqueue(gpu, sig, allow_capture)?;
+        let fast = graph_id.map(|id| GraphFastPath {
+            graph_id: id,
+            staged_t_ptr: mod_ptr,
+            t_bytes,
+            v_ptr: vp,
+            v_bytes: vbytes,
+            pointer_ptr: pointer_info.0,
+            pointer_len: pointer_info.1,
+            scratch_ptr: sp,
+        });
+        Ok((vp, vbytes, fast))
     }
 
     pub fn is_trt(&self) -> bool {
@@ -321,9 +393,12 @@ impl Codec {
 
     /// Like `decode`, without the finite check (the caller checks the part it keeps).
     fn decode_unchecked(&mut self, gpu: &Gpu, latent: &[f32], frames: usize, scratch: &mut Pool) -> Result<Vec<f32>> {
-        let half: Vec<u16> = latent.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
-        let lb = self.pool.get(gpu, "latent", half.len() * 2)?;
-        gpu.write(lb, as_bytes(&half))?;
+        use half::slice::HalfFloatSliceExt;
+        let mut half_f16 = vec![f16::ZERO; latent.len()];
+        half_f16.convert_from_f32_slice(latent);
+        let half_bytes = unsafe { std::slice::from_raw_parts(half_f16.as_ptr() as *const u8, half_f16.len() * 2) };
+        let lb = self.pool.get(gpu, "latent", half_bytes.len())?;
+        gpu.write(lb, half_bytes)?;
         let lp = lb.ptr(gpu);
         let outs = self.engine.run(gpu, &[("latent", vec![1, frames as i64, LATENT_DIM as i64], lp)], &mut self.pool, "",
                                    scratch)?;
@@ -331,7 +406,6 @@ impl Codec {
         let abytes = ashape.iter().product::<i64>() as usize * 2;
         let out: Vec<u16> = from_bytes(&gpu.read_raw(*ap, abytes)?);
         let mut audio = vec![0f32; out.len()];
-        use half::slice::HalfFloatSliceExt;
         let h: &[f16] = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f16, out.len()) };
         h.convert_to_f32_slice(&mut audio); // F16C when the CPU has it; exact either way
         Ok(audio)
@@ -401,6 +475,22 @@ impl SegmentDecoder {
             bail!("codec produced non-finite samples (Python falls back to the PyTorch codec here)");
         }
         Ok(audio)
+    }
+
+    /// Direct slice of the full decode for silence measurement (avoids redundant 20-frame edge re-decode).
+    pub fn slice_full(&self, a: usize, b: usize) -> &[f32] {
+        &self.full[a * self.hop..b * self.hop]
+    }
+
+    /// Consuming version of `segment`: moves `self.full` without cloning when the whole line is kept.
+    pub fn into_segment(self, gpu: &Gpu, codec: &mut Codec, a: usize, b: usize, scratch: &mut Pool) -> Result<Vec<f32>> {
+        if (a, b) == (0, self.total) {
+            if self.full.iter().any(|v| !v.is_finite()) {
+                bail!("codec produced non-finite samples (Python falls back to the PyTorch codec here)");
+            }
+            return Ok(self.full);
+        }
+        self.segment(gpu, codec, a, b, scratch)
     }
 
     pub fn total(&self) -> usize {
@@ -580,12 +670,26 @@ fn sample_gpu(
         stats.plan_ms = stats.total_ms; // the plan calls are not timed one by one any more
         stats.host_ms = 0.0;
     };
+    let cfg_steps: Vec<bool> = (0..steps)
+        .map(|i| {
+            let t = t_schedule[i] as f64;
+            !cfg.scales.is_empty() && cfg.cfg_min_t <= t && t <= cfg.cfg_max_t
+        })
+        .collect();
+    let t_shape_1 = dit.t_shape(1)?;
+    let t_shapes_cfg: Vec<Vec<i64>> = cfg_slices.iter().map(|s| dit.t_shape(s.batch)).collect::<Result<_>>()?;
+    let mut fast_cfg: Vec<Option<GraphFastPath>> = vec![None; cfg_slices.len()];
+    let mut fast_cond: Option<GraphFastPath> = None;
+    let multi_slice = cfg_slices.len() > 1;
     for i in 0..steps {
         let t = t_schedule[i];
         let dt = bf(to_bf(t_schedule[i + 1] - t));
-        let use_cfg = !cfg.scales.is_empty() && cfg.cfg_min_t <= t as f64 && t as f64 <= cfg.cfg_max_t;
+        let use_cfg = cfg_steps[i];
+        // Only capture a CUDA graph when at least one later step will reuse the same mode
+        let allow_capture = cfg_steps[i + 1..].iter().any(|&c| c == use_cfg);
         let (v, scales): (u64, &[f32]) = if use_cfg {
             let mut row = 0usize;
+            let mut single_vp = 0u64;
             for (si, piece) in cfg_slices.iter().enumerate() {
                 let b = piece.batch;
                 let input = if b == 1 {
@@ -597,8 +701,26 @@ fn sample_gpu(
                     }
                     p
                 };
-                let (vp, vbytes) = dit.enqueue_trt(gpu, input, t_len, mod_ptr(i, b), piece, scratch, dit.t_shape(b)?)?;
-                gpu.dtod(vall + (row * n * 2) as u64, vp, vbytes.min(b * n * 2))?;
+                let (vp, vbytes) = if let Some(fp) = fast_cfg[si] {
+                    if let Some(res) = dit.replay_fast(gpu, &fp, mod_ptr(i, b), scratch)? {
+                        res
+                    } else {
+                        let (vp, vbytes, next_fp) = dit.enqueue_trt_ext(gpu, input, t_len, mod_ptr(i, b), piece, scratch,
+                                                                        &t_shapes_cfg[si], allow_capture)?;
+                        fast_cfg[si] = next_fp;
+                        (vp, vbytes)
+                    }
+                } else {
+                    let (vp, vbytes, next_fp) = dit.enqueue_trt_ext(gpu, input, t_len, mod_ptr(i, b), piece, scratch,
+                                                                    &t_shapes_cfg[si], allow_capture)?;
+                    fast_cfg[si] = next_fp;
+                    (vp, vbytes)
+                };
+                if multi_slice {
+                    gpu.dtod(vall + (row * n * 2) as u64, vp, vbytes.min(b * n * 2))?;
+                } else {
+                    single_vp = vp;
+                }
                 row += b;
                 dit.calls += 1;
                 if si == 0 {
@@ -610,9 +732,23 @@ fn sample_gpu(
                 }
             }
             stats.calls.push(cfg.scales.len() + 1);
-            (vall, &cfg.scales)
+            (if multi_slice { vall } else { single_vp }, &cfg.scales)
         } else {
-            let (vp, _) = dit.enqueue_trt(gpu, xp, t_len, mod_ptr(i, 1), cond_static, scratch, dit.t_shape(1)?)?;
+            let (vp, _) = if let Some(fp) = fast_cond {
+                if let Some(res) = dit.replay_fast(gpu, &fp, mod_ptr(i, 1), scratch)? {
+                    res
+                } else {
+                    let (vp, vbytes, next_fp) = dit.enqueue_trt_ext(gpu, xp, t_len, mod_ptr(i, 1), cond_static, scratch,
+                                                                    &t_shape_1, allow_capture)?;
+                    fast_cond = next_fp;
+                    (vp, vbytes)
+                }
+            } else {
+                let (vp, vbytes, next_fp) = dit.enqueue_trt_ext(gpu, xp, t_len, mod_ptr(i, 1), cond_static, scratch,
+                                                                &t_shape_1, allow_capture)?;
+                fast_cond = next_fp;
+                (vp, vbytes)
+            };
             dit.calls += 1;
             stats.calls.push(1);
             if let Ctl::Stop = on_call(i, dit, gpu)? {
@@ -652,17 +788,16 @@ pub fn find_flattening_point(latent: &[u16], t_len: usize, window: usize, std_th
     let d = LATENT_DIM;
     let std_thr = bf(to_bf(std_thr)); // the python float is compared in the latent dtype
     let mean_thr = bf(to_bf(mean_thr));
+    let fvals: Vec<f32> = latent[..t_len * d].iter().map(|&v| bf(v)).collect();
+    let n = (window * d) as f32;
     for i in 0..t_len {
-        let mut vals = Vec::with_capacity(window * d);
-        for k in 0..window {
-            let r = i + k;
-            for c in 0..d {
-                vals.push(if r < t_len { bf(latent[r * d + c]) } else { 0.0 });
-            }
-        }
-        let n = vals.len() as f32;
-        let mean = vals.iter().sum::<f32>() / n;
-        let std = (vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n).sqrt();
+        let valid_rows = window.min(t_len - i);
+        let slice = &fvals[i * d..(i + valid_rows) * d];
+        let mean = slice.iter().sum::<f32>() / n;
+        let pad_zeros = (window - valid_rows) * d;
+        let var_sum: f32 = slice.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>()
+            + (pad_zeros as f32) * (mean * mean);
+        let std = (var_sum / n).sqrt();
         if bf(to_bf(std)) < std_thr && bf(to_bf(mean)).abs() < mean_thr {
             return i;
         }
@@ -806,7 +941,7 @@ pub fn post_process_segments(gpu: &Gpu, codec: &mut Codec, z: &[u16], latent_ste
         let head = if total.min(edge) == 0 {
             0.0
         } else {
-            leading_silence_seconds(&seg.segment(gpu, codec, 0, total.min(edge), scratch)?, rate)
+            leading_silence_seconds(seg.slice_full(0, total.min(edge)), rate)
         };
         let tail_before = tail_before.max(0.0);
         let mut g = (tail_before + head) * scale.clamp(0.0, 1.0);
@@ -819,7 +954,7 @@ pub fn post_process_segments(gpu: &Gpu, codec: &mut Codec, z: &[u16], latent_ste
     if let Some(max) = tail_silence_max {
         if total - head_cut > 1 {
             let frames = (total - head_cut).min(edge);
-            let audio = seg.segment(gpu, codec, total - frames, total, scratch)?;
+            let audio = seg.slice_full(total - frames, total);
             let flipped: Vec<f32> = audio.iter().rev().cloned().collect();
             let tail = leading_silence_seconds(&flipped, rate);
             let keep = max.max(0.05);
@@ -833,7 +968,7 @@ pub fn post_process_segments(gpu: &Gpu, codec: &mut Codec, z: &[u16], latent_ste
         target = (z.len() / d) * hop;
     }
     let frames = z.len() / d;
-    let mut audio = seg.segment(gpu, codec, head_cut, total - tail_cut, scratch)?;
+    let mut audio = seg.into_segment(gpu, codec, head_cut, total - tail_cut, scratch)?;
     let mut max_samples = target;
     let flat = find_flattening_point(&z, frames, 20, 0.05, 0.1);
     if flat * hop > 0 {

@@ -189,23 +189,30 @@ pub fn vram_info() -> Option<(usize, usize)> {
 
 /// Watches whole-GPU use on a thread while a line is generated, to report its peak.
 pub struct VramSampler {
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     peak: Arc<std::sync::atomic::AtomicUsize>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl VramSampler {
     pub fn start() -> Self {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let stop = Arc::new(AtomicBool::new(false));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let peak = Arc::new(AtomicUsize::new(vram_info().map(|v| v.0).unwrap_or(0)));
         let (s, p) = (stop.clone(), peak.clone());
         let handle = std::thread::spawn(move || {
-            while !s.load(Ordering::Relaxed) {
+            let (lock, cvar) = &*s;
+            let mut stopped = lock.lock().unwrap();
+            while !*stopped {
+                drop(stopped);
                 if let Some((used, _)) = vram_info() {
                     p.fetch_max(used, Ordering::Relaxed);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                stopped = lock.lock().unwrap();
+                if *stopped {
+                    break;
+                }
+                (stopped, _) = cvar.wait_timeout(stopped, std::time::Duration::from_millis(10)).unwrap();
             }
         });
         VramSampler { stop, peak, handle: Some(handle) }
@@ -214,7 +221,11 @@ impl VramSampler {
     /// Stop sampling; the highest whole-GPU use seen (bytes).
     pub fn finish(mut self) -> usize {
         use std::sync::atomic::Ordering;
-        self.stop.store(true, Ordering::Relaxed);
+        {
+            let (lock, cvar) = &*self.stop;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -291,6 +302,10 @@ impl Pool {
 
     pub fn ptr(&mut self, gpu: &Gpu, name: &str, bytes: usize) -> Result<u64> {
         Ok(self.get(gpu, name, bytes)?.ptr(gpu))
+    }
+
+    pub fn peek_ptr(&self, gpu: &Gpu, name: &str) -> Option<u64> {
+        self.bufs.get(name).map(|b| b.ptr(gpu))
     }
 
     pub fn bytes(&self) -> usize {
