@@ -86,7 +86,13 @@ pub fn run(dir: &Path, dit_path: &Path, codec_path: &Path, repeat: usize) -> Res
         if meta["cfg_scale_speaker"].as_f64().unwrap() > 0.0 && enc_speaker { scales.push(meta["cfg_scale_speaker"].as_f64().unwrap() as f32); }
         if meta["cfg_scale_caption"].as_f64().unwrap() > 0.0 && enc_caption { scales.push(meta["cfg_scale_caption"].as_f64().unwrap() as f32); }
         assert_eq!(scales.len() + 1, cfg_b, "CFG branches do not match the capture");
-        let cfg = CfgSetup { scales, cfg_min_t: meta["cfg_min_t"].as_f64().unwrap(), cfg_max_t: meta["cfg_max_t"].as_f64().unwrap() };
+        let cfg = CfgSetup {
+            scales,
+            cfg_min_t: meta["cfg_min_t"].as_f64().unwrap(),
+            cfg_max_t: meta["cfg_max_t"].as_f64().unwrap(),
+            cfg_zero_star: meta.get("use_cfg_zero_star").and_then(|v| v.as_bool()).unwrap_or(false),
+            cfg_zero_init_steps: meta.get("cfg_zero_init_steps").and_then(|v| v.as_u64()).unwrap_or(1) as usize,
+        };
 
         let mut keep = Vec::new();
         let cfg_static = load_static(&gpu, &cap, cfg_b, &mut keep)?;

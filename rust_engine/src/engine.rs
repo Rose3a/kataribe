@@ -523,11 +523,52 @@ pub struct DecodeMode<'a> {
     pub chunk_frames: Option<usize>,
 }
 
+pub const CFG_ZERO_INIT_MAX_DT: f32 = 0.05;
+
+/// Number of leading Zero-Init steps to skip (matches Python rf.cfg_zero_skip_steps).
+/// Only skips initial steps whose width `t[i] - t[i + 1]` is below `CFG_ZERO_INIT_MAX_DT`
+/// and keeps at least one active step, so linear or very-low-step (<= 4) schedules fall back
+/// safely to s* scaling alone.
+pub fn cfg_zero_skip_steps(t_schedule: &[f32], cfg_zero_star: bool, init_steps: usize) -> usize {
+    if !cfg_zero_star || init_steps == 0 || t_schedule.len() < 2 {
+        return 0;
+    }
+    let steps = t_schedule.len() - 1;
+    if steps <= init_steps {
+        return 0;
+    }
+    let mut skip = 0;
+    for i in 0..init_steps {
+        if t_schedule[i] - t_schedule[i + 1] < CFG_ZERO_INIT_MAX_DT {
+            skip += 1;
+        } else {
+            break;
+        }
+    }
+    skip
+}
+
+/// Optimal CFG-Zero* projection scale s* = bf16(dot(v_cond, v_uncond) / max(||v_uncond||^2, 1e-8)).
+pub fn cfg_zero_scale(c0: &[u16], ck: &[u16]) -> f32 {
+    let mut dot = 0.0f32;
+    let mut den = 0.0f32;
+    for (&a, &b) in c0.iter().zip(ck.iter()) {
+        let fa = bf(a);
+        let fb = bf(b);
+        dot += fa * fb;
+        den += fb * fb;
+    }
+    bf(to_bf(dot / den.max(1e-8)))
+}
+
 pub struct CfgSetup {
     /// Guidance scale per unconditional branch, in plan batch order after the cond row.
     pub scales: Vec<f32>,
     pub cfg_min_t: f64,
     pub cfg_max_t: f64,
+    /// CFG-Zero*: optimal s* projection scaling and Zero-Init step skip.
+    pub cfg_zero_star: bool,
+    pub cfg_zero_init_steps: usize,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -577,7 +618,8 @@ pub fn sample(
         stats.plan_ms = dit.gpu_ms - plan_before;
         stats.host_ms = stats.total_ms - stats.plan_ms;
     };
-    for i in 0..steps {
+    let skip = cfg_zero_skip_steps(t_schedule, cfg.cfg_zero_star, cfg.cfg_zero_init_steps);
+    for i in skip..steps {
         let t = t_schedule[i];
         // t_next - t is a 0-dim f32 CUDA tensor; torch casts it to the common dtype (bf16)
         // before multiplying with the bf16 velocity, so round it first.
@@ -606,10 +648,20 @@ pub fn sample(
             let mut v = c0.to_vec();
             for (k, &s) in cfg.scales.iter().enumerate() {
                 let ck = &out[(k + 1) * n..(k + 2) * n];
-                for j in 0..n {
-                    let d = to_bf(bf(c0[j]) - bf(ck[j]));
-                    let m = to_bf(s * bf(d));
-                    v[j] = to_bf(bf(v[j]) + bf(m));
+                if cfg.cfg_zero_star {
+                    let s_star = cfg_zero_scale(c0, ck);
+                    for j in 0..n {
+                        let su = to_bf(s_star * bf(ck[j]));
+                        let d = to_bf(bf(c0[j]) - bf(su));
+                        let m = to_bf(s * bf(d));
+                        v[j] = to_bf(bf(v[j]) + bf(m));
+                    }
+                } else {
+                    for j in 0..n {
+                        let d = to_bf(bf(c0[j]) - bf(ck[j]));
+                        let m = to_bf(s * bf(d));
+                        v[j] = to_bf(bf(v[j]) + bf(m));
+                    }
                 }
             }
             stats.calls.push(cfg.scales.len() + 1);
@@ -659,6 +711,7 @@ fn sample_gpu(
     let xp = dit.pool.ptr(gpu, "g.x", n * 2)?;
     gpu.write_raw(xp, as_bytes(x_init))?;
     let vall = dit.pool.ptr(gpu, "g.vall", rows.max(1) * n * 2)?;
+    let z_scales = dit.pool.ptr(gpu, "g.czs", 16)?;
     let mut xin: Vec<(usize, u64)> = Vec::new();
     for b in cfg_slices.iter().map(|s| s.batch).filter(|&b| b > 1) {
         if !xin.iter().any(|(k, _)| *k == b) {
@@ -681,7 +734,8 @@ fn sample_gpu(
     let mut fast_cfg: Vec<Option<GraphFastPath>> = vec![None; cfg_slices.len()];
     let mut fast_cond: Option<GraphFastPath> = None;
     let multi_slice = cfg_slices.len() > 1;
-    for i in 0..steps {
+    let skip = cfg_zero_skip_steps(t_schedule, cfg.cfg_zero_star, cfg.cfg_zero_init_steps);
+    for i in skip..steps {
         let t = t_schedule[i];
         let dt = bf(to_bf(t_schedule[i + 1] - t));
         let use_cfg = cfg_steps[i];
@@ -757,7 +811,11 @@ fn sample_gpu(
             }
             (vp, &[])
         };
-        gpu.euler_cfg(xp, v, n, scales, dt)?;
+        if cfg.cfg_zero_star && !scales.is_empty() {
+            gpu.euler_cfg_zero(xp, v, n, scales, z_scales, dt)?;
+        } else {
+            gpu.euler_cfg(xp, v, n, scales, dt)?;
+        }
     }
     let x: Vec<u16> = from_bytes(&gpu.read_raw(xp, n * 2)?);
     finish(&mut stats);
@@ -989,4 +1047,32 @@ pub fn write_wav(path: &Path, audio: &[f32], rate: usize) -> Result<()> {
     }
     w.finalize()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod cfg_zero_tests {
+    use super::*;
+    use crate::pipeline::t_schedule;
+
+    #[test]
+    fn skip_steps_matches_python_guard() {
+        assert_eq!(cfg_zero_skip_steps(&t_schedule(16, -1.0), true, 1), 1);
+        assert_eq!(cfg_zero_skip_steps(&t_schedule(8, -1.0), true, 1), 1);
+        assert_eq!(cfg_zero_skip_steps(&t_schedule(6, -1.0), true, 1), 1);
+        assert_eq!(cfg_zero_skip_steps(&t_schedule(5, -1.0), true, 1), 1);
+        assert_eq!(cfg_zero_skip_steps(&t_schedule(4, -1.0), true, 1), 0);
+        assert_eq!(cfg_zero_skip_steps(&t_schedule(8, 0.0), true, 1), 0);
+        assert_eq!(cfg_zero_skip_steps(&t_schedule(16, -1.0), false, 1), 0);
+        assert_eq!(cfg_zero_skip_steps(&t_schedule(16, -1.0), true, 0), 0);
+        assert_eq!(cfg_zero_skip_steps(&t_schedule(1, -1.0), true, 1), 0);
+    }
+
+    #[test]
+    fn scale_projects_uncond_onto_cond() {
+        let c0: Vec<u16> = [2.0f32, 4.0, -6.0, 8.0].iter().map(|&v| to_bf(v)).collect();
+        let ck: Vec<u16> = [1.0f32, 2.0, -3.0, 4.0].iter().map(|&v| to_bf(v)).collect();
+        assert!((cfg_zero_scale(&c0, &ck) - 2.0).abs() < 1e-3);
+        let zeros = vec![to_bf(0.0); 4];
+        assert_eq!(cfg_zero_scale(&c0, &zeros), 0.0);
+    }
 }

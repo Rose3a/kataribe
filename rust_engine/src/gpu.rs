@@ -12,8 +12,10 @@ use std::sync::Arc;
 pub struct Cuda {
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
-    /// kernels/euler.cu: the Euler + CFG step and the bf16 strength scaling (PTX embedded at build time)
+    /// kernels/euler.cu: the Euler + CFG step and the bf16 strength scaling (Ptx embedded at build time)
     euler: CudaFunction,
+    cfg_zero_scales: CudaFunction,
+    euler_zero: CudaFunction,
     scale: CudaFunction,
 }
 
@@ -28,8 +30,11 @@ impl Gpu {
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream()?;
         let module = ctx.load_module(Ptx::from_src(include_str!("../kernels/euler.ptx")))?;
-        let (euler, scale) = (module.load_function("euler_cfg")?, module.load_function("scale_bf16")?);
-        Ok(Gpu { cuda: Some(Cuda { ctx, stream, euler, scale }) })
+        let euler = module.load_function("euler_cfg")?;
+        let cfg_zero_scales = module.load_function("cfg_zero_scales")?;
+        let euler_zero = module.load_function("euler_cfg_zero")?;
+        let scale = module.load_function("scale_bf16")?;
+        Ok(Gpu { cuda: Some(Cuda { ctx, stream, euler, cfg_zero_scales, euler_zero, scale }) })
     }
 
     /// Host memory only (ONNX Runtime backends). No CUDA driver is touched.
@@ -127,6 +132,28 @@ impl Gpu {
         let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut b = c.stream.launch_builder(&c.euler);
         b.arg(&x).arg(&v).arg(&n).arg(&k).arg(&s[0]).arg(&s[1]).arg(&s[2]).arg(&dt);
+        unsafe { b.launch(cfg)? };
+        Ok(())
+    }
+
+    /// CFG-Zero* variant of `euler_cfg`: projects each unconditional branch onto `v_cond` with s*
+    /// on the GPU (async, no host sync) before applying the CFG combination and Euler step.
+    /// `z_scales`: scratch device buffer of at least 12 bytes (3 f32).
+    pub fn euler_cfg_zero(&self, x: u64, v: u64, n: usize, scales: &[f32], z_scales: u64, dt: f32) -> Result<()> {
+        if scales.is_empty() {
+            return self.euler_cfg(x, v, n, scales, dt);
+        }
+        let c = self.cuda();
+        let mut s = [0f32; 3];
+        s[..scales.len().min(3)].copy_from_slice(&scales[..scales.len().min(3)]);
+        let (n_i64, k) = (n as i64, scales.len().min(3) as i32);
+        let red_cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut rb = c.stream.launch_builder(&c.cfg_zero_scales);
+        rb.arg(&v).arg(&n_i64).arg(&k).arg(&z_scales);
+        unsafe { rb.launch(red_cfg)? };
+        let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = c.stream.launch_builder(&c.euler_zero);
+        b.arg(&x).arg(&v).arg(&n_i64).arg(&k).arg(&s[0]).arg(&s[1]).arg(&s[2]).arg(&z_scales).arg(&dt);
         unsafe { b.launch(cfg)? };
         Ok(())
     }

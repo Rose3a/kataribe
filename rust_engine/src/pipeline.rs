@@ -696,7 +696,13 @@ impl Pipeline {
             rows.push([true, has_speaker, false]);
             scales.push(req.cfg_caption);
         }
-        let cfg = CfgSetup { scales, cfg_min_t: req.cfg_min_t, cfg_max_t: req.cfg_max_t };
+        let cfg = CfgSetup {
+            scales,
+            cfg_min_t: req.cfg_min_t,
+            cfg_max_t: req.cfg_max_t,
+            cfg_zero_star: std::env::var("KATARIBE_CFG_ZERO_STAR").map(|v| v != "0").unwrap_or(true),
+            cfg_zero_init_steps: 1,
+        };
 
         // prefix K/V (encode_prefix + project_prefix_kv), appended after the caption tokens
         let mut prefix_kv: Option<(u64, u64, usize)> = None;
