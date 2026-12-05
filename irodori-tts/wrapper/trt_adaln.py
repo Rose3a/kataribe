@@ -29,12 +29,33 @@ def enabled():
     return os.environ.get('IRODORI_ADALN', '1') != '0'
 
 
+def fp8_mode():
+    """'auto'（既定: Ada/Blackwell SM 8.9+ の W8A8 モデルで FP8 を使う）/ '1'（BF16 モデルも FP8 化）/ '0'（無効）。"""
+    return os.environ.get('IRODORI_FP8', 'auto').strip().lower()
+
+
+def gpu_supports_fp8():
+    """CUDA GPU がハードウェア FP8（Ada Lovelace SM 8.9 以降）に対応するか。"""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return False
+        major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
+        return (major, minor) >= (8, 9)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def base_kind(checkpoint):
-    """'bf16' / 'int8' / None（adaLN 版を作れない種類。INT4 などの量子化）。"""
+    """'fp8' / 'bf16' / 'int8' / None（adaLN 版を作れない種類。INT4 などの量子化）。"""
+    mode = fp8_mode()
+    fp8_hw = mode != '0' and gpu_supports_fp8()
     quantization = checkpoint_quantization(checkpoint)
     if quantization is None:
-        return 'bf16'
-    return 'int8' if is_w8a8_checkpoint(checkpoint) else None
+        return 'fp8' if (fp8_hw and mode == '1') else 'bf16'
+    if is_w8a8_checkpoint(checkpoint):
+        return 'fp8' if fp8_hw else 'int8'
+    return None
 
 
 def usable(checkpoint):
@@ -42,8 +63,8 @@ def usable(checkpoint):
 
 
 def adaln_sources():
-    names = ['irodori-tts/bf16-fallback/adaln_builder.py', 'irodori-tts/bf16-fallback/int8_builder.py',
-             'irodori-tts/wrapper/adaln_pre.py']
+    names = ['irodori-tts/bf16-fallback/adaln_builder.py', 'irodori-tts/bf16-fallback/fp8_builder.py',
+             'irodori-tts/bf16-fallback/int8_builder.py', 'irodori-tts/wrapper/adaln_pre.py']
     sources = [BOX / name for name in names] + [Path(__file__)]
     return {str(p.relative_to(BOX)): digest(p) for p in sources}
 
@@ -79,8 +100,13 @@ def ensure_plan(checkpoint, progress, log):
     env.update(IRODORI_CHECKPOINT=str(checkpoint), IRODORI_TRT_LAB_DIR=str(lab),
                IRODORI_TRT_WORK_DIR=str(work), IRODORI_TRT_OUTPUT_DIR=str(work),
                PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
+    use_fp8 = identity['base'] == 'fp8'
+    export_args = [str(folder / 'adaln_builder.py'), 'export', '--label', LABEL]
+    if use_fp8:
+        export_args.append('--fp8')
+    export_stage = 'adaLN 事前計算の FP8 ONNX 変換' if use_fp8 else 'adaLN 事前計算の ONNX 変換'
     steps = [('変換用の入力を準備', 22, [str(folder / 'adaln_builder.py'), 'capture']),
-             ('adaLN 事前計算の ONNX 変換', 35, [str(folder / 'adaln_builder.py'), 'export', '--label', LABEL]),
+             (export_stage, 35, export_args),
              ('plan 構築（初回は時間がかかります）', 48,
               [str(folder / 'fallback_bf16.py'), 'build', '--label', LABEL]),
              ('推論検証', 75, [str(Path(__file__)), '--verify', str(work)])]

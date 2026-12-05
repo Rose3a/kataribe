@@ -227,10 +227,20 @@ class PlanSelection(unittest.TestCase):
             write_header_only(int8, quant({"quantization_type": "int8_dynamic_activation_int8_weight"}))
             write_header_only(int8_trt, quant({"quantization_type": "int8_dynamic_activation_int8_weight",
                                                "trt_activation_amax": {"blocks.0.mlp.w2": 1.0}}))
-            self.assertEqual(trt_adaln.base_kind(plain), "bf16")
-            self.assertIsNone(trt_adaln.base_kind(int4))
-            self.assertIsNone(trt_adaln.base_kind(int8))
-            self.assertEqual(trt_adaln.base_kind(int8_trt), "int8")
+            with unittest.mock.patch.object(trt_adaln, "gpu_supports_fp8", return_value=False):
+                self.assertEqual(trt_adaln.base_kind(plain), "bf16")
+                self.assertIsNone(trt_adaln.base_kind(int4))
+                self.assertIsNone(trt_adaln.base_kind(int8))
+                self.assertEqual(trt_adaln.base_kind(int8_trt), "int8")
+            with unittest.mock.patch.object(trt_adaln, "gpu_supports_fp8", return_value=True):
+                self.assertEqual(trt_adaln.base_kind(plain), "bf16")
+                self.assertEqual(trt_adaln.base_kind(int8_trt), "fp8")
+                with unittest.mock.patch.dict("os.environ", {"IRODORI_FP8": "1"}):
+                    self.assertEqual(trt_adaln.base_kind(plain), "fp8")
+                    self.assertEqual(trt_adaln.base_kind(int8_trt), "fp8")
+                with unittest.mock.patch.dict("os.environ", {"IRODORI_FP8": "0"}):
+                    self.assertEqual(trt_adaln.base_kind(plain), "bf16")
+                    self.assertEqual(trt_adaln.base_kind(int8_trt), "int8")
             trt_adaln._failed.clear()
             self.assertTrue(trt_adaln.usable(plain))
             self.assertFalse(trt_adaln.usable(int4))
@@ -239,6 +249,57 @@ class PlanSelection(unittest.TestCase):
             trt_adaln._failed.add(str(plain))
             self.assertFalse(trt_adaln.usable(plain))
             trt_adaln._failed.clear()
+
+    def test_fp8_rewrite_graph_fuses_shared_input_matmuls_into_fp8_qdq(self):
+        try:
+            import numpy as np
+            import onnx
+            from onnx import TensorProto, helper
+        except ModuleNotFoundError as exc:
+            self.skipTest(str(exc))
+        sys.path.insert(0, str(ROOT / "bf16-fallback"))
+        import fp8_builder as fp8b
+        import int8_builder as ib
+
+        w1 = np.arange(8 * 4, dtype=np.float32).reshape(8, 4) * 0.05
+        w2 = np.arange(8 * 6, dtype=np.float32).reshape(8, 6) * -0.03
+        raw1, raw2 = ib.bf16_bytes(w1), ib.bf16_bytes(w2)
+
+        def mk_bf16(name, raw, shape):
+            t = TensorProto()
+            t.name, t.data_type = name, TensorProto.BFLOAT16
+            t.dims.extend(shape)
+            t.raw_data = raw
+            return t
+
+        graph = helper.make_graph(
+            [
+                helper.make_node("MatMul", ["x", "w1"], ["y1"], name="mm1"),
+                helper.make_node("MatMul", ["x", "w2"], ["y2"], name="mm2"),
+            ],
+            "fp8_unit",
+            [helper.make_tensor_value_info("x", TensorProto.BFLOAT16, [1, 4, 8])],
+            [
+                helper.make_tensor_value_info("y1", TensorProto.BFLOAT16, [1, 4, 4]),
+                helper.make_tensor_value_info("y2", TensorProto.BFLOAT16, [1, 4, 6]),
+            ],
+            initializer=[mk_bf16("w1", raw1, w1.shape), mk_bf16("w2", raw2, w2.shape)],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+        layers = {
+            ib.weight_key(raw1): ("blocks.0.mlp.w1", w1, 4.0),
+            ib.weight_key(raw2): ("blocks.0.mlp.w3", w2, 3.5),
+        }
+        done, missing = fp8b.rewrite_graph(model, layers)
+        self.assertEqual(missing, [])
+        self.assertEqual(sorted(done), ["blocks.0.mlp.w1", "blocks.0.mlp.w3"])
+        self.assertGreaterEqual(model.opset_import[0].version, 19)
+        ops = [n.op_type for n in model.graph.node]
+        self.assertEqual(ops, ["DequantizeLinear", "QuantizeLinear", "DequantizeLinear", "MatMul", "Split"])
+        fp8_inits = [i for i in model.graph.initializer if i.data_type == TensorProto.FLOAT8E4M3FN]
+        self.assertEqual(len(fp8_inits), 3)  # wq, wz, az
+        wq = next(i for i in fp8_inits if i.name.endswith(".wq"))
+        self.assertEqual(list(wq.dims), [8, 10])
 
     def test_a_failed_build_falls_back_to_the_regular_plan_and_is_not_retried(self):
         try:

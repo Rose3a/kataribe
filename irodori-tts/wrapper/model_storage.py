@@ -270,7 +270,8 @@ class ModelStorage:
             if int4:
                 label += "（INT4）"
             elif adaln:
-                label += "（adaLN事前計算）"
+                base = identity.get("base")
+                label += "（adaLN事前計算・FP8）" if base == "fp8" else "（adaLN事前計算）"
             if active_dir is not None and folder.resolve() == active_dir:
                 status, note = "in_use", "読み込み中のモデルが使っています"
             elif current is not None and env == current and int4_current:
