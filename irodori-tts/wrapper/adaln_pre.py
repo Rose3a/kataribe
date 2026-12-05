@@ -41,6 +41,25 @@ def t_schedule(num_steps, mode, sway_coeff, device, init_scale=0.999):
     return (1.0 - u) * init_scale
 
 
+def cfg_zero_skip_steps(num_steps, mode="linear", sway_coeff=-1.0,
+                        use_cfg_zero_star=True, cfg_zero_init_steps=1, max_dt=0.05):
+    """rf.cfg_zero_skip_steps と同じ条件で、先頭の Zero-Init スキップ段数を返す。"""
+    if not use_cfg_zero_star:
+        return 0
+    n = int(num_steps)
+    want = max(0, int(cfg_zero_init_steps))
+    if want <= 0 or n <= want:
+        return 0
+    schedule = t_schedule(n, mode, sway_coeff, "cpu")
+    skip = 0
+    for i in range(want):
+        if float((schedule[i] - schedule[i + 1]).item()) < max_dt:
+            skip += 1
+        else:
+            break
+    return skip
+
+
 def patch_blocks(blocks):
     """adaLN の forward を、cond_embed = (B, 2, 3, D) の事前計算値を受け取る版に差し替える（変換用）。"""
 
@@ -137,8 +156,8 @@ class AdalnPrecompute:
             del cond, weights
 
     # -- 1回の合成
-    def begin(self, num_steps, mode="linear", sway_coeff=-1.0, independent=True):
-        steps = t_schedule(int(num_steps), mode, sway_coeff, self.device)[:-1].to(self.dtype)
+    def begin(self, num_steps, mode="linear", sway_coeff=-1.0, independent=True, skip_steps=0):
+        steps = t_schedule(int(num_steps), mode, sway_coeff, self.device)[int(skip_steps):-1].to(self.dtype)
         table = self.table(steps)
         self.state = {"table": table, "steps": steps if self.check else None, "by_batch": {}, "n": 0,
                       "independent": bool(independent), "count": table.shape[0]}
@@ -189,9 +208,19 @@ def install_sample_hook(precompute, module=None):
     def sample(*args, **kwargs):
         if "num_steps" not in kwargs:
             return original(*args, **kwargs)
-        precompute.begin(kwargs["num_steps"], kwargs.get("t_schedule_mode", "linear"),
-                         kwargs.get("sway_coeff", -1.0),
-                         str(kwargs.get("cfg_guidance_mode", "independent")).strip().lower() == "independent")
+        num_steps = kwargs["num_steps"]
+        mode = kwargs.get("t_schedule_mode", "linear")
+        sway_coeff = kwargs.get("sway_coeff", -1.0)
+        skip_steps = cfg_zero_skip_steps(
+            num_steps,
+            mode,
+            sway_coeff,
+            use_cfg_zero_star=bool(kwargs.get("use_cfg_zero_star", True)),
+            cfg_zero_init_steps=int(kwargs.get("cfg_zero_init_steps", 1)),
+        )
+        precompute.begin(num_steps, mode, sway_coeff,
+                         str(kwargs.get("cfg_guidance_mode", "independent")).strip().lower() == "independent",
+                         skip_steps=skip_steps)
         try:
             return original(*args, **kwargs)
         finally:

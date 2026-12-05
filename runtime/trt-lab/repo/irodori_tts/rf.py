@@ -69,6 +69,51 @@ def rf_interpolate(x0: torch.Tensor, noise: torch.Tensor, t: torch.Tensor) -> to
     return (1.0 - t[:, None, None]) * x0 + t[:, None, None] * noise
 
 
+CFG_ZERO_INIT_MAX_DT: float = 0.05
+
+
+def cfg_zero_skip_steps(
+    t_schedule: torch.Tensor,
+    use_cfg_zero_star: bool = True,
+    cfg_zero_init_steps: int = 1,
+    max_dt: float = CFG_ZERO_INIT_MAX_DT,
+) -> int:
+    """
+    Number of leading Zero-Init steps to skip for CFG-Zero*.
+
+    Skips up to ``cfg_zero_init_steps`` initial steps only while each skipped
+    step covers less than ``max_dt`` (default 5%) of the schedule and at least
+    one step remains, so linear or very-low-step (e.g. 4-step) schedules safely
+    fall back to s* scaling without skipping a large initial jump.
+    """
+    if not use_cfg_zero_star:
+        return 0
+    num_steps = int(t_schedule.numel()) - 1
+    want = max(0, int(cfg_zero_init_steps))
+    if want <= 0 or num_steps <= want:
+        return 0
+    skip = 0
+    for i in range(want):
+        dt = float((t_schedule[i] - t_schedule[i + 1]).item())
+        if dt < max_dt:
+            skip += 1
+        else:
+            break
+    return skip
+
+
+def _cfg_zero_scale(
+    v_cond: torch.Tensor,
+    v_uncond: torch.Tensor,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    vc = v_cond.float().reshape(v_cond.shape[0], -1)
+    vu = v_uncond.float().reshape(v_uncond.shape[0], -1)
+    dot = (vc * vu).sum(dim=-1, keepdim=True)
+    denom = (vu * vu).sum(dim=-1, keepdim=True).clamp_min(eps)
+    return (dot / denom).view(-1, 1, 1).to(v_cond.dtype)
+
+
 def rf_velocity_target(x0: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
     # For x_t = (1-t) x0 + t z, velocity is d/dt x_t = z - x0.
     return noise - x0
@@ -164,6 +209,8 @@ def sample_euler_rf_cfg(
     prefix_state: torch.Tensor | None = None,
     prefix_mask: torch.Tensor | None = None,
     prefix_freqs: torch.Tensor | None = None,
+    use_cfg_zero_star: bool = True,
+    cfg_zero_init_steps: int = 1,
 ) -> torch.Tensor:
     """
     Euler sampling over RF ODE with text/reference/caption conditioning CFG.
@@ -519,7 +566,15 @@ def sample_euler_rf_cfg(
             caption_state=caption_state_cond,
         )
 
+    skip_steps = cfg_zero_skip_steps(
+        t_schedule,
+        use_cfg_zero_star=use_cfg_zero_star,
+        cfg_zero_init_steps=cfg_zero_init_steps,
+    )
     for i in range(num_steps):
+        if i < skip_steps:
+            # CFG-Zero* Zero-Init: v = 0 leaves x_t unchanged, skipping the DiT call.
+            continue
         t = t_schedule[i]
         t_next = t_schedule[i + 1]
         tt = torch.full((batch_size,), t, device=device, dtype=dtype)
@@ -542,10 +597,15 @@ def sample_euler_rf_cfg(
                     **_prefix_mask(cfg_batch_mult),
                 )
                 chunks = v_out.chunk(cfg_batch_mult, dim=0)
-                v = chunks[0]
-                v_cond_ref = chunks[0]
+                v_cond = chunks[0]
+                v = v_cond
+                v_cond_ref = v_cond
                 for name, chunk in zip(independent_names[1:], chunks[1:], strict=True):
-                    v = v + cfg_scales[name] * (chunks[0] - chunk)
+                    if use_cfg_zero_star:
+                        s_star = _cfg_zero_scale(v_cond, chunk)
+                        v = v + cfg_scales[name] * (v_cond - s_star * chunk)
+                    else:
+                        v = v + cfg_scales[name] * (v_cond - chunk)
             else:
                 v_cond = model.forward_with_encoded_conditions(
                     x_t=x_t.to(dtype),
@@ -581,7 +641,11 @@ def sample_euler_rf_cfg(
                         context_kv_cache=context_kv_joint_uncond,
                         **_prefix_mask(1),
                     )
-                    v = v_cond + joint_scale * (v_cond - v_uncond_joint)
+                    if use_cfg_zero_star:
+                        s_star = _cfg_zero_scale(v_cond, v_uncond_joint)
+                        v = v_cond + joint_scale * (v_cond - s_star * v_uncond_joint)
+                    else:
+                        v = v_cond + joint_scale * (v_cond - v_uncond_joint)
                 elif use_alternating_cfg:
                     alt_name = enabled_cfg_names[i % len(enabled_cfg_names)]
                     alt_bundle = alternating_bundles[alt_name]
@@ -597,7 +661,11 @@ def sample_euler_rf_cfg(
                         context_kv_cache=context_kv_alternating.get(alt_name),
                         **_prefix_mask(1),
                     )
-                    v = v_cond + cfg_scales[alt_name] * (v_cond - v_uncond_alt)
+                    if use_cfg_zero_star:
+                        s_star = _cfg_zero_scale(v_cond, v_uncond_alt)
+                        v = v_cond + cfg_scales[alt_name] * (v_cond - s_star * v_uncond_alt)
+                    else:
+                        v = v_cond + cfg_scales[alt_name] * (v_cond - v_uncond_alt)
                 else:
                     raise RuntimeError(f"Unexpected cfg_guidance_mode: {cfg_guidance_mode}")
         else:

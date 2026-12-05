@@ -323,6 +323,8 @@ class SamplingRequest:
     seed: int | None = None
     t_schedule_mode: str = "linear"
     sway_coeff: float = -1.0
+    use_cfg_zero_star: bool = True
+    cfg_zero_init_steps: int = 1
     trim_tail: bool = True
     tail_window_size: int = 20
     tail_std_threshold: float = 0.05
@@ -1861,6 +1863,8 @@ class InferenceRuntime:
                     speaker_kv_min_t=speaker_kv_min_t,
                     t_schedule_mode=str(req.t_schedule_mode),
                     sway_coeff=float(req.sway_coeff),
+                    use_cfg_zero_star=bool(req.use_cfg_zero_star),
+                    cfg_zero_init_steps=int(req.cfg_zero_init_steps),
                     # Reuse the condition encodings shared with duration prediction.
                     # Re-encode only when caption or reference input requires it.
                     encoded_conditions=encoded_conditions if reuse_encoded_conditions else None,

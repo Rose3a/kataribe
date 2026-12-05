@@ -414,6 +414,25 @@ class StreamingAndContextTest(unittest.TestCase):
         self.assertEqual(round(second.seconds * 48000 / 1920), info["estimated_frames"] - 20)
         self.assertIsNotNone(second.prefix_latent)  # 作り直しも続きのまま
 
+    def test_cfg_zero_skip_stops_at_effective_last_call(self):
+        @dataclasses.dataclass
+        class SwayRequest(Request):
+            num_steps: int | None = 8
+            t_schedule_mode: str = "sway"
+            sway_coeff: float = -1.0
+
+        original = lc.PointerRecorder
+        lc.PointerRecorder = FakeRecorder
+        try:
+            overlong = [0] * 20 + [3] * 20 + [4] * 160
+            # sway 8 step は CFG-Zero* の Zero-Init で 1 段スキップするため 7 回呼び出し
+            runtime = FakeRuntime(passes=[steps(overlong, 7), steps([0] * 10 + [4] * 30, 7)])
+            _, info = lc.synthesize(runtime, SwayRequest())
+        finally:
+            lc.PointerRecorder = original
+        self.assertEqual(info["length_check"], "resynthesized")
+        self.assertEqual(info["early_stop_call"], 7)
+
 
 class QueryFieldTest(unittest.TestCase):
     def test_engine_accepts_on_off_and_rejects_others(self):

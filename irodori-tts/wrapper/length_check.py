@@ -289,15 +289,33 @@ def estimated_frames(pointer: torch.Tensor, text_len: int, frames_per_step: int,
     return max(frames, lead + int(math.ceil(FLOOR * tokens["content_frames"])))
 
 
+def expected_dit_calls(request, num_steps: int | None) -> int | None:
+    """1 回の合成で DiT が呼ばれる回数（CFG-Zero* の Zero-Init スキップ分を引く）。"""
+    if not num_steps:
+        return None
+    n = int(num_steps)
+    import adaln_pre
+    skip = adaln_pre.cfg_zero_skip_steps(
+        n,
+        getattr(request, "t_schedule_mode", "linear"),
+        getattr(request, "sway_coeff", -1.0),
+        use_cfg_zero_star=bool(getattr(request, "use_cfg_zero_star", True)),
+        cfg_zero_init_steps=int(getattr(request, "cfg_zero_init_steps", 1)),
+    )
+    return n - skip
+
+
 def _preview(runtime, request, watch, patch, fps, log_fn, lead=0):
     """遅い話速（duration_scale > PREVIEW_MIN_SCALE）で、PREVIEW_STEPS ステップだけの下見のポインタから長さを
     見積もる。(作り直す長さ, 下見の長さ)。縮めるほどでなければ None（いつもの 1 回目に進む）。"""
     if (not PREVIEW_STEPS or float(getattr(request, "duration_scale", 1.0) or 1.0) <= PREVIEW_MIN_SCALE
             or int(getattr(request, "num_steps", 0) or 0) <= PREVIEW_STEPS):
         return None
+    preview_req = dataclasses.replace(request, num_steps=PREVIEW_STEPS)
+    preview_calls = expected_dit_calls(preview_req, PREVIEW_STEPS)
 
     def look(rec):
-        if rec.calls == PREVIEW_STEPS:
+        if rec.calls == preview_calls:
             raise _Stop(estimated_frames(rec.pointer, rec.text_len, patch, fps, request.text,
                                          duration_tokens(runtime, rec.text_len), lead),
                         int(rec.pointer.shape[0]) * patch)
@@ -305,7 +323,7 @@ def _preview(runtime, request, watch, patch, fps, log_fn, lead=0):
     rec = watch(look)
     found = None
     try:
-        runtime.synthesize(dataclasses.replace(request, num_steps=PREVIEW_STEPS), log_fn=log_fn)
+        runtime.synthesize(preview_req, log_fn=log_fn)
     except _Stop as stop:
         found = (stop.frames, stop.first_frames)
     finally:
@@ -371,8 +389,10 @@ def synthesize(runtime, request, log_fn=None, stream_decoder=None, engine=None):
             return None, first_frames, frames
         return frames, first_frames, frames
 
-    # DiT の呼び出しはステップごとに 1 回。最後の呼び出しで判断できれば、作り直すときに 1 回目のデコードを省ける
-    steps = int(request.num_steps) if STOP_AT_LAST_CALL and getattr(request, "num_steps", None) else None
+    # DiT の呼び出しはステップごとに 1 回（Zero-Init スキップ分を除く）。最後の呼び出しで判断できれば、
+    # 作り直すときに 1 回目のデコードを省ける
+    total_calls = expected_dit_calls(request, getattr(request, "num_steps", None))
+    steps = total_calls if STOP_AT_LAST_CALL else None
 
     def early(recorder):
         if recorder.calls == EARLY_CALL or recorder.calls == steps:
@@ -419,8 +439,8 @@ def synthesize(runtime, request, log_fn=None, stream_decoder=None, engine=None):
     log(f"[length_check] {first_frames} -> {frames} frames "
         f"({first_frames * hop / sample_rate:.2f}s -> {frames * hop / sample_rate:.2f}s)"
         + (f", first pass stopped at call {stopped_at}" if stopped_at is not None else ""))
-    # 呼び出しの回数は 1 回目と同じ（途中で止めたときはステップ数）
-    last_call = recorder.calls if first is not None else int(request.num_steps or 0)
+    # 呼び出しの回数は 1 回目と同じ（途中で止めたときはステップ数から Zero-Init スキップ分を引いた数）
+    last_call = recorder.calls if first is not None else int(total_calls or 0)
     # 文末が記号かは、作り直しの前に 1 回目のトークンで決める（ランタイムは合成のたびにトークンを捨てる）
     punct = last_token_is_punct(request.text, getattr(runtime, "last_duration_tokens", None))
 

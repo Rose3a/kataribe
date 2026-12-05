@@ -165,13 +165,31 @@ class PerSynthesis(unittest.TestCase):
 
         module = types.SimpleNamespace(sample_euler_rf_cfg=original)
         adaln_pre.install_sample_hook(self.pre, module)
+        # 既定で CFG-Zero* が有効: sway 8 step は step 0 の幅 < 0.05 なので 1 段スキップして 7 行になる
         self.assertEqual(module.sample_euler_rf_cfg(model=1, num_steps=8, t_schedule_mode="sway"), "latent")
+        self.assertEqual(module.sample_euler_rf_cfg(model=1, num_steps=8, t_schedule_mode="sway",
+                                                    use_cfg_zero_star=False), "latent")
+        self.assertEqual(module.sample_euler_rf_cfg(model=1, num_steps=4, t_schedule_mode="sway"), "latent")
         self.assertEqual(module.sample_euler_rf_cfg(model=1, num_steps=5, cfg_guidance_mode="Joint"), "latent")
-        self.assertEqual(calls, [(8, True), (5, False)])
+        self.assertEqual(calls, [(7, True), (8, True), (4, True), (5, False)])
         self.assertIsNone(self.pre.state)
         # 入れ直しても元の関数を二重に包まない
         adaln_pre.install_sample_hook(self.pre, module)
         self.assertIs(module.sample_euler_rf_cfg._adaln_original, original)
+
+    def test_skip_steps_aligns_table_with_remaining_schedule(self):
+        self.pre.check = True
+        full = adaln_pre.t_schedule(8, "sway", -1.0, "cpu")[:-1]
+        skip = adaln_pre.cfg_zero_skip_steps(8, "sway", -1.0)
+        self.assertEqual(skip, 1)
+        self.assertEqual(adaln_pre.cfg_zero_skip_steps(4, "sway", -1.0), 0)
+        self.assertEqual(adaln_pre.cfg_zero_skip_steps(8, "linear", -1.0), 0)
+        self.pre.begin(8, "sway", -1.0, True, skip_steps=skip)
+        self.assertEqual(self.pre.state["count"], 7)
+        for step in range(skip, 8):
+            mod = self.pre.mod_for(full[step].repeat(2))
+            self.assertEqual(tuple(mod.shape), (2, LAYERS, 2, 3, DIM))
+        self.pre.end()
 
     def test_low_vram_keeps_the_weights_on_the_host_and_gives_the_same_table(self):
         low = adaln_pre.AdalnPrecompute(self.model, low_vram=True)
