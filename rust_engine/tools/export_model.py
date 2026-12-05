@@ -31,6 +31,10 @@ ap.add_argument("--source", action="append", default=[], help="the editor `model
 ap.add_argument("--plans", type=Path, default=HERE / "plans")
 ap.add_argument("--onnx", type=Path, default=HERE / "onnx_models")
 ap.add_argument("--steps", default="encoders,dit,build,json")
+ap.add_argument("--precision", choices=["auto", "bf16", "w8a8", "fp8"], default="auto",
+                help="fp8 forces FP8 E4M3FN DiT export (SM 8.9+); auto uses checkpoint metadata")
+ap.add_argument("--with-fp8", action="store_true",
+                help="also export dit_fp8.onnx alongside dit.onnx so build-plans picks FP8 on SM 8.9+")
 ap.add_argument("--license", default="MIT")
 ap.add_argument("--license-url", default=None)
 args = ap.parse_args()
@@ -64,13 +68,24 @@ quantization = quant.get("quantization_type")
 if quantization and not quant.get("trt_activation_amax"):
     sys.exit(f"quantization {quantization} without TensorRT activation scales is not supported")
 blockwise = bool(cfg.get("use_latent_prefix"))
-precision = "w8a8" if quantization else "bf16"
+if args.precision == "fp8":
+    precision = "fp8"
+    quantization = "fp8_e4m3fn"
+elif args.precision == "auto":
+    precision = "w8a8" if quantization else "bf16"
+else:
+    precision = args.precision
 print(f"{args.checkpoint.name}: flow {flow}, blockwise {blockwise}, precision {precision}, dtypes {sorted(dtypes)}", flush=True)
 
 if "encoders" in steps:
     run([sys.executable, "-I", "-X", "utf8", HERE / "tools/export_encoders.py", out, "--voice-latents", args.plans / "voice_latents"])
 if "dit" in steps:
-    run([sys.executable, "-I", "-X", "utf8", HERE / "tools/export_main_onnx.py", onnx, "--dit-only"])
+    dit_cmd = [sys.executable, "-I", "-X", "utf8", HERE / "tools/export_main_onnx.py", onnx, "--dit-only"]
+    if args.precision == "fp8":
+        dit_cmd.append("--fp8")
+    elif args.with_fp8:
+        dit_cmd.append("--with-fp8")
+    run(dit_cmd)
 if "build" in steps:
     exe = HERE / "target/release/kataribe-rs.exe"
     run([exe, "build-plans", onnx, out, "dit"])

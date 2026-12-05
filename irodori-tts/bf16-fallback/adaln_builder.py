@@ -27,6 +27,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(SCRIPT_DIR.parents[0] / "wrapper"))
 import fallback_bf16 as fb  # noqa: E402
+import fp8_builder as fp8b  # noqa: E402
 import int8_builder as ib  # noqa: E402
 import adaln_pre  # noqa: E402
 import length_check  # noqa: E402
@@ -88,7 +89,7 @@ def pointer_from(q, k_text, text_mask):
     return logits.argmax(-1).float().amax(1)[0].to(torch.int32)
 
 
-def export(label: str) -> Path:
+def export(label: str, use_fp8: bool = False) -> Path:
     import onnx
     import torch
     te, rt, layers = _load_runtime()
@@ -128,7 +129,27 @@ def export(label: str) -> Path:
     out = fb.artifact_path(label, ".onnx")
     record = {"pointer": pointer}
     extra = {"pointer": {0: "latent"}} if pointer else None
-    if layers is None:
+    if use_fp8:
+        payload = ib._checkpoint_payload()
+        amax_raw = payload.get("trt_activation_amax")
+        if isinstance(amax_raw, dict) and amax_raw:
+            amax = {str(k): float(v) for k, v in amax_raw.items()}
+        else:
+            inputs_paths = sorted(fb.WORK.glob("inputs_b*.pt"))
+            inputs_list = [torch.load(p, weights_only=True, map_location="cuda") for p in inputs_paths]
+            amax = fp8b.calibrate_amax(PreDiT(rt.model).eval(), inputs_list, rt.model)
+        fp8_layers = fp8b.collect_layers_from_blocks(rt.model, amax)
+        source = fb.export(label + "_bf16", extra)
+        model = onnx.load(str(source))
+        done, missing = fp8b.rewrite_graph(model, fp8_layers)
+        if missing:
+            raise RuntimeError(f"ONNX で見つからなかった FP8 層 {len(missing)} 個: {missing[:4]}")
+        onnx.save(model, str(out))
+        source.unlink(missing_ok=True)
+        record["fp8_layers"] = len(done)
+        record["int8_layers"] = 0
+        fb.artifact_path(label, ".export.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+    elif layers is None:
         source = fb.export(label, extra)
         record["int8_layers"] = 0
     else:
@@ -150,9 +171,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("capture", "export"))
     parser.add_argument("--label", default="fallback_adaln")
+    parser.add_argument("--fp8", action="store_true",
+                        help="Ada 以降（SM 8.9+）向けに全 DiT Linear 層を FP8 (E4M3FN) W8A8 で書き出す")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    capture() if args.action == "capture" else export(args.label)
+    capture() if args.action == "capture" else export(args.label, use_fp8=args.fp8)
 
 
 if __name__ == "__main__":

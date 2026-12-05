@@ -29,7 +29,7 @@ pub struct ModelEntry {
     /// the folder of this model's plans
     pub dir: PathBuf,
     pub sources: Vec<String>,
-    /// "bf16" or "w8a8"
+    /// "bf16", "w8a8", or "fp8"
     pub precision: String,
     /// the checkpoint's quantization_type (null for bf16)
     pub quantization: Option<String>,
@@ -132,7 +132,11 @@ impl Registry {
             label: s(&v, "label").unwrap_or_else(|| id.clone()),
             sources: v.get("sources").and_then(|a| a.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
-            quantization: s(&v, "quantization").or_else(|| (precision == "w8a8").then(|| "int8_dynamic_activation_int8_weight".to_string())),
+            quantization: s(&v, "quantization").or_else(|| match precision.as_str() {
+                "w8a8" => Some("int8_dynamic_activation_int8_weight".to_string()),
+                "fp8" => Some("fp8_e4m3fn".to_string()),
+                _ => None,
+            }),
             precision,
             blockwise,
             prefix_seconds: if blockwise { v.get("prefix_seconds").and_then(|x| x.as_f64()).unwrap_or(BLOCKWISE_V2_PREFIX_SECONDS) } else { 0.0 },

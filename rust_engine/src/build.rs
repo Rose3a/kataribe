@@ -10,6 +10,28 @@ fn p(name: &str, min: &[i64], opt: &[i64], max: &[i64]) -> Option<ProfileShape> 
     Some(ProfileShape { name: name.into(), min: min.into(), opt: opt.into(), max: max.into() })
 }
 
+/// Whether the CUDA GPU natively supports hardware FP8 (Ada Lovelace SM 8.9 and newer).
+pub fn gpu_supports_fp8(major: i32, minor: i32) -> bool {
+    (major, minor) >= (8, 9)
+}
+
+fn dit_profile(n: &str, d: &[i64]) -> Option<ProfileShape> {
+    let (b_lo, b_opt, b_hi) = (1, 3, 3);
+    match n {
+        "x" => p(n, &[b_lo, 1, 32], &[b_opt, 200, 32], &[b_hi, 750, 32]),
+        "t" => p(n, &[b_lo, d[1], d[2], d[3], d[4]], &[b_opt, d[1], d[2], d[3], d[4]], &[b_hi, d[1], d[2], d[3], d[4]]),
+        "delta_t" => p(n, &[b_lo], &[b_opt], &[b_hi]),
+        "text_mask" => p(n, &[b_lo, 1], &[b_opt, 48], &[b_hi, 256]),
+        "speaker_mask" => p(n, &[b_lo, 1], &[b_opt, 16], &[b_hi, 192]),
+        "caption_mask" => p(n, &[b_lo, 1], &[b_opt, 1], &[b_hi, 512]),
+        "rope_cos" | "rope_sin" => p(n, &[1, 32], &[200, 32], &[750, 32]),
+        "kv_0" | "kv_1" => p(n, &[12, b_lo, 1, 20, 64], &[12, b_opt, 48, 20, 64], &[12, b_hi, 256, 20, 64]),
+        "kv_2" | "kv_3" => p(n, &[12, b_lo, 1, 20, 64], &[12, b_opt, 16, 20, 64], &[12, b_hi, 192, 20, 64]),
+        "kv_4" | "kv_5" => p(n, &[12, b_lo, 1, 20, 64], &[12, b_opt, 1, 20, 64], &[12, b_hi, 512, 20, 64]),
+        _ => None,
+    }
+}
+
 /// (file stem, strongly typed, TF32 allowed, profile)
 fn spec(stem: &str) -> Option<(bool, bool, fn(&str, &[i64]) -> Option<ProfileShape>)> {
     Some(match stem {
@@ -31,22 +53,7 @@ fn spec(stem: &str) -> Option<(bool, bool, fn(&str, &[i64]) -> Option<ProfileSha
         "watermark" => (true, true, |n, d| p(n, &[1, 1, d[2], 1], &[1, 1, d[2], 220], &[1, 1, d[2], 700])),
         "codec_encoder" => (false, false, |n, _| p(n, &[1, 1, 1920], &[1, 1, 1920 * 250], &[1, 1, 1920 * 780])),
         "codec_decoder" => (true, true, |n, _| p(n, &[1, 1, 32], &[1, 200, 32], &[1, 750, 32])),
-        "dit" => (true, true, |n, d| {
-            let (b_lo, b_opt, b_hi) = (1, 3, 3);
-            match n {
-                "x" => p(n, &[b_lo, 1, 32], &[b_opt, 200, 32], &[b_hi, 750, 32]),
-                "t" => p(n, &[b_lo, d[1], d[2], d[3], d[4]], &[b_opt, d[1], d[2], d[3], d[4]], &[b_hi, d[1], d[2], d[3], d[4]]),
-                "delta_t" => p(n, &[b_lo], &[b_opt], &[b_hi]),
-                "text_mask" => p(n, &[b_lo, 1], &[b_opt, 48], &[b_hi, 256]),
-                "speaker_mask" => p(n, &[b_lo, 1], &[b_opt, 16], &[b_hi, 192]),
-                "caption_mask" => p(n, &[b_lo, 1], &[b_opt, 1], &[b_hi, 512]),
-                "rope_cos" | "rope_sin" => p(n, &[1, 32], &[200, 32], &[750, 32]),
-                "kv_0" | "kv_1" => p(n, &[12, b_lo, 1, 20, 64], &[12, b_opt, 48, 20, 64], &[12, b_hi, 256, 20, 64]),
-                "kv_2" | "kv_3" => p(n, &[12, b_lo, 1, 20, 64], &[12, b_opt, 16, 20, 64], &[12, b_hi, 192, 20, 64]),
-                "kv_4" | "kv_5" => p(n, &[12, b_lo, 1, 20, 64], &[12, b_opt, 1, 20, 64], &[12, b_hi, 512, 20, 64]),
-                _ => None,
-            }
-        }),
+        "dit" | "dit_fp8" => (true, true, dit_profile),
         _ => return None,
     })
 }
@@ -57,6 +64,10 @@ pub fn run(onnx_dir: &Path, out_dir: &Path, only: Option<&str>) -> Result<()> {
     use cudarc::driver::sys::CUdevice_attribute as A;
     let major = gpu.cuda().ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
     let minor = gpu.cuda().ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+    let fp8_ok = gpu_supports_fp8(major, minor)
+        && std::env::var("KATARIBE_FP8").map(|v| v != "0").unwrap_or(true);
+    let has_dit_fp8 = onnx_dir.join("dit_fp8.onnx").exists();
+    let explicit_dit_fp8 = only.map(|o| o.split(',').any(|s| s == "dit_fp8")).unwrap_or(false);
     crate::trt::preload_builder_resources(major, minor)?;
     std::fs::create_dir_all(out_dir)?;
     let mut entries: Vec<_> = std::fs::read_dir(onnx_dir)?.flatten().map(|e| e.path())
@@ -64,6 +75,11 @@ pub fn run(onnx_dir: &Path, out_dir: &Path, only: Option<&str>) -> Result<()> {
     entries.sort();
     for onnx in entries {
         let stem = onnx.file_stem().unwrap().to_string_lossy().into_owned();
+        // When both dit.onnx and dit_fp8.onnx are shipped, pick dit_fp8.onnx -> dit.plan on SM 8.9+ (Ada/Blackwell)
+        // and dit.onnx -> dit.plan on SM < 8.9 (Ampere), unless the caller explicitly asked for "dit_fp8".
+        if !explicit_dit_fp8 && stem == "dit_fp8" {
+            continue;
+        }
         if only.map(|o| !o.split(',').any(|s| s == stem)).unwrap_or(false) {
             continue;
         }
@@ -71,11 +87,14 @@ pub fn run(onnx_dir: &Path, out_dir: &Path, only: Option<&str>) -> Result<()> {
             println!("skip {stem}: no build spec");
             continue;
         };
+        let use_fp8_for_dit = stem == "dit" && fp8_ok && has_dit_fp8;
+        let src = if use_fp8_for_dit { onnx_dir.join("dit_fp8.onnx") } else { onnx };
         let out = out_dir.join(format!("{stem}.plan"));
         let t = Instant::now();
-        let workspace = if stem == "dit" { 4i64 << 30 } else { 2i64 << 30 };
-        build_plan(&onnx, &out, strong, tf32, workspace, &profile)?;
-        println!("{stem}: {:.1}s, {:.0} MB", t.elapsed().as_secs_f64(), std::fs::metadata(&out)?.len() as f64 / 1048576.0);
+        let workspace = if stem == "dit" || stem == "dit_fp8" { 4i64 << 30 } else { 2i64 << 30 };
+        build_plan(&src, &out, strong, tf32, workspace, &profile)?;
+        let tag = if use_fp8_for_dit { format!("{stem} (FP8, SM {major}.{minor})") } else { stem };
+        println!("{tag}: {:.1}s, {:.0} MB", t.elapsed().as_secs_f64(), std::fs::metadata(&out)?.len() as f64 / 1048576.0);
     }
     Ok(())
 }
@@ -99,4 +118,27 @@ pub fn ensure_codec(plans: &Path, codec: &Path) -> Result<std::path::PathBuf> {
         anyhow::bail!("codec_decoder.plan を作れませんでした");
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod fp8_build_tests {
+    use super::*;
+
+    #[test]
+    fn fp8_capability_gate_matches_ada_and_newer() {
+        assert!(!gpu_supports_fp8(7, 5)); // Turing
+        assert!(!gpu_supports_fp8(8, 0)); // Ampere A100
+        assert!(!gpu_supports_fp8(8, 6)); // Ampere RTX 30
+        assert!(gpu_supports_fp8(8, 9));  // Ada RTX 40 / L4 / L40S
+        assert!(gpu_supports_fp8(9, 0));  // Hopper H100
+        assert!(gpu_supports_fp8(10, 0)); // Blackwell B200
+        assert!(gpu_supports_fp8(12, 0)); // Blackwell RTX 50 / RTX PRO 6000
+    }
+
+    #[test]
+    fn dit_fp8_spec_is_strongly_typed() {
+        let (strong, tf32, _) = spec("dit_fp8").expect("dit_fp8 build spec");
+        assert!(strong);
+        assert!(tf32);
+    }
 }
