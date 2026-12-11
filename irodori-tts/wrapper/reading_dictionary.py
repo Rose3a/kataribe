@@ -107,6 +107,8 @@ class BuiltinReadings:
 _ASCII_WORD = re.compile(r"[A-Za-z0-9.+/&' -]+")
 _KANJI_CHAR = re.compile(rf"[{_KANJI}]")
 _ALNUM_CHAR = re.compile(r"[A-Za-z0-9]")
+# v5 インラインタグ（[...]/<...>）は読み辞書・英語カナ変換の対象外にする
+_V5_ANNOTATION_TAG = re.compile(r"\[[^\[\]]*\]|<[^<>]*>")
 
 
 def _bounded(match):
@@ -178,13 +180,16 @@ class ReadingDictionary:
         with self.lock:
             self._save({**self.words, **incoming} if override else {**incoming, **self.words})
 
-    def convert(self, text, english="katakana", kana_style="katakana", spacing="keep"):
+    def convert(self, text, english="katakana", kana_style="katakana", spacing="keep",
+                preserve_tags=False):
         """ユーザー辞書を当て、残りに同梱の読み辞書を当て、残った英語をカナ読みにする。
 
         english は英語の読み方（off なら英字はそのまま残す、hiragana なら英語の
         読みだけひらがなにする）。kana_style="hiragana" なら、辞書と英語の読みを
         含む文中のカタカナをすべてひらがなにする。spacing="join" なら、変換した
         英語とユーザー辞書の読みの前後の空白を詰める（英語を変換するときだけ）。
+        preserve_tags=True（Irodori-TTS v5）のとき、[...]/<...> のインラインタグ内は
+        変換せずそのまま残す。
         語彙分割（token_split.py）は文字列を書き換えず、エンコード時に当てる。
         """
         if english not in ENGLISH_READINGS:
@@ -193,6 +198,21 @@ class ReadingDictionary:
             raise ValueError(f"kana_style must be one of {KANA_STYLES}")
         if spacing not in ENGLISH_SPACINGS:
             raise ValueError(f"spacing must be one of {ENGLISH_SPACINGS}")
+        if preserve_tags and ("[" in text or "<" in text):
+            parts = []
+            pos = 0
+            for match in _V5_ANNOTATION_TAG.finditer(text):
+                if match.start() > pos:
+                    parts.append(self.convert(
+                        text[pos:match.start()], english=english,
+                        kana_style=kana_style, spacing=spacing, preserve_tags=False))
+                parts.append(match.group(0))
+                pos = match.end()
+            if pos < len(text):
+                parts.append(self.convert(
+                    text[pos:], english=english,
+                    kana_style=kana_style, spacing=spacing, preserve_tags=False))
+            return "".join(parts)
         join = english != "off" and spacing == "join"
 
         def rest(part):

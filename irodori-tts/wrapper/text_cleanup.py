@@ -55,6 +55,8 @@ _RESTORE_ELLIPSIS = str.maketrans({"\ue000": "…", "\ue001": "‥"})
 _OTHER_BREAKS = re.compile("[\u000b\u000c\u0085\u2028\u2029]")
 _HTML_BREAK = re.compile(r"<\s*(?:br|/?p)\s*/?\s*>", re.IGNORECASE)
 _HTML_ENTITY = re.compile(r"&(?:[A-Za-z]{2,8}|#[0-9]{1,6}|#x[0-9A-Fa-f]{1,5});")
+# v5 インラインタグ（[soft breathy giggle] や <whisper>...</whisper>）
+_V5_ANNOTATION_TAG = re.compile(r"\[[^\[\]]*\]|<[^<>]*>")
 
 _LINE_BREAKS = re.compile(r"[ \t\u3000]*(?:\r\n|[\r\n])[\s\u3000]*")
 _PAUSE_BEFORE = frozenset("。、，,．.！!？?…‥:：")
@@ -198,10 +200,12 @@ _RULES = [
 ]
 
 
-def _line_breaks_to_pauses(text: str) -> str:
+def _line_breaks_to_pauses(text: str, extra_no_pause: str = "") -> str:
+    no_pause = _PAUSE_BEFORE | set(extra_no_pause) if extra_no_pause else _PAUSE_BEFORE
+
     def replace(match: re.Match) -> str:
         before = text[match.start() - 1] if match.start() else ""
-        return "" if not before or before in _PAUSE_BEFORE else "、"
+        return "" if not before or before in no_pause else "、"
     return _LINE_BREAKS.sub(replace, text)
 
 
@@ -217,12 +221,29 @@ def _compat(text: str) -> str:
     return unicodedata.normalize("NFKC", text.translate(_KEEP_ELLIPSIS)).translate(_RESTORE_ELLIPSIS)
 
 
-def clean_pasted_text(text: str, acting_tags: bool = True) -> str:
-    """acting_tags: 他の TTS の演技タグを絵文字にするか（全体の設定 acting_tags）。"""
+def clean_pasted_text(text: str, acting_tags: bool = True, preserve_tags: bool = False) -> str:
+    """acting_tags: 他の TTS の演技タグを絵文字にするか（全体の設定 acting_tags）。
+    preserve_tags: True（Irodori-TTS v5）のとき、[...]/<...> のインラインタグを保護し、絵文字化しない。"""
     text = _STRAY_ZWJ.sub("", _INVISIBLE.sub("", text))
     text = _RUBY_BAR.sub(r"\2", text)
     text = _RUBY_KANJI.sub(r"\1", text)
-    if acting_tags:
+    tags: list[str] = []
+    marker_open = marker_close = ""
+    if preserve_tags and ("[" in text or "<" in text):
+        code = 0xE200
+        while chr(code) in text or chr(code + 1) in text:
+            code += 2
+        marker_open, marker_close = chr(code), chr(code + 1)
+
+        def protect(match: re.Match) -> str:
+            token = match.group(0)
+            if _HTML_BREAK.fullmatch(token):
+                return token
+            tags.append(token)
+            return f"{marker_open}{len(tags) - 1}{marker_close}"
+
+        text = _V5_ANNOTATION_TAG.sub(protect, text)
+    elif acting_tags:
         # 英単語のカナ化・NFKC より前に（[laughing] が [ラフィング] になる前に）当てる
         text = replace_acting_tags(text)
     text = normalize_width(_compat(text))
@@ -236,7 +257,11 @@ def clean_pasted_text(text: str, acting_tags: bool = True) -> str:
     for pattern, replace in _RULES:
         text = pattern.sub(replace, text)
     text = _ARROWS.sub("、", text)
-    text = _line_breaks_to_pauses(text.strip())
+    text = _line_breaks_to_pauses(text.strip(), extra_no_pause=marker_close)
     text = re.sub(r"、[ 、]*", "、", text)
     text = re.sub(r"(^|[。!?])、+", r"\1", text)
-    return text.strip(" 、")
+    text = text.strip(" 、")
+    if tags:
+        for index, token in enumerate(tags):
+            text = text.replace(f"{marker_open}{index}{marker_close}", token)
+    return text

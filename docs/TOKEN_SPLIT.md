@@ -33,6 +33,9 @@ Irodori のテキストトークナイザ（`sbintuitions/modernbert-ja-310m`、
   文節の頭（助詞・助動詞のあとに自立語が来る位置）でも分ける（irodori-tts/wrapper/bunsetsu.py、MeCab）。
   検証は work/mecab_split/（300文で対象語の NG 率 0.074 → 0.067。全形態素で切ると悪化する）。
 - 出現度の尺度は modernbert-ja のものなので、このトークナイザのモデル（v4 Small 系）にだけ当てる。
+- v5 Small 系も同じトークナイザだが、既定では当てない。v5 はテキストエンコーダの学習が進み、v4 で言えなかった語の多くを
+  分けずに言える（浦和レッズ など）。分けると読みが変わる語もある（楽天|市場 → らくてんしじょう）。
+  試すときは環境変数 `IRODORI_V5_TOKEN_SPLIT=1`。検証は work/v5_split。
   Large（T5Gemma 2）や 500M v3（llm-jp-3）など、別のトークナイザのモデルには当てない。
 - 3文字以下のトークンは分けない（3文字以下のカタカナ語は分けると悪化しやすい）。
 - 境目より上でも、文の中で言えない語は `FORCE_SPLITS`（`token_split.py`）に割り方を書いて

@@ -26,11 +26,14 @@ import time
 
 import torch
 
-# Used by build_context_kv_cache (JointAttention.project_context_kv).
+# Used by build_context_kv_cache / project_context (JointAttention).
 KV_PROJECTION = frozenset({"wk_text", "wv_text", "wk_speaker", "wv_speaker",
                            "wk_caption", "wv_caption", "k_norm",
                            # blockwise の prefix の K/V（tts_cli._PrefixToCaption で plan に渡す）
-                           "wk_prefix", "wv_prefix"})
+                           "wk_prefix", "wv_prefix",
+                           # v5 の Voice / Style / Prefix の K/V
+                           "wk_voice", "wv_voice", "wk_style", "wv_style",
+                           "wk_latent", "wv_latent"})
 # Top-level DiT modules that only the TensorRT plan runs.
 PLAN_ONLY = ("cond_module", "delta_cond_module", "in_proj", "out_norm", "out_proj")
 
@@ -84,13 +87,20 @@ def _size(module):
 
 
 def _discard(module):
-    """module の重みを捨てる（形は残すので、呼ぶと空のテンソルで失敗する）。捨てられなければ CPU へ。"""
-    for param in module.parameters():
-        try:
+    """module の重みを捨てる（形は残すので、呼ぶと空のテンソルで失敗する）。"""
+    for name, param in list(module.named_parameters(recurse=False)):
+        if param is None:
+            continue
+        if _is_plain(param):
             param.data = torch.empty(0, dtype=param.dtype, device="cpu")
-        except (RuntimeError, TypeError):  # torchao の量子化テンソルなど
-            _move(module, "cpu")
-            return
+        else:
+            # torchao の量子化テンソル（Int8Tensor 等）は param.data 差し替えだと内部の CUDA バッファが
+            # 残る場合があるため、パラメータ自体を空の CPU Parameter に置き換えて確実に解放する。
+            module._parameters[name] = torch.nn.Parameter(
+                torch.empty(0, dtype=torch.bfloat16, device="cpu"), requires_grad=False
+            )
+    for child in module.children():
+        _discard(child)
 
 
 def offload_plan_weights(model, discard=True):
@@ -172,11 +182,11 @@ class _Swapped:
 
 
 def park_prefix_encoder(model, device):
-    """blockwise の prefix エンコーダ（115MB）を、prefix を encode するときだけ GPU に載せる。
+    """blockwise / v5 の prefix エンコーダ（約115MB）を、prefix を encode するときだけ GPU に載せる。
 
     入力が直前の行の生成結果なので出力はキャッシュできない。続き生成の行だけ載せ替えが入る。
     """
-    encoder = getattr(model, "latent_prefix_encoder", None)
+    encoder = getattr(model, "latent_prefix_encoder", None) or getattr(model, "prefix_encoder", None)
     if encoder is None:
         return 0
     swap = _Swapped([encoder], device)
@@ -192,36 +202,30 @@ def park_prefix_encoder(model, device):
 
 def park_kv_projection(model, device):
     """文脈 K/V の射影（TRT 経路の PyTorch 側に残る DiT の wk/wv/k_norm、約 150MB）を、
-    build_context_kv_cache のあいだだけ GPU に載せる。毎行 1 回呼ばれる。"""
+    build_context_kv_cache / project_context のあいだだけ GPU に載せる。毎行 1 回呼ばれる。"""
     modules = [m for block in model.blocks for name, m in block.attention.named_children()
                if name in KV_PROJECTION]
     swap = _Swapped(modules, device)
-    original = model.build_context_kv_cache
+    method_name = "project_context" if hasattr(model, "project_context") else "build_context_kv_cache"
+    original = getattr(model, method_name)
 
-    def build_context_kv_cache(*args, **kwargs):
+    def wrapped(*args, **kwargs):
         with swap:
             return original(*args, **kwargs)
 
-    model.build_context_kv_cache = build_context_kv_cache
+    setattr(model, method_name, wrapped)
     return swap.bytes
 
 
-def park_text_backbone(model, device):
-    """テキストエンコーダの本体（ModernBERT 310M、bf16 で約 0.6GB）を CPU の fp32 で動かす。
-
-    省VRAM 用。プロジェクタ以降（小さい）は GPU のまま。トークナイザは 256 トークン固定で
-    詰めるので、CPU では有効な長さまで切って計算し、元の長さにゼロで戻す（右詰めの padding は
-    有効な位置に影響しないので同じ値）。fp32 なので GPU の bf16 とはビット一致しない
-    （bf16 の CPU は fp32 の 4〜8 倍遅い）。短い 1 行で GPU より +70〜90ms 前後、長文ほど差が広がる。
-    返り値は GPU から外した bytes（無ければ 0）。
-    """
-    wrapper = getattr(model, "pretrained_text_backbone", None)
+def _park_pretrained_backbone(model, attr, device):
+    wrapper = getattr(model, attr, None)
     if wrapper is None:
         return 0
     moved = _size(wrapper)
-    # model.device / model.dtype は最初のパラメータで決まり、本体が最初に登録されている。
+    # model.device / model.dtype は最初のパラメータで決まり、本体が最初に登録されていることがある。
     # CPU の fp32 に替えると全体が fp32 と見なされるので、登録順を最後に回す。
-    model._modules["pretrained_text_backbone"] = model._modules.pop("pretrained_text_backbone")
+    if attr in model._modules:
+        model._modules[attr] = model._modules.pop(attr)
     with torch.inference_mode(False):
         wrapper.to("cpu", torch.float32)
         if os.environ.get("IRODORI_TEXT_ON_CPU") == "int8":  # 実験: Linear だけ動的 INT8
@@ -241,6 +245,23 @@ def park_text_backbone(model, device):
 
     wrapper.forward = forward
     return moved
+
+
+def park_text_backbone(model, device):
+    """テキストエンコーダの本体（ModernBERT 310M、bf16 で約 0.6GB）を CPU の fp32 で動かす。
+
+    省VRAM 用。プロジェクタ以降（小さい）は GPU のまま。トークナイザは 256 トークン固定で
+    詰めるので、CPU では有効な長さまで切って計算し、元の長さにゼロで戻す（右詰めの padding は
+    有効な位置に影響しないので同じ値）。fp32 なので GPU の bf16 とはビット一致しない
+    （bf16 の CPU は fp32 の 4〜8 倍遅い）。短い 1 行で GPU より +70〜90ms 前後、長文ほど差が広がる。
+    返り値は GPU から外した bytes（無ければ 0）。
+    """
+    return _park_pretrained_backbone(model, "pretrained_text_backbone", device)
+
+
+def park_caption_backbone(model, device):
+    """v5 のキャプションエンコーダ本体（ModernBERT 310M、bf16 で約 0.6GB）を CPU の fp32 で動かす。"""
+    return _park_pretrained_backbone(model, "pretrained_caption_backbone", device)
 
 
 def make_unloadable(eng, plan_path, make_context):
@@ -280,7 +301,9 @@ def make_unloadable(eng, plan_path, make_context):
             return 0
         eng.__dict__["_context"] = None
         eng.__dict__["_engine"] = None
-        if hasattr(eng, "outputs"):
+        if hasattr(eng, "drop_buffers"):
+            eng.drop_buffers()
+        elif hasattr(eng, "outputs"):
             eng.outputs = {}
         return 1
 
@@ -380,6 +403,8 @@ def install(backend, log=None, text_on_cpu=False, prefix_on_demand=False, kv_on_
     moved = offload_plan_weights(model, discard=os.environ.get("IRODORI_TRT_KEEP_PLAN_WEIGHTS") != "1")
     if text_on_cpu:
         moved += park_text_backbone(model, device)
+        if getattr(backend, "generation", "v4") == "v5":
+            moved += park_caption_backbone(model, device)
     if prefix_on_demand:
         moved += park_prefix_encoder(model, device)
     if kv_on_demand:
@@ -394,8 +419,13 @@ def install(backend, log=None, text_on_cpu=False, prefix_on_demand=False, kv_on_
         backend.codec.fallback = OnDemand(decoder, backend.codec.fallback, device)
     if unloadable_plans:
         import tensorrt as trt
-        unloaders = [make_unloadable(backend.engine, backend.plan_path,
-                                     lambda e: e.create_execution_context())]
+        is_v5 = getattr(backend, "generation", "v4") == "v5"
+        make_dit_ctx = (
+            (lambda e: e.create_execution_context(trt.ExecutionContextAllocationStrategy.USER_MANAGED))
+            if is_v5
+            else (lambda e: e.create_execution_context())
+        )
+        unloaders = [make_unloadable(backend.engine, backend.plan_path, make_dit_ctx)]
         if backend.codec is not None:
             codec_engine = backend.codec.engine
             unloaders.append(make_unloadable(

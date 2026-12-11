@@ -29,9 +29,10 @@ def display_name_for(speaker_name: str) -> str:
 def speaker_stem(path: Path) -> str:
     """Speaker name of an embedding file, shared by all of its model variants.
 
-    ``tsukuyomi.1280.speaker.safetensors`` is the v4-Large (1280-dim) variant of
-    ``tsukuyomi``: the width tag is dropped so both variants share the speaker
-    ID, images (``tsukuyomi.png`` ...) and credits.
+    ``tsukuyomi.1280.speaker.safetensors`` (v4-Large) and
+    ``tsukuyomi.v5.speaker.safetensors`` (v5-Small) are variants of ``tsukuyomi``:
+    the generation/width tags are dropped so all variants share the speaker ID,
+    images (``tsukuyomi.png`` ...) and credits.
     """
     name = path.name
     if name.endswith(".voice.json"):
@@ -39,7 +40,16 @@ def speaker_stem(path: Path) -> str:
         return name[: -len(".voice.json")]
     if not name.endswith(".speaker.safetensors"):
         return path.stem
-    return _DIM_TAG.sub("", name[: -len(".speaker.safetensors")])
+    return _VARIANT_TAG.sub("", name[: -len(".speaker.safetensors")])
+
+
+def speaker_generation_from_name(path: Path) -> str | None:
+    """Generation tag before ``.speaker.safetensors`` (e.g. ``'v5'``), or None."""
+    name = path.name
+    if not name.endswith(".speaker.safetensors"):
+        return None
+    match = _GEN_TAG.search(name[: -len(".speaker.safetensors")])
+    return match.group(1) if match else None
 
 
 def has_width_tag(path: Path) -> bool:
@@ -49,8 +59,20 @@ def has_width_tag(path: Path) -> bool:
             and bool(_DIM_TAG.search(name[: -len(".speaker.safetensors")])))
 
 
-# Optional embedding-width tag before ``.speaker.safetensors``.
+def has_variant_tag(path: Path) -> bool:
+    """True for a generation- or width-specific variant (e.g. ``.v5`` or ``.1280``)."""
+    name = path.name
+    if not name.endswith(".speaker.safetensors"):
+        return False
+    base = name[: -len(".speaker.safetensors")]
+    return bool(_DIM_TAG.search(base) or _GEN_TAG.search(base))
+
+
+# Optional generation tag (e.g. ".v5") and/or embedding-width tag (".1280")
+# before ".speaker.safetensors".
+_GEN_TAG = re.compile(r"\.(v5)(?=(?:\.\d{2,5})?$)")
 _DIM_TAG = re.compile(r"\.\d{2,5}$")
+_VARIANT_TAG = re.compile(r"(?:\.v5)?(?:\.\d{2,5})?$")
 
 
 def thumbnail_for(path: Path) -> tuple[str, str] | None:

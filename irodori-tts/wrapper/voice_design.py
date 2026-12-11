@@ -86,7 +86,11 @@ def wav_path(voice_file: Path) -> Path:
 def encode_latent(runtime, wav_file: Path, target: Path) -> Path:
     """参照音声を runtime と同じ設定でエンコードし、ref_latent で読める形で保存する。"""
     import torch
-    from irodori_tts.inference_runtime import SamplingRequest, _load_audio
+    if getattr(runtime, "model_generation", "v4") == "v5":
+        from irodori_tts_v5.audio_io import load_audio as _load_audio
+        from irodori_tts_v5.inference_runtime import SamplingRequest
+    else:
+        from irodori_tts.inference_runtime import SamplingRequest, _load_audio
 
     defaults = SamplingRequest.__dataclass_fields__
     wav, sample_rate = _load_audio(str(wav_file))
@@ -219,7 +223,10 @@ class VoiceLibrary:
                 continue
             voices.append({
                 "id": voice_stem(path), "name": display_name(path),
-                "caption": meta.get("caption", ""), "text": meta.get("text", ""),
+                "caption": meta.get("caption", ""),
+                "voiceCaption": meta.get("voice_caption", ""),
+                "styleCaption": meta.get("style_caption", ""),
+                "text": meta.get("text", ""),
                 "seed": meta.get("seed"), "steps": meta.get("steps"), "model": meta.get("model"),
                 "created": meta.get("created"), "updated": meta.get("updated"),
                 "hasIcon": path.with_name(f"{voice_stem(path)}.png").is_file(),
@@ -241,7 +248,11 @@ class VoiceLibrary:
     @staticmethod
     def _take_meta(take: dict) -> dict:
         params = take["params"]
-        return {key: params.get(key) for key in ("caption", "text", "seed", "steps", "model", "speaker")}
+        meta = {key: params.get(key) for key in ("caption", "text", "seed", "steps", "model", "speaker")}
+        for key in ("voice_caption", "style_caption"):
+            if params.get(key):
+                meta[key] = params[key]
+        return meta
 
     def create(self, take: dict, name, icon=None, encode=None) -> str:
         """テイクを声として保存する。encode(voice_file) は latent を作る（GPU を使う）。"""

@@ -19,6 +19,9 @@ BOX = Path(__file__).resolve().parents[2]
 
 # Labels for Hugging Face repos this app downloads.
 KNOWN_REPOS = {
+    "Aratako/Irodori-TTS-v5-Small": "Irodori-TTS v5 Small",
+    "Aratako/Irodori-TTS-v5-Small-Quantized": "Irodori-TTS v5 Small 量子化版",
+    "Aratako/Irodori-TTS-v5-Small-MF": "Irodori-TTS v5 Small MF（MeanFlow）",
     "Aratako/Irodori-TTS-v4.1-Small": "Irodori-TTS v4.1 Small",
     "Aratako/Irodori-TTS-v4.1-Small-MF": "Irodori-TTS v4.1 Small MF（MeanFlow）",
     "j-llm/Irodori-TTS-v4.1-Small-Yomi-Tech-tuned": "Irodori-TTS v4.1 Small Yomi Tech",
@@ -89,6 +92,8 @@ def _safetensors_config(path: Path) -> dict:
 
 def _describe_config(config: dict) -> str:
     parts = []
+    if config.get("prefix_dim"):
+        parts.append("v5")
     if config.get("flow_parameterization") == "meanflow":
         parts.append("MeanFlow")
     elif config:
@@ -248,6 +253,32 @@ class ModelStorage:
                 unknown = True
             label = ("TensorRT plan: " + checkpoint_label(model)) if model else "TensorRT plan: モデル照合中 / 不明"
             detail = f"{identity.get('gpu', '?')} · TensorRT {identity.get('trt', '?')}"
+            if identity.get("generation") == "v5":
+                mode = str(identity.get("mode") or "adaln")
+                v5_labels = {
+                    "adaln": "（v5・adaLN事前計算）",
+                    "w8a8": "（v5・adaLN事前計算・W8A8）",
+                    "w8a8_bf16": "（v5・W8A8）",
+                    "fp8": "（v5・adaLN事前計算・FP8）",
+                    "int4": "（v5・INT4）",
+                    "bf16": "（v5・BF16）",
+                }
+                label += v5_labels.get(mode, f"（v5・{mode}）")
+                try:
+                    from trt_v5 import v5_env_identity
+                    v5_env = {k: v for k, v in identity.items() if k != "model"}
+                    v5_current = v5_env == v5_env_identity(mode)
+                except Exception:  # noqa: BLE001
+                    v5_current = False
+                if active_dir is not None and folder.resolve() == active_dir:
+                    status, note = "in_use", "読み込み中のモデルが使っています"
+                elif v5_current:
+                    status, note = "unused", "このモデルを TensorRT で使うときに再利用します（消すと次回変換し直し）"
+                else:
+                    status, note = "stale", "プログラムや GPU 環境が変わったため、もう使われません"
+                result.append(self._entry("trt", folder, label, detail, status,
+                                          status != "in_use" and not busy, note))
+                continue
             # INT4 の plan（trt_int4.py）は identity に variant と変換スクリプトの内容ハッシュが加わる
             int4 = identity.get("variant") == "int4"
             adaln = identity.get("variant") == "adaln"

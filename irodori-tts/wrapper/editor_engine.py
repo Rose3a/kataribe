@@ -23,7 +23,7 @@ import console_ui
 import debug_metrics
 from voicevox_engine import (Handler, VoicevoxAdapter, ROOT, ENGINE_UUID_NAMESPACE,
                               TINY_PNG, SESSION_TOKEN, MAX_BODY_BYTES, MAX_TEXT_CHARS,
-                              DEFAULT_SPEAKER_NAME, _speaker_resource_index,
+                              MAX_TEXT_CHARS_V5, DEFAULT_SPEAKER_NAME, _speaker_resource_index,
                               _speaker_uuid_index)
 from speaker_catalog import (
     _fallback_icon,
@@ -100,8 +100,8 @@ DEFAULT_AUDIO_CACHE_MB = 25
 
 
 class EditorAdapter:
-    # 既定モデル: 前のセリフから続けて生成できる Blockwise の bf16 版（FP32 版と生成結果は同じで半分の大きさ）
-    DEFAULT_SETTINGS = dict(backend="cpu", model="rose3/Irodori-TTS-v4.1-Small-Blockwise/bf16", seed=4763674,
+    # 既定モデル: Irodori-TTS v5 Small（Voice/Style 分離・インライン演技タグ・続き生成・TensorRT 対応）
+    DEFAULT_SETTINGS = dict(backend="cpu", model="Aratako/Irodori-TTS-v5-Small", seed=4763674,
                             sway_coeff=-1.0, token_split_threshold=DEFAULT_TOKEN_SPLIT_THRESHOLD,
                             token_split_bunsetsu=False,
                             stream_playback=False, blockwise=False, blockwise_lookahead=False,
@@ -139,12 +139,7 @@ class EditorAdapter:
         # モデルごとの flow_parameterization / 既定ステップ数の判定結果。
         self._model_info_cache = {}
         self.config_path = ROOT / "editor-settings.json"
-        self.settings = dict(backend="cpu", model="rose3/Irodori-TTS-v4.1-Small-Blockwise/bf16", seed=4763674,
-                             sway_coeff=-1.0, token_split_threshold=DEFAULT_TOKEN_SPLIT_THRESHOLD,
-                            token_split_bunsetsu=False,
-                            stream_playback=False, blockwise=False, blockwise_lookahead=False,
-                            default_steps=DEFAULT_STEPS_RF,
-                            audio_cache_mb=DEFAULT_AUDIO_CACHE_MB, low_vram=False, acting_tags=True)
+        self.settings = dict(self.DEFAULT_SETTINGS)
         try:
             saved = json.loads(self.config_path.read_text(encoding="utf-8"))
             if isinstance(saved, dict):
@@ -271,13 +266,18 @@ class EditorAdapter:
         return None
 
     def _download_hf_model(self, source):
-        """Hugging Face の重みをキャッシュへ取得してローカルパスを返す。"""
+        """Hugging Face の重み（と v5 の同梱 tokenizer/*）をキャッシュへ取得してローカルパスを返す。"""
         self._set_progress("downloading model from Hugging Face", 15)
         self._runtime_log(f"downloading hugging face model: {source}")
         from tts_cli import _import_runtime
-        _import_runtime()
-        from irodori_tts.inference_runtime import download_hf_checkpoint
-        path = Path(download_hf_checkpoint(source))
+        _import_runtime("v5")
+        try:
+            from irodori_tts_v5.checkpoint import download_hf_checkpoint
+            path = Path(download_hf_checkpoint(source))
+        except ValueError:
+            _import_runtime("v4")
+            from irodori_tts.inference_runtime import download_hf_checkpoint
+            path = Path(download_hf_checkpoint(source))
         self._runtime_log(f"downloaded hugging face model: {path}")
         return path
 
@@ -354,11 +354,18 @@ class EditorAdapter:
             self._runtime_log(f"model metadata unavailable: {exc}")
             config = {}
         flow = str(config.get("flow_parameterization") or "rf_velocity").strip().lower()
+        is_v5 = "prefix_dim" in config
+        use_latent_prefix = bool(config.get("use_latent_prefix"))
         info = dict(
             source=model,
             kind="hf" if self._is_hf_model_source(model) else "local",
             resolved=resolved,
             downloaded=bool(resolved),
+            generation="v5" if is_v5 else "v4",
+            v5=is_v5,
+            separateCaptions=is_v5,
+            inlineTags=is_v5,
+            continuation=is_v5,
             flowParameterization=flow,
             meanflow=flow == "meanflow",
             defaultSteps=DEFAULT_STEPS_MEANFLOW if flow == "meanflow" else DEFAULT_STEPS_RF,
@@ -367,10 +374,15 @@ class EditorAdapter:
             quantization=config.get("_quantization"),
             trtActivationScales=bool(config.get("_trt_activation_scales")),
             textTokenizerRepo=config.get("text_tokenizer_repo"),
-            # 前のセリフから続けて生成（blockwise）できるモデルか（Irodori-TTS-v4.1-Small-Blockwise など）
-            blockwise=bool(config.get("use_latent_prefix")),
+            # 前のセリフから続けて生成（blockwise / v5 continuation）できるモデルか
+            blockwise=bool(use_latent_prefix or is_v5),
+            blockwiseLookahead=use_latent_prefix,
+            maxTextChars=MAX_TEXT_CHARS_V5 if is_v5 else MAX_TEXT_CHARS,
         )
         known = {
+            "Aratako/Irodori-TTS-v5-Small": ("MIT", "https://huggingface.co/Aratako/Irodori-TTS-v5-Small"),
+            "Aratako/Irodori-TTS-v5-Small-Quantized": ("MIT", "https://huggingface.co/Aratako/Irodori-TTS-v5-Small-Quantized"),
+            "Aratako/Irodori-TTS-v5-Small-MF": ("MIT", "https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF"),
             "Aratako/Irodori-TTS-v4.1-Small": ("MIT", "https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small"),
             "Aratako/Irodori-TTS-v4.1-Small-MF": ("MIT", "https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF"),
             # 重み・コードは MIT。埋め込みの読み辞書は JMdict 由来で CC BY-SA 4.0（© EDRDG）。
@@ -411,7 +423,7 @@ class EditorAdapter:
                 info = {}
             quantization = info.get("quantization")
             # INT4（torchao int4-weight-only）は INT4 の DequantizeLinear に組み直して plan にする
-            # （trt_int4.py）。W8A8 は活性スケールがメタデータにあるものだけ Q/DQ にできる（trt_int8.py）。
+            # （trt_int4.py / trt_v5.py）。W8A8 は活性スケールがメタデータにあるものだけ Q/DQ にできる（trt_int8.py）。
             # それ以外の INT8・FP8 は変換先が無いので CUDA で使う。
             trt_ready = quantization == "int4_weight_only" or (
                 quantization == "int8_dynamic_activation_int8_weight" and info.get("trtActivationScales"))
@@ -424,6 +436,10 @@ class EditorAdapter:
                 info = self.model_info(model)
             except Exception:  # noqa: BLE001 - 判定できなければ読み込み時のエラーに任せる
                 info = {}
+            if info.get("generation") == "v5" or info.get("v5"):
+                raise ValueError(
+                    "Irodori-TTS v5 モデルは現在 Radeon (DirectML) エンジンに未対応です。"
+                    "CPU を選んでください")
             # DirectML の作業プロセスは通常の重み（FP32 / bf16）だけを読める。量子化モデルは読み込みで落ちる。
             if info.get("quantization"):
                 raise ValueError(
@@ -470,11 +486,11 @@ class EditorAdapter:
         return value
 
     @staticmethod
-    def _line_cfg_range(query):
-        """CFG をかける範囲（0〜1、既定 0.75）。cfg_min_t への換算は voicevox_engine._cfg_min_t。"""
-        raw = query.get("irodori_cfg_range", 0.75)
+    def _line_cfg_range(query, default=0.75):
+        """CFG をかける範囲（0〜1。v4 既定 0.75、v5 既定 1.0）。cfg_min_t への換算は voicevox_engine._cfg_min_t。"""
+        raw = query.get("irodori_cfg_range", default)
         try:
-            value = float(0.75 if raw is None else raw)
+            value = float(default if raw is None else raw)
         except (TypeError, ValueError) as exc:
             raise ValueError("irodori_cfg_range must be a number") from exc
         if not math.isfinite(value) or not 0.0 <= value <= 1.0:
@@ -537,10 +553,13 @@ class EditorAdapter:
             "start synthesize": 76,
             "prepare_lora": 77,
             "tokenize_text": 80,
+            "tokenize": 80,
             "prepare_reference": 82,
+            "prepare_continuation": 84,
             "predict_duration": 85,
             "encode_prefix": 87,
             "sample_rf": 90,
+            "sample_meanflow": 90,
             "unpatchify_latent": 93,
             "decode_latent": 96,
             "silentcipher_watermark": 98,
@@ -644,8 +663,9 @@ class EditorAdapter:
         text = str(value.get("text") or "").strip()
         if not text:
             raise ValueError("text is required")
-        if MAX_TEXT_CHARS and len(text) > MAX_TEXT_CHARS:
-            raise ValueError(f"text is too long: {len(text)} > {MAX_TEXT_CHARS}")
+        max_chars = MAX_TEXT_CHARS_V5 if self._model_generation() == "v5" else MAX_TEXT_CHARS
+        if max_chars and len(text) > max_chars:
+            raise ValueError(f"text is too long: {len(text)} > {max_chars}")
         if not self.timeline_reader.available:
             # 初回利用時にモデルを取得する。待ち切れなくても取得は続くので、
             # 次の要求（もう一度読み込む等）で揃っていれば使える。
@@ -715,6 +735,18 @@ class EditorAdapter:
             delegate = self.delegate
         return getattr(delegate, "text_tokenizer_repo", None) if delegate is not None else None
 
+    @property
+    def model_generation(self):
+        """読み込み中または選択中モデルの世代（'v5' / 'v4' / None）。"""
+        if hasattr(self, "state_lock"):
+            with self.state_lock:
+                delegate = getattr(self, "delegate", None)
+        else:
+            delegate = getattr(self, "delegate", None)
+        if delegate is not None:
+            return getattr(delegate, "model_generation", "v4")
+        return self._model_generation()
+
     def token_split_state(self, settings, model_info):
         """語彙分割が選択中のモデルに効くか（画面の表示用）。読み込み前はメタデータから判定する。"""
         threshold = settings.get("token_split_threshold", DEFAULT_TOKEN_SPLIT_THRESHOLD)
@@ -722,8 +754,12 @@ class EditorAdapter:
             delegate = self.delegate
         repo = (getattr(delegate, "text_tokenizer_repo", None) if delegate is not None
                 else model_info.get("textTokenizerRepo"))
+        generation = (getattr(delegate, "model_generation", None) if delegate is not None
+                      else model_info.get("generation"))
         import bunsetsu
-        return {"threshold": threshold, "applies": token_split_applies(repo), "modelTokenizer": repo,
+        return {"threshold": threshold,
+                "applies": token_split_applies(repo, model_generation=generation),
+                "modelTokenizer": repo,
                 "bunsetsu": bool(settings.get("token_split_bunsetsu", False)),
                 "bunsetsuAvailable": bunsetsu.available()}
 
@@ -829,21 +865,26 @@ class EditorAdapter:
             self._runtime_log(f"model metadata refresh skipped: {exc}")
         plan = self._plan_path()
         if self.settings['backend'] == 'trt':
-            from trt_int4 import is_int4_checkpoint
-            from trt_int8 import is_w8a8_checkpoint
-            if is_int4_checkpoint(local_model):
-                from trt_int4 import ensure_plan
-            elif is_w8a8_checkpoint(local_model):
-                from trt_int8 import ensure_plan
+            from trt_v5 import is_v5_checkpoint
+            if is_v5_checkpoint(local_model):
+                from trt_v5 import ensure_plan as ensure_v5_plan
+                plan = ensure_v5_plan(local_model, self._set_progress, self._runtime_log)
             else:
-                from trt_cache import ensure_plan
-            import trt_adaln
-            if trt_adaln.usable(local_model):
-                # adaLN を事前計算にした plan（DiT 1回 約16%、sample_rf −6〜14%）。作れなければ従来の plan。
-                plan, _ = trt_adaln.ensure_plan_or_fallback(
-                    local_model, self._set_progress, self._runtime_log, ensure_plan)
-            else:
-                plan = ensure_plan(local_model, self._set_progress, self._runtime_log)
+                from trt_int4 import is_int4_checkpoint
+                from trt_int8 import is_w8a8_checkpoint
+                if is_int4_checkpoint(local_model):
+                    from trt_int4 import ensure_plan
+                elif is_w8a8_checkpoint(local_model):
+                    from trt_int8 import ensure_plan
+                else:
+                    from trt_cache import ensure_plan
+                import trt_adaln
+                if trt_adaln.usable(local_model):
+                    # adaLN を事前計算にした plan（DiT 1回 約16%、sample_rf −6〜14%）。作れなければ従来の plan。
+                    plan, _ = trt_adaln.ensure_plan_or_fallback(
+                        local_model, self._set_progress, self._runtime_log, ensure_plan)
+                else:
+                    plan = ensure_plan(local_model, self._set_progress, self._runtime_log)
             self._active_plan = Path(plan)
             self._prepare_trt_codec()
         return VoicevoxAdapter(self.settings["backend"], 50125, resolve_embed_dirs(),
@@ -901,6 +942,13 @@ class EditorAdapter:
         except Exception:  # noqa: BLE001
             return None
 
+    def _model_generation(self):
+        """選択中モデルの世代（'v5' / 'v4'）。判定できなければ None。"""
+        try:
+            return self.model_info().get("generation")
+        except Exception:  # noqa: BLE001
+            return None
+
     @staticmethod
     def _usable_speakers(cassette, speaker_dim):
         """話者ファイルは作成したモデル専用なので、次元が合う話者だけを出す。"""
@@ -912,8 +960,10 @@ class EditorAdapter:
 
     def refresh(self):
         speaker_dim = self._model_speaker_dim()
+        model_gen = self._model_generation()
         with self.speaker_lock:
-            cassette = SpeakerCassette(resolve_embed_dirs(), preferred_dim=speaker_dim)
+            cassette = SpeakerCassette(resolve_embed_dirs(), preferred_dim=speaker_dim,
+                                       preferred_generation=model_gen)
             names = self._usable_speakers(cassette, speaker_dim)
             id_to_name = {0: ""}
             speakers_json = []
@@ -941,13 +991,22 @@ class EditorAdapter:
                 credit = credit_for(source) if source else None
                 policy = policy_for(source) if source else None
                 folder = cassette.folder_for(name) if name else None
+                gen_fn = getattr(cassette, "generation_for", None)
+                match_fn = getattr(cassette, "generation_match_for", None)
+                tokens_fn = getattr(cassette, "tokens_for", None)
+                speaker_gen = gen_fn(name) if (name and gen_fn) else None
+                gen_match = match_fn(name, model_gen) if (name and match_fn) else None
+                speaker_tokens = tokens_fn(name) if (name and tokens_fn) else None
                 speakers_json.append(dict(name=label, speaker_uuid=str(uid),
                     styles=[dict(name="ノーマル", id=sid, type="talk")], version="0.2.0",
                     icon=encoded, portrait=portrait[1] if portrait else encoded,
                     mouth_open=mouth[1] if mouth else None,
                     blink=blink[1] if blink else None,
                     mouth_parts=mouth_parts, credit=credit, policy=policy,
-                    irodori_folder=folder))
+                    irodori_folder=folder,
+                    irodori_speaker_generation=speaker_gen,
+                    irodori_generation_match=gen_match,
+                    irodori_speaker_tokens=speaker_tokens))
             # エディタはここで話者一覧を独自に組み立てる。話者IDは保ったまま
             # 表示順だけを入れ替え、初回の既定話者をつくよみちゃんにする。
             speakers_json.sort(
@@ -969,7 +1028,8 @@ class EditorAdapter:
 
     def mix_speakers(self):
         speaker_dim = self._model_speaker_dim()
-        cassette = SpeakerCassette(resolve_embed_dirs(), preferred_dim=speaker_dim)
+        cassette = SpeakerCassette(resolve_embed_dirs(), preferred_dim=speaker_dim,
+                                   preferred_generation=self._model_generation())
         # 声づくりの声は埋め込みを持たないので、マージには使えない
         return [dict(id=name, name=display_name_for(name))
                 for name in self._usable_speakers(cassette, speaker_dim)
@@ -998,24 +1058,28 @@ class EditorAdapter:
             raise ValueError("mix request must be an object")
         return compose_speaker_mix(
             payload.get("tokens"),
-            SpeakerCassette(resolve_embed_dirs(), preferred_dim=self._model_speaker_dim()))
+            SpeakerCassette(resolve_embed_dirs(), preferred_dim=self._model_speaker_dim(),
+                            preferred_generation=self._model_generation()))
 
     def mix_preview(self, payload):
         text = payload.get("text") if isinstance(payload, dict) else None
-        if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_CHARS:
-            raise ValueError(f"text must contain 1 to {MAX_TEXT_CHARS} characters")
+        max_chars = MAX_TEXT_CHARS_V5 if self._model_generation() == "v5" else MAX_TEXT_CHARS
+        if not isinstance(text, str) or not text.strip() or len(text) > max_chars:
+            raise ValueError(f"text must contain 1 to {max_chars} characters")
         tensor = self._mix_tensor(payload)
         with self.operation_lock:
             if self.delegate is None:
                 self.delegate = self._build_delegate()
             with self.delegate.lock:
                 output = io.BytesIO()
+                is_v5 = getattr(self.delegate, "model_generation", "v4") == "v5"
                 self.delegate.tts.synthesize(
                     text=text.strip(), speaker="", out_wav=output,
                     seed=int(self.settings["seed"]),
                     num_steps=self._default_steps(),
-                    cfg_scale_text=3.0, cfg_scale_speaker=3.0,
+                    cfg_scale_text=3.0, cfg_scale_speaker=(5.0 if is_v5 else 3.0),
                     cfg_scale_caption=3.0,
+                    cfg_min_t=(0.5 if is_v5 else 0.625),
                     speaker_tensor_override=tensor,
                 )
                 return output.getvalue()
@@ -1028,12 +1092,15 @@ class EditorAdapter:
         if not tensor.any():
             raise ValueError("at least one token must contain a speaker")
         from safetensors.torch import save_file
+        generation = self._model_generation()
+        gen_tag = ".v5" if generation == "v5" else ""
         folder = SPEAKER_DIR / name
-        target = folder / f"{name}.speaker.safetensors"
+        target = folder / f"{name}{gen_tag}.speaker.safetensors"
         if target.exists():
             raise ValueError("speaker name already exists")
         folder.mkdir(parents=True, exist_ok=True)
-        save_file({"speaker_embedding": tensor.contiguous()}, str(target))
+        meta = {"irodori_generation": generation} if generation in ("v4", "v5") else None
+        save_file({"speaker_embedding": tensor.contiguous()}, str(target), metadata=meta)
         (folder / f"{name}.mix.json").write_text(
             json.dumps({"version": 1, "tokens": payload["tokens"]}, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -1079,7 +1146,9 @@ class EditorAdapter:
             additional.append((added, strength_of(entry.get("strength"))))
 
         speaker_dim = self._model_speaker_dim()
-        cassette = SpeakerCassette(resolve_embed_dirs(), preferred_dim=speaker_dim)
+        generation = self._model_generation()
+        cassette = SpeakerCassette(resolve_embed_dirs(), preferred_dim=speaker_dim,
+                                   preferred_generation=generation)
         if cassette.has(name):
             raise ValueError(f"「{name}」という話者はもうあります。別の名前にしてください")
         tensor = mix_line_speakers(cassette, base, base_strength, additional, speaker_dim)
@@ -1089,14 +1158,16 @@ class EditorAdapter:
             tensor = tensor[0]
         from safetensors.torch import save_file
         folder = SPEAKER_DIR / LINE_MIX_FOLDER
+        gen_tag = ".v5" if generation == "v5" else ""
         width = f".{tensor.shape[-1]}" if speaker_dim else ""
-        target = folder / f"{name}{width}.speaker.safetensors"
+        target = folder / f"{name}{gen_tag}{width}.speaker.safetensors"
         recipe = folder / f"{name}.line-mix.json"
         if target.exists() or recipe.exists():
             raise ValueError(f"「{name}」という話者はもうあります。別の名前にしてください")
         folder.mkdir(parents=True, exist_ok=True)
         # dtype もそのまま（bf16）で保存する。読み込んだ値が合成時の値と1ビットも違わないように
-        save_file({"speaker_embedding": tensor.contiguous()}, str(target))
+        meta = {"irodori_generation": generation} if generation in ("v4", "v5") else None
+        save_file({"speaker_embedding": tensor.contiguous()}, str(target), metadata=meta)
         recipe.write_text(json.dumps({
             "version": 1,
             "speaker": base,
@@ -1119,6 +1190,8 @@ class EditorAdapter:
             self.voice_takes.put(wav, dict(
                 text=str(query.get("irodori_text") or query.get("kana") or ""),
                 caption=str(query.get("irodori_caption") or ""),
+                voice_caption=str(query.get("irodori_voice_caption") or ""),
+                style_caption=str(query.get("irodori_style_caption") or ""),
                 seed=query.get("irodori_seed"), steps=query.get("irodori_steps"),
                 model=model, speaker=speaker), key=key)
         except Exception as exc:  # noqa: BLE001 - 覚えておけなくても合成は失敗させない
@@ -1279,12 +1352,13 @@ class EditorAdapter:
             line_steps = self._line_steps(query)
             line_schedule = self._line_schedule(query)
             line_seconds = self._line_seconds(query)
+            is_v5 = getattr(self.delegate, "model_generation", "v4") == "v5"
             query.update(irodori_steps=line_steps,
                          irodori_seconds=line_seconds,
                          irodori_cfg_text=self._line_cfg(query, "irodori_cfg_text", 3.0),
-                         irodori_cfg_speaker=self._line_cfg(query, "irodori_cfg_speaker", 3.0),
+                         irodori_cfg_speaker=self._line_cfg(query, "irodori_cfg_speaker", 5.0 if is_v5 else 3.0),
                          irodori_cfg_caption=self._line_cfg(query, "irodori_cfg_caption", 3.0),
-                         irodori_cfg_range=self._line_cfg_range(query),
+                         irodori_cfg_range=self._line_cfg_range(query, default=(1.0 if is_v5 else 0.75)),
                          irodori_schedule=line_schedule,
                          irodori_sway_coeff=float(self.settings["sway_coeff"]))
             if "irodori_seed" not in query:

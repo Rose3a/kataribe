@@ -15,7 +15,10 @@ fugashi か辞書が無ければ何もしない（available() が False）。
 """
 from __future__ import annotations
 
+import re
 import threading
+
+_ANNOTATION_TAG_PATTERN = re.compile(r"\[[^\[\]]*\]|<[^<>]*>")
 
 SPLIT_MARK = "⁣"  # INVISIBLE SEPARATOR（token_split.SPLIT_MARK と同じ）
 # 付属語。このあとに文節の頭（下の NOT_HEAD 以外）が来たら区切る。
@@ -64,7 +67,13 @@ def boundaries(text: str) -> list[int]:
             continue
         spans.append((start, pos1))
         pos = start + len(surface)
-    return [b[0] for a, b in zip(spans, spans[1:]) if a[1] in FUZOKU and b[1] not in NOT_HEAD]
+    raw = [b[0] for a, b in zip(spans, spans[1:]) if a[1] in FUZOKU and b[1] not in NOT_HEAD]
+    if not raw or ("[" not in text and "<" not in text):
+        return raw
+    tag_spans = [(m.start(), m.end()) for m in _ANNOTATION_TAG_PATTERN.finditer(text)]
+    if not tag_spans:
+        return raw
+    return [pos for pos in raw if not any(s < pos < e for s, e in tag_spans)]
 
 
 def mark(text: str) -> str:

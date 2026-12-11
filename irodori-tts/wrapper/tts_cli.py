@@ -8,9 +8,11 @@ in via IRODORI_BACKEND=torch.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import os
+import re
 import sys
 import time
 import threading
@@ -48,11 +50,16 @@ BLOCKWISE_EDGE_CAP_FRAMES = 12.0
 BLOCKWISE_LEAD_AFTER_STOP = 20
 BLOCKWISE_LEAD_CONTINUING = 2
 BLOCKWISE_STOP_CHARS = "。！？!?…」』）)"
+# v5 continuation: 1回目の時間予測は本家と同一にし、フレーム上限でぶつ切りになった行だけ
+# 自動で1回長めにリトライする。生成後の先頭の余剰無音は前の行の末尾無音と合わせて V5_CONT_GAP_MAX 秒までに整える。
+V5_CONT_GAP_MAX = 0.35
+_TRAILING_TAGS_RE = re.compile(r"(?:\s*(?:</?[a-zA-Z0-9_-]+>|\[[^\[\]]*\]))+\s*$")
 
 
 def blockwise_lead_frames(prev_text: Optional[str]) -> int:
     """前のセリフの終わり方から余白を決める。文が分からないときは言い切りの扱い（従来どおり）。"""
-    last = (prev_text or "").rstrip()[-1:]
+    cleaned = _TRAILING_TAGS_RE.sub("", (prev_text or "").rstrip()).rstrip()
+    last = cleaned[-1:]
     if not last or last in BLOCKWISE_STOP_CHARS:
         return BLOCKWISE_LEAD_AFTER_STOP
     return BLOCKWISE_LEAD_CONTINUING
@@ -113,14 +120,52 @@ def env_path_list(name: str) -> list[Path]:
     return [Path(raw).expanduser()]
 
 
-def _import_runtime():
-    """Wire sys.path so both the irodori_tts package and the lab helpers
-    are importable. Both live under IRODORI_RUNTIME_DIR (default:
-    <repo>/runtime): the package in Irodori-TTS-Aratako/irodori_tts/,
-    the lab helpers in trt-lab-20260905/. Both directories are added
-    explicitly.
+def is_v5_config(config: dict | None) -> bool:
+    """Return True if a checkpoint model_config dict belongs to Irodori-TTS v5."""
+    return isinstance(config, dict) and "prefix_dim" in config
+
+
+def checkpoint_generation(path: str | Path | None) -> str:
+    """Detect checkpoint generation ('v5' or 'v4') from safetensors metadata or .pt config."""
+    if not path:
+        return "v4"
+    p = Path(path)
+    if not p.is_file():
+        return "v4"
+    try:
+        suffix = p.suffix.lower()
+        if suffix == ".safetensors":
+            from safetensors import safe_open
+            with safe_open(str(p), framework="pt", device="cpu") as f:
+                meta = f.metadata() or {}
+            raw = meta.get("config_json")
+            if raw:
+                return "v5" if is_v5_config(json.loads(raw)) else "v4"
+        elif suffix == ".pt":
+            payload = torch.load(str(p), map_location="cpu", weights_only=True)
+            if isinstance(payload, dict) and is_v5_config(payload.get("model_config")):
+                return "v5"
+    except Exception:  # noqa: BLE001 - unreadable/unknown defaults to v4
+        pass
+    return "v4"
+
+
+def _import_runtime(generation: str = "v4"):
+    """Wire sys.path so the selected runtime generation ('v4' or 'v5') is importable.
+
+    v4 lives under IRODORI_RUNTIME_DIR (default: <repo>/runtime): irodori_tts/ in
+    trt-lab/repo/ or Irodori-TTS-Aratako/. v5 lives in <runtime>/irodori-v5/irodori_tts_v5/.
     """
     runtime_dir = env_path("IRODORI_RUNTIME_DIR", DEFAULT_RUNTIME_DIR)
+    local_runtime = Path(__file__).resolve().parents[2] / "runtime"
+    if generation == "v5":
+        for candidate in (runtime_dir / "irodori-v5", local_runtime / "irodori-v5"):
+            if (candidate / "irodori_tts_v5").is_dir() and str(candidate) not in sys.path:
+                sys.path.insert(0, str(candidate))
+        from irodori_tts_v5.inference_runtime import (
+            InferenceRuntime, RuntimeKey, SamplingRequest, save_wav,
+        )
+        return runtime_dir, InferenceRuntime, RuntimeKey, SamplingRequest, save_wav
     candidates = (
         runtime_dir / "Irodori-TTS-Aratako",
         runtime_dir / "Irodori-TTS-Aratako" / "source",
@@ -130,7 +175,6 @@ def _import_runtime():
     )
     # A launcher from an older installation may leave IRODORI_RUNTIME_DIR set
     # to a path that no longer exists. Always keep this checkout self-contained.
-    local_runtime = Path(__file__).resolve().parents[2] / "runtime"
     candidates += (
         local_runtime / "trt-lab" / "repo",
         local_runtime / "trt-lab",
@@ -205,31 +249,36 @@ def resolve_embed_dirs(extra: Iterable[Path] = ()) -> list[Path]:
 
 
 # ---------------------------------------------------------------- cassette
-# (path, mtime, size) -> speaker embedding width; the model switch re-reads the list.
-_SPEAKER_DIM_CACHE: dict[tuple[str, int, int], int] = {}
+# (path, mtime, size) -> (speaker embedding width, generation)
+_SPEAKER_META_CACHE: dict[tuple[str, int, int], tuple[Optional[int], str]] = {}
 
 
 class SpeakerCassette:
     """Lazy GPU cache of *.speaker.safetensors. Validates shape and dtype.
 
-    One speaker may have an embedding per model width, e.g.
-    ``tsukuyomi.speaker.safetensors`` (768, v4.1 Small) and
-    ``tsukuyomi.1280.speaker.safetensors`` (1280, v4-Large).  Both are the
-    speaker ``tsukuyomi``; lookups return the variant matching
-    ``preferred_dim`` (the loaded model's width), so the speaker ID, images and
-    credits stay the same when the model changes.
+    One speaker may have an embedding per model generation/width, e.g.
+    ``tsukuyomi.speaker.safetensors`` (768, v4.1 Small),
+    ``tsukuyomi.v5.speaker.safetensors`` (768, v5 Small), and
+    ``tsukuyomi.1280.speaker.safetensors`` (1280, v4-Large).  All are the
+    speaker ``tsukuyomi``; lookups prefer the variant matching
+    ``preferred_dim`` and ``preferred_generation`` (falling back to a
+    same-width embedding from another generation when no generation-specific
+    file exists), so speaker IDs, images and credits stay the same when the
+    model changes.
     """
 
-    def __init__(self, embed_dirs: Iterable[Path], preferred_dim: Optional[int] = None):
+    def __init__(self, embed_dirs: Iterable[Path], preferred_dim: Optional[int] = None,
+                 preferred_generation: Optional[str] = None):
         self.embed_dirs = [Path(d).expanduser().resolve() for d in embed_dirs]
         self.preferred_dim = preferred_dim
+        self.preferred_generation = preferred_generation
         self._cache: dict[Path, torch.Tensor] = {}
         # name -> [(path, root), ...] in scan order; the first is the default.
         self._variants: dict[str, list[tuple[Path, Path]]] = {}
         self._scan()
 
     def _scan(self) -> None:
-        from speaker_catalog import has_width_tag, speaker_stem
+        from speaker_catalog import has_variant_tag, speaker_stem
         for d in self.embed_dirs:
             if not d.exists():
                 continue
@@ -238,10 +287,10 @@ class SpeakerCassette:
             # 声づくりで保存した声（参照音声＋エンコード結果。voice_design.py）
             for p in sorted(d.rglob("*.voice.json")):
                 self._variants.setdefault(speaker_stem(p), []).append((p, d))
-        # Without a known model width, the untagged file (the original
-        # v4.1 Small embedding) stays the default, not ``name.1280``.
+        # Without a known model generation/width, the untagged file (the original
+        # v4.1 Small embedding) stays the default, not ``name.1280`` or ``name.v5``.
         for variants in self._variants.values():
-            variants.sort(key=lambda item: has_width_tag(item[0]))
+            variants.sort(key=lambda item: has_variant_tag(item[0]))
         # Convenience aliases: also expose each embedding under its
         # bare "fairy" name so callers can pass either "fairy" or
         # "fairy.speaker". The first one wins.
@@ -252,7 +301,8 @@ class SpeakerCassette:
         for alias, variants in aliases.items():
             self._variants.setdefault(alias, variants)
 
-    def _select(self, name: str, dim: Optional[int] = None) -> tuple[Path, Path]:
+    def _select(self, name: str, dim: Optional[int] = None,
+                generation: Optional[str] = None) -> tuple[Path, Path]:
         if name not in self._variants:
             raise FileNotFoundError(
                 f"speaker embedding not found: {name}\n"
@@ -260,11 +310,22 @@ class SpeakerCassette:
                 f"available: {self.speakers}"
             )
         variants = self._variants[name]
-        want = dim if dim is not None else self.preferred_dim
-        if want is not None and len(variants) > 1:
-            for variant in variants:
-                if _embedding_width(variant[0]) == want:
-                    return variant
+        want_dim = dim if dim is not None else self.preferred_dim
+        want_gen = generation if generation is not None else self.preferred_generation
+        if len(variants) > 1 and (want_dim is not None or want_gen is not None):
+            if want_dim is not None:
+                if want_gen is not None:
+                    for variant in variants:
+                        v_dim, v_gen = _embedding_meta(variant[0])
+                        if v_dim == want_dim and v_gen == want_gen:
+                            return variant
+                for variant in variants:
+                    if _embedding_width(variant[0]) == want_dim:
+                        return variant
+            elif want_gen is not None:
+                for variant in variants:
+                    if _embedding_generation(variant[0]) == want_gen:
+                        return variant
         return variants[0]
 
     @property
@@ -275,8 +336,9 @@ class SpeakerCassette:
     def dirs(self) -> list[Path]:
         return list(self.embed_dirs)
 
-    def path_for(self, name: str, dim: Optional[int] = None) -> Path:
-        return self._select(name, dim)[0]
+    def path_for(self, name: str, dim: Optional[int] = None,
+                 generation: Optional[str] = None) -> Path:
+        return self._select(name, dim, generation)[0]
 
     def folder_for(self, name: str) -> str | None:
         """Return the speaker's path below its configured root, if any.
@@ -309,11 +371,12 @@ class SpeakerCassette:
             return voice_design.display_name(self.path_for(name))
         return display_name_for(name)
 
-    def get(self, name: str, dim: Optional[int] = None) -> torch.Tensor:
+    def get(self, name: str, dim: Optional[int] = None,
+            generation: Optional[str] = None) -> torch.Tensor:
         if self.is_voice(name):
             raise ValueError(
                 f"「{self.display_name(name)}」は声づくりの声なので、追加話者や話者マージには使えません")
-        path = self.path_for(name, dim)
+        path = self.path_for(name, dim, generation)
         cached = self._cache.get(path)
         if cached is not None:
             return cached
@@ -332,13 +395,43 @@ class SpeakerCassette:
         return name in self._variants
 
     def dim_for(self, name: str) -> Optional[int]:
-        """Embedding width of the variant in use (768 for v4.1 Small speakers)."""
+        """Embedding width of the variant in use (768 for v4.1/v5 Small speakers)."""
         if self.is_voice(name):
             return None  # 参照音声なので、どのモデルでも使える
         try:
             return _embedding_width(self.path_for(name))
         except FileNotFoundError:
             return None
+
+    def tokens_for(self, name: str) -> Optional[int]:
+        """Speaker token count of the variant in use (e.g. 64 or 16), or None for voice designs."""
+        if self.is_voice(name):
+            return None
+        try:
+            return _embedding_tokens(self.path_for(name))
+        except FileNotFoundError:
+            return None
+
+    def generation_for(self, name: str) -> Optional[str]:
+        """Generation of the selected speaker variant ('v5', 'v4', 'voice', or None)."""
+        if self.is_voice(name):
+            return "voice"
+        try:
+            return _embedding_generation(self.path_for(name))
+        except FileNotFoundError:
+            return None
+
+    def generation_match_for(self, name: str, target_generation: Optional[str] = None) -> Optional[str]:
+        """Compatibility status against target_generation: 'universal', 'exact', or 'fallback'."""
+        if self.is_voice(name):
+            return "universal"
+        gen = self.generation_for(name)
+        if gen is None:
+            return None
+        target = target_generation if target_generation is not None else self.preferred_generation
+        if not target or gen == target:
+            return "exact"
+        return "fallback"
 
     def refresh(self) -> None:
         """Re-scan the search paths and drop the GPU cache."""
@@ -347,18 +440,47 @@ class SpeakerCassette:
         self._scan()
 
 
-def _embedding_width(path: Path) -> Optional[int]:
-    """Embedding width from the file header; None if it cannot be read."""
+def _embedding_header_info(path: Path) -> tuple[Optional[int], str, Optional[int]]:
+    """(embedding width, generation 'v4'/'v5', token count) from the file header and name."""
     from safetensors import safe_open
+    from speaker_catalog import speaker_generation_from_name
     try:
         stat = path.stat()
         key = (str(path), stat.st_mtime_ns, stat.st_size)
-        if key not in _SPEAKER_DIM_CACHE:
+        if key not in _SPEAKER_META_CACHE:
             with safe_open(str(path), framework="pt", device="cpu") as f:
-                _SPEAKER_DIM_CACHE[key] = int(f.get_slice("speaker_embedding").get_shape()[-1])
-        return _SPEAKER_DIM_CACHE[key]
+                shape = f.get_slice("speaker_embedding").get_shape()
+                width = int(shape[-1])
+                tokens = int(shape[-2]) if len(shape) >= 2 else None
+                meta = f.metadata() or {}
+            gen = str(meta.get("irodori_generation") or "").strip().lower()
+            if gen not in ("v4", "v5"):
+                gen = speaker_generation_from_name(path) or "v4"
+            _SPEAKER_META_CACHE[key] = (width, gen, tokens)
+        return _SPEAKER_META_CACHE[key]
     except Exception:  # noqa: BLE001 - unreadable files are rejected at synthesis
-        return None
+        return None, speaker_generation_from_name(path) or "v4", None
+
+
+def _embedding_meta(path: Path) -> tuple[Optional[int], str]:
+    """(embedding width, generation 'v4'/'v5') from the file header and name."""
+    width, gen, _ = _embedding_header_info(path)
+    return width, gen
+
+
+def _embedding_width(path: Path) -> Optional[int]:
+    """Embedding width from the file header; None if it cannot be read."""
+    return _embedding_header_info(path)[0]
+
+
+def _embedding_generation(path: Path) -> str:
+    """Embedding generation ('v4' or 'v5') from safetensors metadata or filename."""
+    return _embedding_header_info(path)[1]
+
+
+def _embedding_tokens(path: Path) -> Optional[int]:
+    """Speaker token count from the file header; None if it cannot be read."""
+    return _embedding_header_info(path)[2]
 
 
 def _plan_max_ref_seconds(engine, runtime) -> Optional[float]:
@@ -446,8 +568,8 @@ class _PrefixToCaption:
         return self.adapter(**kw)
 
 
-def _avoid_cudnn_attention() -> None:
-    """PyTorch 側の attention（irodori_tts.attention）で cuDNN の SDPA を使わない。
+def _avoid_cudnn_attention(generation: str = "v4") -> None:
+    """PyTorch 側の attention（irodori_tts / irodori_tts_v5）で cuDNN の SDPA を使わない。
 
     cuDNN は形が変わるたびに実行計画を作り直し、そのたびに約0.8秒かかる（RTX 3060・Windows）。
     セリフの長さ・前のセリフ（prefix）の長さは毎回違うので、ほぼ毎回これを払っていた:
@@ -458,7 +580,10 @@ def _avoid_cudnn_attention() -> None:
     if os.environ.get("IRODORI_CUDNN_ATTENTION") == "1":
         return
     from torch.nn.attention import SDPBackend
-    from irodori_tts import attention
+    if generation == "v5":
+        from irodori_tts_v5 import attention
+    else:
+        from irodori_tts import attention
     attention._SDPA_PRIORITY[:] = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
 
 
@@ -479,26 +604,39 @@ class TorchBackend:
 
     def __init__(self, device: Optional[str] = None):
         os.environ.setdefault("HF_HOME", str(env_path("IRODORI_HF_HOME", DEFAULT_HF_HOME)))
-        _, InferenceRuntime, RuntimeKey, _, _ = _import_runtime()
         checkpoint = env_path("IRODORI_CHECKPOINT", DEFAULT_CHECKPOINT)
+        self.generation = checkpoint_generation(checkpoint)
+        _, InferenceRuntime, RuntimeKey, _, _ = _import_runtime(self.generation)
         if device not in (None, "cpu", "cuda"):
             raise ValueError(f"unsupported torch device: {device}")
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA backend requested, but torch.cuda.is_available() is False")
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         if self.device == "cuda":
-            _avoid_cudnn_attention()
-        self.runtime = InferenceRuntime.from_key(RuntimeKey(
-            checkpoint=str(checkpoint),
-            model_device=self.device,
-            model_precision="bf16" if self.device == "cuda" else "fp32",
-            codec_device=self.device,
-            codec_precision="bf16" if self.device == "cuda" else "fp32",
-            codec_deterministic_encode=True,
-            codec_deterministic_decode=True,
-            compile_model=False,
-            compile_dynamic=False,
-        ))
+            _avoid_cudnn_attention(self.generation)
+        if self.generation == "v5":
+            self.runtime = InferenceRuntime.from_key(RuntimeKey(
+                checkpoint=str(checkpoint),
+                model_device=self.device,
+                model_precision="bf16" if self.device == "cuda" else "fp32",
+                codec_device=self.device,
+                codec_precision="bf16" if self.device == "cuda" else "fp32",
+                codec_deterministic_encode=True,
+                codec_deterministic_decode=True,
+                split_rare_tokens=False,
+            ))
+        else:
+            self.runtime = InferenceRuntime.from_key(RuntimeKey(
+                checkpoint=str(checkpoint),
+                model_device=self.device,
+                model_precision="bf16" if self.device == "cuda" else "fp32",
+                codec_device=self.device,
+                codec_precision="bf16" if self.device == "cuda" else "fp32",
+                codec_deterministic_encode=True,
+                codec_deterministic_decode=True,
+                compile_model=False,
+                compile_dynamic=False,
+            ))
         self.stream_decoder = StreamingDecode.install(self.runtime)
         # TrtBackend と同じく常駐の1スレッドで合成する（cuDNN などはスレッドごとに初回コストがある）。
         self._worker = _ResidentWorker()
@@ -528,6 +666,8 @@ class TorchBackend:
             moved += vram_trim.park_on_demand(self.runtime.codec.model.encoder, "cuda")
             if vram_trim.text_on_cpu_enabled(low_vram):
                 moved += vram_trim.park_text_backbone(model, "cuda")
+                if getattr(self, "generation", "v4") == "v5":
+                    moved += vram_trim.park_caption_backbone(model, "cuda")
             if vram_trim.low_vram_flag("IRODORI_PREFIX_ON_DEMAND", low_vram):
                 moved += vram_trim.park_prefix_encoder(model, "cuda")
             self.stream_decoder.chunk_frames = int(os.environ.get("IRODORI_CODEC_CHUNK_FRAMES", "150")) or None
@@ -541,7 +681,7 @@ class TorchBackend:
         # IrodoriTTS.synthesize has already put the speaker tensor on the request.
         try:
             with self.busy:
-                if length_check == "on":
+                if length_check == "on" and getattr(self, "generation", "v4") != "v5":
                     # 長さの測り直し（2 パス）。TensorRT には無い（中の注意を取り出せない）
                     import length_check as lc
                     result, info = self._worker.run(lambda: lc.synthesize(
@@ -592,6 +732,8 @@ class TrtBackend:
     name = "trt"
 
     def __init__(self, plan_path: Path):
+        checkpoint = env_path("IRODORI_CHECKPOINT", DEFAULT_CHECKPOINT)
+        self.generation = checkpoint_generation(checkpoint)
         if not torch.cuda.is_available():
             raise RuntimeError(
                 "TrtBackend requires CUDA, but torch.cuda.is_available() is False "
@@ -603,69 +745,87 @@ class TrtBackend:
             raise FileNotFoundError(plan_path)
         from tensorrt import __version__ as trt_version
         os.environ.setdefault("HF_HOME", str(env_path("IRODORI_HF_HOME", DEFAULT_HF_HOME)))
-        _, InferenceRuntime, RuntimeKey, _, _ = _import_runtime()
-        Engine, Adapter = _import_engine()
-
         self.plan_path = plan_path
-        # DiT は plan だが、参照・prefix のエンコーダは PyTorch の attention を通る
-        _avoid_cudnn_attention()
-        self.engine = Engine(plan_path)
-        self.runtime = InferenceRuntime.from_key(RuntimeKey(
-            checkpoint=str(env_path("IRODORI_CHECKPOINT", DEFAULT_CHECKPOINT)),
-            model_device="cuda", model_precision="bf16",
-            codec_device="cuda", codec_precision="bf16",
-            codec_deterministic_encode=True,
-            codec_deterministic_decode=True,
-            compile_model=False,
-            compile_dynamic=False,
-        ))
-        self.original_forward = self.runtime.model.forward_with_encoded_conditions
-        self.adapter = Adapter(self.runtime.model, self.engine, compact=True)
-        # adaLN を事前計算にした plan（t が mod）なら、全ステップ分の表を合成の前に作って渡す。
-        # 重みは vram_trim が plan 用として捨てる前に、ここで持っておく。
-        self.adaln = None
-        if adaln_pre.plan_takes_mod(self.engine):
-            self.adaln = adaln_pre.AdalnPrecompute(
-                self.runtime.model, low_vram=os.environ.get("IRODORI_LOW_VRAM") == "1")
-            self.adapter = adaln_pre.AdalnAdapter(self.adapter, self.adaln)
-            adaln_pre.install_sample_hook(self.adaln)
-            print(f"[trt] adaLN precompute: {self.adaln.bytes / 2**20:.0f} MB of weights on "
-                  f"{'CPU' if self.adaln.low_vram else 'GPU'}", file=sys.stderr, flush=True)
-        # blockwise 対応モデルは、prefix を caption 枠に足して同じ plan で動かす
-        self.prefix_capable = (bool(getattr(self.runtime, "supports_prefix", False))
-                               and _plan_max_caption(self.engine) is not None)
-        if self.prefix_capable:
-            self.adapter = _PrefixToCaption(self.adapter, self.runtime.model,
-                                            _plan_max_caption(self.engine))
-        self.runtime.model.forward_with_encoded_conditions = self.adapter
-        # plan の話者トークン数には上限がある（profile の speaker 軸。192 = 参照 約30秒。古い plan は 64 = 約10秒）。
-        # 長い参照（音声参照・声づくりの声）は、合成のときにこの長さまでで切る。
-        self.max_ref_seconds = _plan_max_ref_seconds(self.engine, self.runtime)
-        if self.max_ref_seconds is not None:
-            print(f"[trt] reference audio is cut to {self.max_ref_seconds:.2f} s for this plan",
-                  file=sys.stderr, flush=True)
+        low_vram = os.environ.get("IRODORI_LOW_VRAM") == "1"
+
+        if self.generation == "v5":
+            import trt_v5
+            _, InferenceRuntime, RuntimeKey, _, _ = _import_runtime("v5")
+            _avoid_cudnn_attention("v5")
+            self.engine = trt_v5.V5Engine(plan_path)
+            self.runtime = InferenceRuntime.from_key(RuntimeKey(
+                checkpoint=str(checkpoint),
+                model_device="cuda", model_precision="bf16",
+                codec_device="cuda", codec_precision="bf16",
+                codec_deterministic_encode=True,
+                codec_deterministic_decode=True,
+                split_rare_tokens=False,
+            ))
+            self.original_forward = self.runtime.model.velocity
+            self.adaln = None
+            if self.engine.takes_mod:
+                self.adaln = trt_v5.V5AdalnPrecompute(self.runtime.model, low_vram=low_vram)
+                trt_v5.install_v5_sample_hook(self.runtime.model, self.adaln)
+                print(f"[trt] v5 adaLN precompute: {self.adaln.bytes / 2**20:.0f} MB of weights on "
+                      f"{'CPU' if self.adaln.low_vram else 'GPU'}", file=sys.stderr, flush=True)
+            self.adapter = trt_v5.V5TrtAdapter(self.runtime.model, self.engine, adaln=self.adaln)
+            self.runtime.model.velocity = self.adapter
+            self.prefix_capable = True
+            # 60s = 376 speaker tokens; leaves >= 1160 context tokens inside MAX_CTX=1536.
+            self.max_ref_seconds = 60.0
+        else:
+            _, InferenceRuntime, RuntimeKey, _, _ = _import_runtime("v4")
+            Engine, Adapter = _import_engine()
+            # DiT は plan だが、参照・prefix のエンコーダは PyTorch の attention を通る
+            _avoid_cudnn_attention("v4")
+            self.engine = Engine(plan_path)
+            self.runtime = InferenceRuntime.from_key(RuntimeKey(
+                checkpoint=str(checkpoint),
+                model_device="cuda", model_precision="bf16",
+                codec_device="cuda", codec_precision="bf16",
+                codec_deterministic_encode=True,
+                codec_deterministic_decode=True,
+                compile_model=False,
+                compile_dynamic=False,
+            ))
+            self.original_forward = self.runtime.model.forward_with_encoded_conditions
+            self.adapter = Adapter(self.runtime.model, self.engine, compact=True)
+            # adaLN を事前計算にした plan（t が mod）なら、全ステップ分の表を合成の前に作って渡す。
+            # 重みは vram_trim が plan 用として捨てる前に、ここで持っておく。
+            self.adaln = None
+            if adaln_pre.plan_takes_mod(self.engine):
+                self.adaln = adaln_pre.AdalnPrecompute(self.runtime.model, low_vram=low_vram)
+                self.adapter = adaln_pre.AdalnAdapter(self.adapter, self.adaln)
+                adaln_pre.install_sample_hook(self.adaln)
+                print(f"[trt] adaLN precompute: {self.adaln.bytes / 2**20:.0f} MB of weights on "
+                      f"{'CPU' if self.adaln.low_vram else 'GPU'}", file=sys.stderr, flush=True)
+            # blockwise 対応モデルは、prefix を caption 枠に足して同じ plan で動かす
+            self.prefix_capable = (bool(getattr(self.runtime, "supports_prefix", False))
+                                   and _plan_max_caption(self.engine) is not None)
+            if self.prefix_capable:
+                self.adapter = _PrefixToCaption(self.adapter, self.runtime.model,
+                                                _plan_max_caption(self.engine))
+            self.runtime.model.forward_with_encoded_conditions = self.adapter
+            # plan の話者トークン数には上限がある（profile の speaker 軸。192 = 参照 約30秒。古い plan は 64 = 約10秒）。
+            # 長い参照（音声参照・声づくりの声）は、合成のときにこの長さまでで切る。
+            self.max_ref_seconds = _plan_max_ref_seconds(self.engine, self.runtime)
+            if self.max_ref_seconds is not None:
+                print(f"[trt] reference audio is cut to {self.max_ref_seconds:.2f} s for this plan",
+                      file=sys.stderr, flush=True)
         self.stream = torch.cuda.Stream()
         self.stream.wait_stream(torch.cuda.current_stream())
         self.trt_version = trt_version
         # Both accelerations below keep or improve numerics and can be turned
         # off for comparison: IRODORI_CUDA_GRAPHS=0, IRODORI_TRT_CODEC=0.
         # CUDA graphs are off by default when torchao-quantized weights run in PyTorch (v4-Large
-        # INT4): the DiT in the plan dominates there, so graphs gain nothing (1.34 s vs 1.39 s for
-        # 8.5 s of audio) while their private memory pools add 1.5-4.5 GB of VRAM.  Models whose
-        # only quantized weights are the plan's DiT Linears (Blockwise Small W8A8) keep them on:
-        # without graphs each line was 25-55 ms slower.  Set IRODORI_CUDA_GRAPHS=0/1 to force.
+        # INT4) or on v5 (compact variable-length tokenization would re-capture per text length).
         import vram_trim
-        # 省VRAM（エディタの設定、IRODORI_LOW_VRAM=1）: CUDA Graph を切り（約0.5GB、1行 25〜55ms 遅い）、
-        # codec を窓でデコードし（長文で −0.4〜0.6GB、+約25ms）、待機中の VRAM を早めに返す。
-        # さらにテキストエンコーダを CPU に置き（−約0.6GB、1行 +50〜190ms）、prefix エンコーダと
-        # 文脈 K/V の射影を使うときだけ GPU に載せ（−約0.28GB、+0〜24ms）、待機が30秒続いたら
-        # plan を解放する（待機時 約1.2GB → 0.3GB、解放後の最初の1行 +約1秒）。
-        low_vram = os.environ.get("IRODORI_LOW_VRAM") == "1"
         graphs = os.environ.get("IRODORI_CUDA_GRAPHS")
         if graphs is None:
-            graphs = "0" if low_vram or vram_trim.has_quantized_weights_outside_plan(self.runtime.model) else "1"
+            graphs = ("0" if self.generation == "v5" or low_vram
+                      or vram_trim.has_quantized_weights_outside_plan(self.runtime.model) else "1")
         self.graphs = {}
-        if graphs != "0":
+        if graphs != "0" and self.generation != "v5":
             import cuda_graphs
             self.graphs = cuda_graphs.install(self.runtime.model)
         self.codec = None
@@ -708,7 +868,7 @@ class TrtBackend:
     def _synthesize_on_stream(self, request, log_fn, length_check="off"):
         with torch.cuda.stream(self.stream):
             try:
-                if length_check == "on":
+                if length_check == "on" and getattr(self, "generation", "v4") != "v5":
                     # 長さの測り直し（2 パス）。ポインタ出力のある plan だけ（無ければ 1 回で済ませる）
                     import length_check as lc
                     result, info = lc.synthesize(self.runtime, request, log_fn=log_fn,
@@ -730,6 +890,8 @@ class TrtBackend:
         """
         adapter = self.adapter
         while adapter is not None:
+            if hasattr(adapter, "drop_buffers"):
+                adapter.drop_buffers()
             prepared = getattr(adapter, "prepared", None)
             if prepared is not None and "prepared" in vars(adapter):
                 prepared.clear()
@@ -790,8 +952,14 @@ class RadeonBackend:
                 f"Radeon ONNX codec not found: {codec_path}. "
                 + hint)
         os.environ.setdefault("HF_HOME", str(env_path("IRODORI_HF_HOME", DEFAULT_HF_HOME)))
-        _, InferenceRuntime, RuntimeKey, _, _ = _import_runtime()
         checkpoint = env_path("IRODORI_CHECKPOINT", DEFAULT_CHECKPOINT)
+        if checkpoint_generation(checkpoint) == "v5":
+            raise ValueError(
+                "Irodori-TTS v5 モデルは現在 Radeon (DirectML) エンジンに未対応です。"
+                "CPU を選んでください"
+            )
+        self.generation = "v4"
+        _, InferenceRuntime, RuntimeKey, _, _ = _import_runtime()
         self.runtime = InferenceRuntime.from_key(RuntimeKey(
             checkpoint=str(checkpoint), model_device="cpu", model_precision="fp32",
             codec_device="cpu", codec_precision="fp32",
@@ -858,12 +1026,16 @@ def token_view(runtime, text: str) -> Optional[str]:
     tokenizer = getattr(getattr(runtime, "tokenizer", None), "tokenizer", None)
     if tokenizer is None:
         return None
-    from irodori_tts.text_normalization import normalize_text
     from token_split import split_token_groups, split_token_ids
+    if getattr(runtime, "model_generation", "v4") == "v5":
+        from irodori_tts_v5.text_normalization import normalize_text as _norm_v5
+        normalized = _norm_v5(text, preserve_tags=True).strip()
+    else:
+        from irodori_tts.text_normalization import normalize_text
+        normalized = normalize_text(text).strip()
 
     # 見えない区切りと語彙分割は、合成時と同じく split_token_ids でエンコードする
-    ids = split_token_ids(tokenizer, normalize_text(text).strip())
-    normalized = normalize_text(text).strip()
+    ids = split_token_ids(tokenizer, normalized)
     groups = split_token_groups(tokenizer, normalized)
     pieces = []
     for piece in tokenizer.convert_ids_to_tokens(ids):
@@ -904,28 +1076,116 @@ def _token_rows(tensor: torch.Tensor, model_dim: Optional[int],
     return tensor
 
 
+_SPEAKER_MIX_SOFT_NN_TEMP = 0.05
+
+
+def _unit_rows(x: torch.Tensor) -> torch.Tensor:
+    return x / x.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+
+
+def _restore_row_norms(x: torch.Tensor, target_norms: torch.Tensor) -> torch.Tensor:
+    norms = x.norm(dim=-1, keepdim=True)
+    safe = norms > 1e-8
+    rescaled = (x / norms.clamp_min(1e-8)) * target_norms.unsqueeze(-1)
+    return torch.where(safe, rescaled, x)
+
+
+def _blend_speakers(sources: list[tuple[torch.Tensor, float, Optional[str]]],
+                    model_dim: Optional[int]) -> Optional[torch.Tensor]:
+    """複数の話者埋め込みをソフト最近傍対応＋L2ノルム復元で合成する。
+
+    - K-Means の 64 トークン話者は話者ごとにクラスタ順が異なるため、基準話者の各トークンに
+      近いトークンをソフト対応（softmax(cos / temp)）で引き当ててから重み付き平均する。
+    - 合成後に L2 ノルムを元話者の重み付き平均スケールへ戻し、全体ゲインは max(strength) に
+      そろえる（単純足し算によるノルム過大や、異クラスタ平均によるノルム縮小・荒れを防ぐ）。
+    - 単一話者のときは元のテンソル × 強度をそのまま返す（強度 1.0 なら無変換）。
+    """
+    active: list[tuple[torch.Tensor, float]] = []
+    for raw_tensor, raw_strength, name in sources:
+        strength = float(raw_strength)
+        if not math.isfinite(strength) or not 0 <= strength <= 1:
+            raise ValueError("speaker strength must be between 0 and 1")
+        if strength == 0:
+            continue
+        rows = _token_rows(raw_tensor, model_dim, name)
+        active.append((rows, strength))
+
+    if not active:
+        return None
+    if len(active) == 1:
+        tensor, strength = active[0]
+        return tensor if strength == 1.0 else (tensor.float() * strength).to(tensor.dtype)
+
+    out_dtype = active[0][0].dtype
+    out_device = active[0][0].device
+    total_strength = sum(s for _, s in active)
+    gain = max(s for _, s in active)
+    weights = [s / total_strength for _, s in active]
+    tensors = [t.to(device=out_device, dtype=torch.float32) for t, _ in active]
+
+    # 基準話者はトークン数が最大のものを優先（64+16 混在でも 64 トークンを保持）、同数なら重み最大
+    anchor_idx = max(
+        range(len(tensors)),
+        key=lambda i: (tensors[i].shape[0], weights[i], -i),
+    )
+    anchor = tensors[anchor_idx]
+
+    # Token #0（全体平均・話速用）
+    t0_mix = torch.zeros_like(anchor[0])
+    target_t0_norm = 0.0
+    for t, w in zip(tensors, weights):
+        t0_mix += t[0] * w
+        target_t0_norm += float(t[0].norm().item()) * w
+    t0_out = _restore_row_norms(t0_mix.unsqueeze(0), torch.tensor([target_t0_norm], device=out_device))[0]
+
+    if anchor.shape[0] == 1:
+        combined = t0_out.unsqueeze(0)
+    else:
+        anchor_rest = anchor[1:]
+        anchor_unit = _unit_rows(anchor_rest)
+        k_tokens = anchor_rest.shape[0]
+        rest_mix = torch.zeros_like(anchor_rest)
+        target_rest_norm = torch.zeros(k_tokens, device=out_device, dtype=torch.float32)
+
+        for idx, (t, w) in enumerate(zip(tensors, weights)):
+            if idx == anchor_idx:
+                aligned = anchor_rest
+                norms = anchor_rest.norm(dim=-1)
+            elif t.shape[0] > 1:
+                cand = t[1:]
+                sim = anchor_unit @ _unit_rows(cand).T
+                attn = torch.softmax(sim / _SPEAKER_MIX_SOFT_NN_TEMP, dim=-1)
+                matched = attn @ cand
+                norms = attn @ cand.norm(dim=-1)
+                aligned = _restore_row_norms(matched, norms)
+            else:
+                aligned = t[0:1].expand(k_tokens, -1)
+                norms = t[0].norm().expand(k_tokens)
+            rest_mix += aligned * w
+            target_rest_norm += norms * w
+
+        rest_out = _restore_row_norms(rest_mix, target_rest_norm)
+        combined = torch.cat([t0_out.unsqueeze(0), rest_out], dim=0)
+
+    return (combined * gain).to(dtype=out_dtype)
+
+
 def _add_speakers(speaker_tensor: Optional[torch.Tensor], additional_speakers, cassette,
-                  model_dim: Optional[int]) -> Optional[torch.Tensor]:
-    """追加話者を強度倍して足す。合成と「組み合わせを話者として保存」で同じ値にするため共通にしている。"""
+                  model_dim: Optional[int],
+                  speaker_strength: float = 1.0,
+                  speaker_name: Optional[str] = None) -> Optional[torch.Tensor]:
+    """基本話者と追加話者を合成する。合成と「組み合わせを話者として保存」で同じ値にするため共通にしている。"""
+    sources: list[tuple[torch.Tensor, float, Optional[str]]] = []
+    if speaker_tensor is not None:
+        sources.append((speaker_tensor, float(speaker_strength), speaker_name))
     for additional_name, raw_strength in additional_speakers:
         strength = float(raw_strength)
         if not math.isfinite(strength) or not 0 <= strength <= 1:
             raise ValueError("additional speaker strength must be between 0 and 1")
         if strength == 0:
             continue
-        second = _token_rows(cassette.get(additional_name), model_dim, additional_name)
-        if speaker_tensor is None:
-            speaker_tensor = second * strength
-            continue
-        primary = _token_rows(speaker_tensor, model_dim)
-        rows = max(primary.shape[0], second.shape[0])
-        combined = torch.zeros((rows, primary.shape[1]), dtype=torch.float32,
-                               device=primary.device)
-        combined[:primary.shape[0]] += primary.float()
-        combined[:second.shape[0]] += second.to(
-            device=primary.device, dtype=torch.float32) * strength
-        speaker_tensor = combined.to(primary.dtype)
-    return speaker_tensor
+        sources.append((cassette.get(additional_name), strength, additional_name))
+    return _blend_speakers(sources, model_dim)
 
 
 def mix_line_speakers(cassette, speaker_name: str, speaker_strength: float,
@@ -939,9 +1199,16 @@ def mix_line_speakers(cassette, speaker_name: str, speaker_strength: float,
         raise ValueError("speaker strength must be between 0 and 1")
     speaker_tensor = None
     if speaker_name and speaker_strength > 0:
-        speaker_tensor = cassette.get(speaker_name) * speaker_strength
+        speaker_tensor = cassette.get(speaker_name)
         _token_rows(speaker_tensor, model_dim, speaker_name)
-    return _add_speakers(speaker_tensor, additional_speakers, cassette, model_dim)
+    return _add_speakers(
+        speaker_tensor,
+        additional_speakers,
+        cassette,
+        model_dim,
+        speaker_strength=speaker_strength,
+        speaker_name=speaker_name,
+    )
 
 
 def _pick_default_speaker(cassette: "SpeakerCassette") -> Optional[str]:
@@ -980,17 +1247,24 @@ class IrodoriTTS:
         # 語彙分割（出現度の低い長いトークンを避ける）と見えない区切り（U+2063）に対応させる
         from token_split import install_split_encoding
         self.split_encoding = False
-        tokenizer = getattr(getattr(self.backend, "runtime", None), "tokenizer", None)
+        runtime = getattr(self.backend, "runtime", None)
+        tokenizer = getattr(runtime, "tokenizer", None)
         if tokenizer is not None:
+            # v5 は tokenizer と caption_tokenizer が同一インスタンスを共有している。
+            # 語彙分割フックがキャプション側に波及しないよう、浅いコピーに装着する。
+            if getattr(runtime, "caption_tokenizer", None) is tokenizer:
+                tokenizer = copy.copy(tokenizer)
+                runtime.tokenizer = tokenizer
             install_split_encoding(tokenizer)
             self.split_encoding = True
-        # 同じ参照音声を毎回エンコードし直さない
-        runtime = getattr(self.backend, "runtime", None)
-        if runtime is not None and hasattr(runtime, "_load_reference_latent"):
+        # 同じ参照音声を毎回エンコードし直さない（v5 ランタイムには標準キャッシュあり）
+        if (self.generation == "v4"
+                and runtime is not None and hasattr(runtime, "_load_reference_latent")):
             import reference_cache
             reference_cache.install(runtime)
-        # Pick each speaker's embedding made for this model's width.
+        # Pick each speaker's embedding made for this model's width and generation.
         self.cassette.preferred_dim = self.speaker_dim()
+        self.cassette.preferred_generation = self.generation
         self.default_speaker = self._pick_default_speaker()
 
     @staticmethod
@@ -999,6 +1273,8 @@ class IrodoriTTS:
             return "torch"
         if os.environ.get("IRODORI_BACKEND") == "trt":
             return "trt"
+        if checkpoint_generation(env_path("IRODORI_CHECKPOINT", DEFAULT_CHECKPOINT)) == "v5":
+            return "torch"
         if not torch.cuda.is_available():
             return "torch"
         if plan_path is None:
@@ -1006,6 +1282,16 @@ class IrodoriTTS:
         if not plan_path.exists():
             return "torch"
         return "trt"
+
+    @property
+    def generation(self) -> str:
+        """Loaded model generation ('v5' or 'v4')."""
+        gen = getattr(self.backend, "generation", None)
+        if gen in ("v4", "v5"):
+            return gen
+        runtime = getattr(self.backend, "runtime", None)
+        gen = getattr(runtime, "model_generation", None)
+        return gen if gen in ("v4", "v5") else "v4"
 
     def _pick_default_speaker(self) -> Optional[str]:
         return _pick_default_speaker(self.cassette)
@@ -1029,7 +1315,7 @@ class IrodoriTTS:
     def _apply_blockwise_defaults(self, request) -> None:
         """前のセリフから続けて生成できるモデルでは、末尾に残った長い無音を切り（次の行との間がそろう）、
         長さの予測で文頭・文末の記号が足す長さを BLOCKWISE_EDGE_CAP_FRAMES までにする（速さの指定はそのまま）。"""
-        if not self.supports_prefix:
+        if not self.supports_prefix or self.generation == "v5":
             return
         request.tail_silence_max = BLOCKWISE_TAIL_SILENCE_MAX
         request.duration_edge_cap_frames = BLOCKWISE_EDGE_CAP_FRAMES
@@ -1086,11 +1372,19 @@ class IrodoriTTS:
                    prefix_prev_text: Optional[str] = None,
                    lookahead_text: Optional[str] = None,
                    watermark: bool = False,
-                   length_check: str = "off") -> dict:
-        """prefix_latent: 前のセリフの latent（blockwise 対応モデルのときだけ使う）。
-        prefix_tail_seconds: 前のセリフの末尾の無音の秒数（行の間をそろえるのに使う）。
-        prefix_prev_text: 前のセリフの文。言い切りで終わるかどうかで行頭の余白を変える（blockwise_lead_frames）。
-        lookahead_text: 次のセリフの文。「この行＋次の行」をまとめて作り、この行の部分だけ返す（blockwise 対応モデルだけ）。
+                   length_check: str = "off",
+                   voice_caption: Optional[str] = None,
+                   style_caption: Optional[str] = None,
+                   cfg_scale_voice: Optional[float] = None,
+                   cfg_scale_style: Optional[float] = None,
+                   cfg_scale_tag: Optional[float] = None,
+                   cfg_min_t_voice: Optional[float] = None,
+                   cfg_min_t_style: Optional[float] = None,
+                   cfg_min_t_tag: Optional[float] = None) -> dict:
+        """prefix_latent: 前のセリフの latent（blockwise / v5 continuation 対応モデルのときだけ使う）。
+        prefix_tail_seconds: 前のセリフの末尾の無音の秒数（v4 blockwise で行の間をそろえるのに使う）。
+        prefix_prev_text: 前のセリフの文。v4 blockwise では余白判定に、v5 では original_text として使う。
+        lookahead_text: 次のセリフの文（v4 blockwise 対応モデルだけ）。
         watermark: 出力に透かしを入れる（参照音声を使うときは指定が無くても入れる）。"""
         if not text.strip():
             raise ValueError("text must not be empty")
@@ -1099,6 +1393,8 @@ class IrodoriTTS:
             text = strip_marks(text)
             if lookahead_text:
                 lookahead_text = strip_marks(lookahead_text)
+            if prefix_prev_text:
+                prefix_prev_text = strip_marks(prefix_prev_text)
         speaker_name = self.default_speaker if speaker is None else speaker
         if ref_wav is not None and speaker_tensor_override is not None:
             raise ValueError("reference audio and speaker mix cannot be combined")
@@ -1119,72 +1415,142 @@ class IrodoriTTS:
         speaker_strength = float(speaker_strength)
         if not math.isfinite(speaker_strength) or not 0 <= speaker_strength <= 1:
             raise ValueError("speaker strength must be between 0 and 1")
+        is_v5 = self.generation == "v5"
         model_dim = self.speaker_dim()
         if model_dim is not None:
             # Use each speaker's embedding for this model's width.
             self.cassette.preferred_dim = model_dim
+        self.cassette.preferred_generation = self.generation
         if voice and speaker_strength > 0:
             voice_latent = self.voice_latent(speaker_name)
         speaker_tensor = (speaker_tensor_override if speaker_tensor_override is not None
                           else None if ref_wav or speaker_strength == 0 or voice
                           else (self.cassette.get(speaker_name) if speaker_name else None))
-        if speaker_tensor is not None:
-            speaker_tensor = None if speaker_strength == 0 else speaker_tensor * speaker_strength
 
         if speaker_tensor is not None:
             _token_rows(speaker_tensor, model_dim,
                         None if speaker_tensor_override is not None else speaker_name)
 
-        speaker_tensor = _add_speakers(speaker_tensor, additional_speakers, self.cassette, model_dim)
+        speaker_tensor = _add_speakers(
+            speaker_tensor,
+            additional_speakers,
+            self.cassette,
+            model_dim,
+            speaker_strength=speaker_strength,
+            speaker_name=None if speaker_tensor_override is not None else speaker_name,
+        )
         # out_wav may also be a binary file object (io.BytesIO) to keep the
         # resident engine off the disk.
         if out_wav is None or isinstance(out_wav, (str, os.PathLike)):
             out_wav = Path(out_wav) if out_wav else Path(f"outputs/{speaker_name}_{seed}.wav")
             out_wav.parent.mkdir(parents=True, exist_ok=True)
-        _, _, _, SamplingRequest, _ = _import_runtime()
-        request = SamplingRequest(
-            text=text, caption=caption,
-            caption_strength=float(caption_strength),
-            reference_strength=float(reference_strength),
-            # Empty string is not the same as an omitted embedding to the
-            # runtime; use None until a cassette is actually staged below.
-            ref_wav=ref_wav, ref_embed=None, no_ref=False,
-            num_candidates=1, decode_mode="batch",
-            seconds=seconds, duration_scale=float(duration_scale),
-            num_steps=num_steps, t_schedule_mode=t_schedule_mode, sway_coeff=float(sway_coeff),
-            cfg_scale_text=float(cfg_scale_text),
-            cfg_scale_speaker=float(cfg_scale_speaker), cfg_scale_caption=float(cfg_scale_caption),
-            cfg_min_t=float(cfg_min_t),
-            seed=seed,
-        )
-        if ref_wav is not None:
-            # Reference audio can clone anyone's voice, so mark that output even
-            # when its strength is 0.  Registered speakers stay unmarked.
-            request.watermark = True
-        elif voice_latent is not None:
-            # 声づくりの声は kataribe で生成した音声だけから作るので、登録話者と同じく透かしは入れない。
-            # 話者の強さのスライダーは、参照の強さ（話者条件の強さ）に当てる。
-            request.ref_latent = str(voice_latent)
-            request.reference_strength = speaker_strength
-        elif speaker_tensor is not None:
-            # Hand the tensor over directly instead of a .speaker.safetensors
-            # round trip; the runtime receives identical values.
-            request.ref_embed = speaker_tensor.detach().contiguous()
+        if is_v5:
+            has_speaker_source = bool(
+                ref_wav is not None or voice_latent is not None or speaker_tensor is not None)
+            v_cap = str(voice_caption).strip() if voice_caption else None
+            s_cap = str(style_caption).strip() if style_caption else None
+            legacy_cap = str(caption).strip() if caption else None
+            runtime = getattr(self.backend, "runtime", None)
+            is_mf = bool(getattr(runtime, "is_meanflow", False))
+            if legacy_cap and v_cap is None and s_cap is None:
+                if has_speaker_source or is_mf:
+                    s_cap = legacy_cap
+                else:
+                    v_cap = legacy_cap
+            if is_mf and v_cap:
+                v_cap = None
+            if v_cap and has_speaker_source:
+                raise ValueError(
+                    "Irodori-TTS v5 では、話者・音声参照と声質キャプション（voice_caption）は"
+                    "同時に指定できません。スタイルキャプション（style_caption）を使うか、"
+                    "話者を「話者なし」にしてください"
+                )
+            _, _, _, SamplingRequest, _ = _import_runtime("v5")
+            cfg_min_t_val = float(cfg_min_t)
+            min_t_voice_val = (max(0.7, cfg_min_t_val) if cfg_min_t_voice is None
+                               else max(float(cfg_min_t_voice), cfg_min_t_val if cfg_min_t_val > 1.0 else 0.0))
+            min_t_style_val = (max(0.7, cfg_min_t_val) if cfg_min_t_style is None
+                               else max(float(cfg_min_t_style), cfg_min_t_val if cfg_min_t_val > 1.0 else 0.0))
+            min_t_tag_val = 0.7 if cfg_min_t_tag is None else float(cfg_min_t_tag)
+            request = SamplingRequest(
+                text=text,
+                voice_caption=v_cap,
+                style_caption=s_cap,
+                ref_wav=ref_wav,
+                ref_latent=str(voice_latent) if (ref_wav is None and voice_latent is not None) else None,
+                ref_embed=(speaker_tensor.detach().contiguous()
+                           if (ref_wav is None and voice_latent is None and speaker_tensor is not None) else None),
+                num_candidates=1, decode_mode="batch",
+                seconds=seconds, duration_scale=float(duration_scale),
+                num_steps=num_steps, t_schedule_mode=t_schedule_mode, sway_coeff=float(sway_coeff),
+                cfg_scale_text=float(cfg_scale_text),
+                cfg_scale_speaker=float(cfg_scale_speaker),
+                cfg_scale_voice=3.0 if cfg_scale_voice is None else float(cfg_scale_voice),
+                cfg_scale_style=5.0 if cfg_scale_style is None else float(cfg_scale_style),
+                cfg_scale_tag=5.0 if cfg_scale_tag is None else float(cfg_scale_tag),
+                cfg_min_t=cfg_min_t_val,
+                cfg_min_t_voice=min_t_voice_val,
+                cfg_min_t_style=min_t_style_val,
+                cfg_min_t_tag=min_t_tag_val,
+                seed=seed,
+                watermark=bool(ref_wav is not None or watermark),
+            )
+            if prefix_latent is not None:
+                orig_text = (prefix_prev_text or "").strip()
+                if orig_text:
+                    request.continuation_latent = prefix_latent
+                    request.original_text = orig_text
+                    request.continuation_tail_seconds = float(prefix_tail_seconds)
+                    request.continuation_gap_max = V5_CONT_GAP_MAX
+                    request.continuation_retry_on_cutoff = True
+                else:
+                    print("[irodori] v5 continuation requires original_text (prefix_prev_text); "
+                          "generating it on its own", file=sys.stderr, flush=True)
         else:
-            request.no_ref = True
-        if watermark:
-            request.watermark = True
-        self._apply_blockwise_defaults(request)
-        if self.supports_prefix and lookahead_text and lookahead_text.strip():
-            request.lookahead_text = lookahead_text
-        if prefix_latent is not None:
-            if self.supports_prefix:
-                request.prefix_latent = prefix_latent
-                request.prefix_tail_seconds = float(prefix_tail_seconds)
-                request.prefix_lead_frames = blockwise_lead_frames(prefix_prev_text)
+            _, _, _, SamplingRequest, _ = _import_runtime("v4")
+            request = SamplingRequest(
+                text=text, caption=caption,
+                caption_strength=float(caption_strength),
+                reference_strength=float(reference_strength),
+                # Empty string is not the same as an omitted embedding to the
+                # runtime; use None until a cassette is actually staged below.
+                ref_wav=ref_wav, ref_embed=None, no_ref=False,
+                num_candidates=1, decode_mode="batch",
+                seconds=seconds, duration_scale=float(duration_scale),
+                num_steps=num_steps, t_schedule_mode=t_schedule_mode, sway_coeff=float(sway_coeff),
+                cfg_scale_text=float(cfg_scale_text),
+                cfg_scale_speaker=float(cfg_scale_speaker), cfg_scale_caption=float(cfg_scale_caption),
+                cfg_min_t=float(cfg_min_t),
+                seed=seed,
+            )
+            if ref_wav is not None:
+                # Reference audio can clone anyone's voice, so mark that output even
+                # when its strength is 0.  Registered speakers stay unmarked.
+                request.watermark = True
+            elif voice_latent is not None:
+                # 声づくりの声は kataribe で生成した音声だけから作るので、登録話者と同じく透かしは入れない。
+                # 話者の強さのスライダーは、参照の強さ（話者条件の強さ）に当てる。
+                request.ref_latent = str(voice_latent)
+                request.reference_strength = speaker_strength
+            elif speaker_tensor is not None:
+                # Hand the tensor over directly instead of a .speaker.safetensors
+                # round trip; the runtime receives identical values.
+                request.ref_embed = speaker_tensor.detach().contiguous()
             else:
-                print("[irodori] this model/backend cannot continue from the previous line; "
-                      "generating it on its own", file=sys.stderr, flush=True)
+                request.no_ref = True
+            if watermark:
+                request.watermark = True
+            self._apply_blockwise_defaults(request)
+            if self.supports_prefix and lookahead_text and lookahead_text.strip():
+                request.lookahead_text = lookahead_text
+            if prefix_latent is not None:
+                if self.supports_prefix:
+                    request.prefix_latent = prefix_latent
+                    request.prefix_tail_seconds = float(prefix_tail_seconds)
+                    request.prefix_lead_frames = blockwise_lead_frames(prefix_prev_text)
+                else:
+                    print("[irodori] this model/backend cannot continue from the previous line; "
+                          "generating it on its own", file=sys.stderr, flush=True)
         if os.environ.get("IRODORI_SHOW_TOKENS", "1") != "0":
             # 読めない語の確認用に、モデルに渡るトークンの分け方をコンソールに出す
             try:
@@ -1196,15 +1562,17 @@ class IrodoriTTS:
         start = time.perf_counter()
         # A sink set by the HTTP layer (stream_decode.stream_to) receives the first windows
         # of the audio while the rest is still being decoded.  Reference audio is
-        # watermarked as a whole, so it is never streamed; backends without a window
-        # decoder (Radeon) simply deliver everything at the end.
+        # watermarked as a whole, so it is never streamed; v5 continuation prepends 1s of
+        # history before decoding and slices it off afterward, so skip streaming there too.
         stream = current_sink()
         decoder = getattr(self.backend, "stream_decoder", None)
-        if stream is not None and decoder is not None and ref_wav is None:
+        v5_continuation = is_v5 and getattr(request, "continuation_latent", None) is not None
+        if stream is not None and decoder is not None and ref_wav is None and not v5_continuation:
             decoder.begin(stream)
         # 長さの測り直し（2 パス）は PyTorch の CUDA / CPU と、ポインタ出力のある TensorRT の plan（length_check.py）
         extra = ({"length_check": "on"}
-                 if length_check == "on" and isinstance(self.backend, (TorchBackend, TrtBackend)) else {})
+                 if length_check == "on" and not is_v5
+                 and isinstance(self.backend, (TorchBackend, TrtBackend)) else {})
         try:
             try:
                 result = self.backend.synthesize(request, speaker_tensor, out_wav, log_fn=log_fn, **extra)
@@ -1314,6 +1682,8 @@ def _build_argparser() -> argparse.ArgumentParser:
     gen.add_argument("--num-steps", type=int, default=8,
                      help="サンプリングのステップ数。多いほど高品質で遅い")
     gen.add_argument("--seconds", type=float, default=None, help="音声の長さ（秒）。指定しないと自動")
+    gen.add_argument("--voice-caption", default=None, help="[v5] 声質のキャプション（話者指定とは併用不可）")
+    gen.add_argument("--style-caption", default=None, help="[v5] 話し方・感情・場面のキャプション")
     out = ap.add_argument_group("出力")
     out.add_argument("--out", type=Path, help="出力 WAV のパス（指定しないと <out-dir>/<話者>_<seed>.wav）")
     out.add_argument("--out-dir", type=Path, default=Path("outputs"), help="出力 WAV を置くフォルダ")
@@ -1393,12 +1763,12 @@ def _run_cli(args: argparse.Namespace, as_json: bool) -> int:
         else:
             console_ui.speaker_table(search_dirs, speakers, default)
         return EXIT_OK
-    if not args.speaker:
+    if not args.speaker and not args.voice_caption:
         return _fail(as_json, EXIT_USAGE, "missing_speaker", "--speaker を指定してください",
                      hint="話者の一覧: tts_cli --list-speakers")
     if not args.text and not args.text_file:
         return _fail(as_json, EXIT_USAGE, "missing_text", "--text か --text-file を指定してください")
-    if not cassette.has(args.speaker):
+    if args.speaker and not cassette.has(args.speaker):
         import difflib
         near = difflib.get_close_matches(args.speaker, speakers, n=3, cutoff=0.5)
         return _fail(as_json, EXIT_SPEAKER, "speaker_not_found",
@@ -1423,20 +1793,22 @@ def _run_cli(args: argparse.Namespace, as_json: bool) -> int:
         return _fail(as_json, EXIT_ENVIRONMENT, "environment", f"モデルを読み込めません: {exc}",
                      hint="setup.bat を実行したか、--backend の指定を確認してください")
     try:
-        console_ui.run_header(tts.backend.name, args.speaker, args.num_steps, args.seed, len(texts))
+        speaker_label = args.speaker or "voice"
+        console_ui.run_header(tts.backend.name, speaker_label, args.num_steps, args.seed, len(texts))
         total_audio = total_wall = 0.0
         for index, text in enumerate(texts):
             if args.out is not None:
                 out_wav = args.out
             elif len(texts) > 1:
-                out_wav = args.out_dir / f"{args.speaker}_{args.seed}_{index:03}.wav"
+                out_wav = args.out_dir / f"{speaker_label}_{args.seed}_{index:03}.wav"
             else:
-                out_wav = args.out_dir / f"{args.speaker}_{args.seed}.wav"
+                out_wav = args.out_dir / f"{speaker_label}_{args.seed}.wav"
             try:
                 with console_ui.working(f"生成中 ({index + 1}/{len(texts)})"):
                     result = tts.synthesize(
-                        text=text, speaker=args.speaker, out_wav=out_wav,
+                        text=text, speaker=args.speaker or "", out_wav=out_wav,
                         seed=args.seed, num_steps=args.num_steps, seconds=args.seconds,
+                        voice_caption=args.voice_caption, style_caption=args.style_caption,
                     )
             except Exception as exc:  # noqa: BLE001 - 失敗は終了コードと JSON で伝える
                 return _fail(as_json, EXIT_FAILED, "synthesis_failed",

@@ -95,6 +95,8 @@ def _connect_waves(waves) -> bytes:
 # 30秒前後の日本語音声（目安180〜240文字）を収めつつ、
 # DirectMLワーカーのメモリ使用量が急増する長文を防ぐ。
 MAX_TEXT_CHARS = 256
+# v5 モデルは最大 60 秒（max_text_len=1024）まで 1 パスで生成できる。
+MAX_TEXT_CHARS_V5 = 1024
 SESSION_TOKEN = secrets.token_urlsafe(32)
 ALLOWED_ORIGINS = frozenset({
     "http://127.0.0.1:5173",
@@ -124,6 +126,8 @@ def _speaker_list_payload(speakers: list[dict]) -> list[dict]:
         "version",
         "supported_features",
         "irodori_folder",
+        "irodori_speaker_generation",
+        "irodori_generation_match",
     )
     return [
         {field: speaker[field] for field in fields if field in speaker}
@@ -223,7 +227,15 @@ IRODORI_QUERY_FIELDS: dict[str, dict] = {
     },
     "irodori_caption": {
         "type": "string", "nullable": True, "maxLength": 2000,
-        "description": "場面・話し方・感情などの指示",
+        "description": "場面・話し方・感情などの指示（v5 では話者あり・MeanFlow 時は style_caption、話者なし時は voice_caption として解釈）",
+    },
+    "irodori_voice_caption": {
+        "type": "string", "nullable": True, "maxLength": 2000,
+        "description": "[v5] 声質の指示（話者・音声参照とは併用不可。MeanFlow では無効）",
+    },
+    "irodori_style_caption": {
+        "type": "string", "nullable": True, "maxLength": 2000,
+        "description": "[v5] 話し方・感情・場面の指示（任意の話者・声質キャプションと併用可能）",
     },
     "irodori_caption_strength": {**_STRENGTH, "default": 1.0},
     "irodori_reference_strength": {**_STRENGTH, "default": 1.0},
@@ -235,6 +247,30 @@ IRODORI_QUERY_FIELDS: dict[str, dict] = {
     "irodori_cfg_caption": {
         "type": "number", "minimum": 0.0, "maximum": 20.0, "default": 3.0,
         "description": "MeanFlow モデルでは無視される",
+    },
+    "irodori_cfg_voice": {
+        "type": "number", "minimum": 0.0, "maximum": 20.0, "default": 3.0,
+        "description": "[v5] 声質キャプションの CFG。MeanFlow モデルでは無視される",
+    },
+    "irodori_cfg_style": {
+        "type": "number", "minimum": 0.0, "maximum": 20.0, "default": 5.0,
+        "description": "[v5] スタイルキャプションの CFG。MeanFlow モデルでは無視される",
+    },
+    "irodori_cfg_tag": {
+        "type": "number", "minimum": 0.0, "maximum": 20.0, "default": 5.0,
+        "description": "[v5] インライン演技タグ（[...] / <...>）の CFG。MeanFlow モデルでは無視される",
+    },
+    "irodori_cfg_min_t_voice": {
+        "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.7,
+        "description": "[v5] 声質キャプション CFG をかける下限 t",
+    },
+    "irodori_cfg_min_t_style": {
+        "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.7,
+        "description": "[v5] スタイルキャプション CFG をかける下限 t",
+    },
+    "irodori_cfg_min_t_tag": {
+        "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.7,
+        "description": "[v5] タグ CFG をかける下限 t",
     },
     "irodori_cfg_speaker": {
         "type": "number", "minimum": 0.0, "maximum": 20.0, "default": 3.0,
@@ -302,7 +338,7 @@ IRODORI_QUERY_FIELDS: dict[str, dict] = {
     },
     "irodori_token_split": {
         "type": "string", "enum": list(TOKEN_SPLITS), "default": "on",
-        "description": "語彙分割（セリフごと）。on なら、4文字以上で出現度が境目以下のまとまりトークン（浦和レッズ など）を使わず、細かいトークンに分けて読ませる。境目は全体の設定（token_split_threshold、既定 -13。none ならどのセリフにも当たらない）。v4 Small 系（modernbert-ja のトークナイザ）のモデルにだけ当たる",
+        "description": "語彙分割（セリフごと）。on なら、4文字以上で出現度が境目以下のまとまりトークン（浦和レッズ など）を使わず、細かいトークンに分けて読ませる。境目は全体の設定（token_split_threshold、既定 -13。none ならどのセリフにも当たらない）。v4 Small 系（modernbert-ja のトークナイザ）のモデルにだけ当たる。v5 には既定で当たらない（分けなくても言える語が多く、分けると読みが変わる語があるため。環境変数 IRODORI_V5_TOKEN_SPLIT=1 で当てる）",
     },
     "irodori_length_check": {
         "type": "string", "enum": list(LENGTH_CHECKS), "default": "on",
@@ -437,15 +473,15 @@ def _cfg_value(query: dict, key: str, default: float) -> float:
     return value
 
 
-def _cfg_min_t(query: dict) -> float:
+def _cfg_min_t(query: dict, *, default_range: float = 0.75) -> float:
     """CFG の範囲（0〜1）を rf.sample の cfg_min_t に直す。
 
     t は 1（ノイズ）→0 へ進み、cfg_min_t 以上の t だけ CFG がかかる。範囲 1 を従来の 0.5、
     0.5 を 0.75 に当てる。0 は CFG なしにするため、どのステップの t（最大 1.0）よりも大きくする。
     """
-    raw = query.get("irodori_cfg_range", 0.75)
+    raw = query.get("irodori_cfg_range", default_range)
     try:
-        value = float(0.75 if raw is None else raw)
+        value = float(default_range if raw is None else raw)
     except (TypeError, ValueError) as exc:
         raise ValueError("irodori_cfg_range must be a number") from exc
     if not math.isfinite(value) or not 0.0 <= value <= 1.0:
@@ -507,8 +543,12 @@ def _resolve_flow_parameterization(checkpoint: str | Path | None) -> tuple[str, 
 
 
 # スピーカーCFG の既定と、続きの行（前のセリフの latent を prefix にして作る blockwise の行）で使う値。
-# 続きの行は前のセリフの音声が話者の手がかりになるので、話者の条件を既定より弱くかける。
+# 続きの行は前のセリフの音声が話者の手がかりになるので、話者の条件を既定より弱くかける（v4 blockwise）。
+# v5 の本家既定は cfg_scale_speaker=5.0, cfg_min_t=0.5（cfg_range=1.0）。
 DEFAULT_CFG_SPEAKER = 3.0
+DEFAULT_CFG_SPEAKER_V5 = 5.0
+DEFAULT_CFG_RANGE = 0.75
+DEFAULT_CFG_RANGE_V5 = 1.0
 CONTINUATION_CFG_SPEAKER = 2.0
 
 
@@ -519,7 +559,23 @@ def _continuation_cfg_speaker(cfg_scale_speaker: float) -> float:
     return CONTINUATION_CFG_SPEAKER if cfg_scale_speaker == DEFAULT_CFG_SPEAKER else cfg_scale_speaker
 
 
-def _sampling_settings(flow_parameterization: str, default_steps: int, query: dict) -> dict:
+def _optional_min_t_value(query: dict, key: str) -> float | None:
+    """Read an optional v5 per-condition min_t value in [0, 1], or None if omitted."""
+    if key not in query or query.get(key) is None:
+        return None
+    raw = query.get(key)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key} must be a number") from exc
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"{key} must be between 0 and 1")
+    return value
+
+
+def _sampling_settings(
+    flow_parameterization: str, default_steps: int, query: dict, *, is_v5: bool = False
+) -> dict:
     """1リクエスト分のサンプリング設定を決める。
 
     MeanFlow は蒸留時に教師の軌跡へ CFG を融合してあるので、推論は1ステップ
@@ -543,15 +599,26 @@ def _sampling_settings(flow_parameterization: str, default_steps: int, query: di
             "cfg_scale_text": 0.0,
             "cfg_scale_speaker": 0.0,
             "cfg_scale_caption": 0.0,
+            "cfg_scale_voice": 0.0,
+            "cfg_scale_style": 0.0,
+            "cfg_scale_tag": 0.0,
             "t_schedule_mode": "linear",
             "sway_coeff": -1.0,
         }
+    default_speaker = DEFAULT_CFG_SPEAKER_V5 if is_v5 else DEFAULT_CFG_SPEAKER
+    default_range = DEFAULT_CFG_RANGE_V5 if is_v5 else DEFAULT_CFG_RANGE
     return {
         "num_steps": num_steps,
         "cfg_scale_text": _cfg_value(query, "irodori_cfg_text", 3.0),
-        "cfg_scale_speaker": _cfg_value(query, "irodori_cfg_speaker", DEFAULT_CFG_SPEAKER),
+        "cfg_scale_speaker": _cfg_value(query, "irodori_cfg_speaker", default_speaker),
         "cfg_scale_caption": _cfg_value(query, "irodori_cfg_caption", 3.0),
-        "cfg_min_t": _cfg_min_t(query),
+        "cfg_scale_voice": _cfg_value(query, "irodori_cfg_voice", 3.0),
+        "cfg_scale_style": _cfg_value(query, "irodori_cfg_style", 5.0),
+        "cfg_scale_tag": _cfg_value(query, "irodori_cfg_tag", 5.0),
+        "cfg_min_t": _cfg_min_t(query, default_range=default_range),
+        "cfg_min_t_voice": _optional_min_t_value(query, "irodori_cfg_min_t_voice"),
+        "cfg_min_t_style": _optional_min_t_value(query, "irodori_cfg_min_t_style"),
+        "cfg_min_t_tag": _optional_min_t_value(query, "irodori_cfg_min_t_tag"),
         "t_schedule_mode": str(query.get("irodori_schedule", "sway")),
         "sway_coeff": float(query.get("irodori_sway_coeff", -1.0)),
     }
@@ -729,6 +796,13 @@ def _speaker_table(tts: IrodoriTTS, progress_callback=None) -> tuple[list[dict],
         original = portrait_for(source) if source else None
         if original:
             portrait = original[1]
+        generation_fn = getattr(tts.cassette, "generation_for", None)
+        match_fn = getattr(tts.cassette, "generation_match_for", None)
+        tokens_fn = getattr(tts.cassette, "tokens_for", None)
+        target_gen = getattr(tts, "generation", None)
+        speaker_gen = generation_fn(name) if (name != "話者なし" and generation_fn) else None
+        gen_match = match_fn(name, target_gen) if (name != "話者なし" and match_fn) else None
+        speaker_tokens = tokens_fn(name) if (name != "話者なし" and tokens_fn) else None
         output.append({
             "name": display_name,
             "speaker_uuid": speaker_uuid,
@@ -743,6 +817,9 @@ def _speaker_table(tts: IrodoriTTS, progress_callback=None) -> tuple[list[dict],
             "credit": credit,
             "policy": policy,
             "irodori_folder": folder,
+            "irodori_speaker_generation": speaker_gen,
+            "irodori_generation_match": gen_match,
+            "irodori_speaker_tokens": speaker_tokens,
         })
     # 話者 ID は既存プロジェクトとの互換性のため生成順のまま維持し、
     # 表示順だけを変えて初回起動時の既定話者をつくよみちゃんにする。
@@ -774,10 +851,16 @@ def _reading_options(query: dict) -> tuple[dict, bool]:
     return dict(english=english, kana_style=kana_style, spacing=spacing), token_split == "on"
 
 
-def _query(text: str) -> dict:
+def _query(text: str, *, is_v5: bool = False) -> dict:
     # Irodori accepts text directly and does not currently expose VOICEVOX's
     # accent-phrase/mora editor.  Keep a valid empty phrase list and preserve
     # the original text in an extension field for /synthesis.
+    cleaned = clean_pasted_text(text, acting_tags=not is_v5, preserve_tags=is_v5)
+    kana = (
+        READING_DICTIONARY.convert(cleaned, preserve_tags=True)
+        if is_v5
+        else READING_DICTIONARY.convert(cleaned)
+    )
     return {
         "accent_phrases": [],
         "speedScale": 1.0,
@@ -789,7 +872,7 @@ def _query(text: str) -> dict:
         "outputSamplingRate": 48000,
         "outputStereo": False,
         # 語彙分割はセリフごとの設定（irodori_token_split）で合成時（エンコード時）に当てる。
-        "kana": READING_DICTIONARY.convert(clean_pasted_text(text)),
+        "kana": kana,
         "irodori_text": text,
     }
 
@@ -829,7 +912,9 @@ class VoicevoxAdapter:
         self.acting_tags = True
         model_cfg = getattr(getattr(self.tts.backend, "runtime", None), "model_cfg", None)
         self.text_tokenizer_repo = getattr(model_cfg, "text_tokenizer_repo", None)
-        # 前のセリフから続けて生成（blockwise）するための、返した音声の latent（context_latents.py）
+        self.model_generation = getattr(self.tts, "generation", "v4")
+        self.max_text_chars = MAX_TEXT_CHARS_V5 if self.model_generation == "v5" else MAX_TEXT_CHARS
+        # 前のセリフから続けて生成（blockwise / v5 continuation）するための、返した音声の latent（context_latents.py）
         self.context_latents = ContextLatentStore()
 
     @property
@@ -868,14 +953,20 @@ class VoicevoxAdapter:
 
     def split_threshold(self) -> float | None:
         """いまのモデルに当てる語彙分割の境目。当てないなら None。"""
-        if not token_split_applies(getattr(self, "text_tokenizer_repo", None)):
+        if not token_split_applies(
+            getattr(self, "text_tokenizer_repo", None),
+            model_generation=getattr(self, "model_generation", None),
+        ):
             return None
         return threshold_value(getattr(self, "token_split_threshold", DEFAULT_TOKEN_SPLIT_THRESHOLD))
 
     def split_bunsetsu(self) -> bool:
         """いまのモデルに文節の区切りを当てるか（語彙分割と同じく modernbert-ja のモデルだけ）。"""
         return (bool(getattr(self, "token_split_bunsetsu", False))
-                and token_split_applies(getattr(self, "text_tokenizer_repo", None)))
+                and token_split_applies(
+                    getattr(self, "text_tokenizer_repo", None),
+                    model_generation=getattr(self, "model_generation", None),
+                ))
 
     def text_tokenizer(self):
         """モデルに文を渡すトークナイザ（/irodori/tokenize 用）。"""
@@ -898,21 +989,26 @@ class VoicevoxAdapter:
             return self._synthesize(query, speaker_id, options)
 
     def _synthesize(self, query: dict, speaker_id: int, options: dict) -> bytes:
+        is_v5 = getattr(self, "model_generation", "v4") == "v5"
+        max_chars = MAX_TEXT_CHARS_V5 if is_v5 else MAX_TEXT_CHARS
         # コピーした文の改行・見えない文字・記号を整えてから読み辞書へ（text_cleanup.py）
-        acting_tags = bool(getattr(self, "acting_tags", True))
-        text = clean_pasted_text(str(query.get("irodori_text") or query.get("kana") or ""), acting_tags)
-        text = READING_DICTIONARY.convert(text, **options)
+        # v5 ではインライン演技タグ（[...] / <...>）をそのままモデルへ渡すため、絵文字変換は行わずタグを保護する。
+        acting_tags = bool(getattr(self, "acting_tags", True)) and not is_v5
+        raw_text = str(query.get("irodori_text") or query.get("kana") or "")
+        text = clean_pasted_text(raw_text, acting_tags, preserve_tags=is_v5)
+        convert_kwargs = {**options, "preserve_tags": True} if is_v5 else options
+        text = READING_DICTIONARY.convert(text, **convert_kwargs)
         if not text:
             raise ValueError("audio query does not contain text (irodori_text/kana)")
-        # 次のセリフも読んで生成する（blockwise 対応モデルだけ）。この行と同じ前処理をかける
+        # 次のセリフも読んで生成する（v4 blockwise 対応モデルだけ）。この行と同じ前処理をかける
         next_text = None
-        if query.get("irodori_next_text") and self.supports_prefix:
+        if not is_v5 and query.get("irodori_next_text") and self.supports_prefix:
             next_text = READING_DICTIONARY.convert(
-                clean_pasted_text(str(query["irodori_next_text"]), acting_tags)[:MAX_TEXT_CHARS],
+                clean_pasted_text(str(query["irodori_next_text"]), acting_tags)[:max_chars],
                 **options) or None
-        if len(text) > MAX_TEXT_CHARS:
+        if len(text) > max_chars:
             raise ValueError(
-                f"セリフが長すぎます（{len(text)}文字 / 上限{MAX_TEXT_CHARS}文字）。"
+                f"セリフが長すぎます（{len(text)}文字 / 上限{max_chars}文字）。"
                 "句読点の位置で分割してください"
             )
         if speaker_id not in self.id_to_name:
@@ -926,7 +1022,7 @@ class VoicevoxAdapter:
         # 古い経路で組まれたアダプタはRF既定にフォールバックする。
         flow = getattr(self, "flow_parameterization", "rf_velocity")
         sampling = _sampling_settings(
-            flow, getattr(self, "default_steps", DEFAULT_STEPS_RF), query)
+            flow, getattr(self, "default_steps", DEFAULT_STEPS_RF), query, is_v5=is_v5)
         caption_strength = _strength_value(
             query, "irodori_caption_strength")
         reference_strength = _strength_value(
@@ -964,19 +1060,44 @@ class VoicevoxAdapter:
         reference = query.get("irodori_reference_audio")
         with self.lock:
             prefix_latent, context_watermark, prefix_tail = self._context_prefix(query.get("irodori_context_audio"))
-            if prefix_latent is not None:
-                # 前のセリフの続きとして作る行だけ、スピーカーCFG を弱める。エディタのログ
+            if prefix_latent is not None and not is_v5:
+                # 前のセリフの続きとして作る行だけ、スピーカーCFG を弱める（v4 blockwise）。エディタのログ
                 # （editor_engine の synth done）にも実際に使った値が出るよう、変えたときは query にも書き戻す
                 used = _continuation_cfg_speaker(sampling["cfg_scale_speaker"])
                 if used != sampling["cfg_scale_speaker"]:
                     sampling["cfg_scale_speaker"] = query["irodori_cfg_speaker"] = used
-            print(
-                f"[voicevox] synth: flow={flow} steps={sampling['num_steps']} "
-                f"cfg={sampling['cfg_scale_text']}/{sampling['cfg_scale_caption']}"
-                f"/{sampling['cfg_scale_speaker']} cfg_min_t={sampling.get('cfg_min_t', 0.5)} schedule={sampling['t_schedule_mode']} "
-                f"speaker={speaker_name or '(none)'}" + (" continuation" if prefix_latent is not None else ""),
-                file=sys.stderr, flush=True,
-            )
+            if is_v5:
+                print(
+                    f"[voicevox] synth (v5): flow={flow} steps={sampling['num_steps']} "
+                    f"cfg=text:{sampling['cfg_scale_text']}/spk:{sampling['cfg_scale_speaker']}"
+                    f"/voice:{sampling.get('cfg_scale_voice', 3.0)}/style:{sampling.get('cfg_scale_style', 5.0)}"
+                    f"/tag:{sampling.get('cfg_scale_tag', 5.0)} cfg_min_t={sampling.get('cfg_min_t', 0.5)} "
+                    f"schedule={sampling['t_schedule_mode']} "
+                    f"speaker={speaker_name or '(none)'}" + (" continuation" if prefix_latent is not None else ""),
+                    file=sys.stderr, flush=True,
+                )
+            else:
+                print(
+                    f"[voicevox] synth: flow={flow} steps={sampling['num_steps']} "
+                    f"cfg={sampling['cfg_scale_text']}/{sampling['cfg_scale_caption']}"
+                    f"/{sampling['cfg_scale_speaker']} cfg_min_t={sampling.get('cfg_min_t', 0.5)} schedule={sampling['t_schedule_mode']} "
+                    f"speaker={speaker_name or '(none)'}" + (" continuation" if prefix_latent is not None else ""),
+                    file=sys.stderr, flush=True,
+                )
+            v5_kwargs = ({
+                "voice_caption": str(query.get("irodori_voice_caption") or "").strip() or None,
+                "style_caption": str(query.get("irodori_style_caption") or "").strip() or None,
+                "cfg_scale_voice": sampling.get("cfg_scale_voice"),
+                "cfg_scale_style": sampling.get("cfg_scale_style"),
+                "cfg_scale_tag": sampling.get("cfg_scale_tag"),
+                "cfg_min_t_voice": sampling.get("cfg_min_t_voice"),
+                "cfg_min_t_style": sampling.get("cfg_min_t_style"),
+                "cfg_min_t_tag": sampling.get("cfg_min_t_tag"),
+            } if is_v5 else {})
+            prev_text = clean_pasted_text(
+                str(query.get("irodori_prev_text") or ""), acting_tags, preserve_tags=is_v5)
+            if is_v5 and prev_text:
+                prev_text = READING_DICTIONARY.convert(prev_text, **convert_kwargs)
             # The runtime reads reference audio from a file, so only that case
             # needs a temporary folder; the output WAV stays in memory.
             with (tempfile.TemporaryDirectory(prefix="irodori-vv-", dir=str(ROOT / "wrapper"))
@@ -1022,11 +1143,11 @@ class VoicevoxAdapter:
                     log_fn=self.progress_callback,
                     prefix_latent=prefix_latent,
                     prefix_tail_seconds=prefix_tail,
-                    prefix_prev_text=(clean_pasted_text(str(query.get("irodori_prev_text") or ""), acting_tags)
-                                      or None),
+                    prefix_prev_text=prev_text or None,
                     lookahead_text=next_text,
                     watermark=context_watermark,
-                    length_check=query.get("irodori_length_check", "on"),
+                    length_check=("off" if is_v5 else query.get("irodori_length_check", "on")),
+                    **v5_kwargs,
                 )
                 data = wav.getvalue()
                 if self.supports_prefix:
@@ -1370,7 +1491,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise RequestValidationError(
                         [_field_error(["query", "text"], "必須です", "missing")])
                 _int_query_param(params, "speaker")
-                self._json(200, _query(params["text"][0]))
+                is_v5 = getattr(getattr(self, "adapter", None), "model_generation", "v4") == "v5"
+                self._json(200, _query(params["text"][0], is_v5=is_v5))
                 return
             if parsed.path == "/synthesis":
                 params = parse_qs(parsed.query)
@@ -1403,18 +1525,21 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path == "/irodori/tokenize":
                 body = self._body_json()
                 texts = body.get("texts") if isinstance(body, dict) else None
-                if (not isinstance(texts, list) or len(texts) > 20
-                        or not all(isinstance(t, str) and len(t) <= MAX_TEXT_CHARS for t in texts)):
-                    raise ValueError(f"texts は {MAX_TEXT_CHARS} 文字以内の文字列の配列（20件まで）で指定してください")
-                # アダプタが無い（テストなど）・モデル未読み込みなら既定のトークナイザで分ける
                 adapter = getattr(self, "adapter", None)
+                model_gen = getattr(adapter, "model_generation", None)
+                max_chars = MAX_TEXT_CHARS_V5 if model_gen == "v5" else MAX_TEXT_CHARS
+                if (not isinstance(texts, list) or len(texts) > 20
+                        or not all(isinstance(t, str) and len(t) <= max_chars for t in texts)):
+                    raise ValueError(f"texts は {max_chars} 文字以内の文字列の配列（20件まで）で指定してください")
+                # アダプタが無い（テストなど）・モデル未読み込みなら既定のトークナイザで分ける
                 tokenizer = getattr(adapter, "text_tokenizer", lambda: None)()
                 # 合成と同じ境目で分ける（モデル未読み込みなら既定のトークナイザで表示する）
                 threshold = threshold_value(getattr(adapter, "token_split_threshold",
                                                     DEFAULT_TOKEN_SPLIT_THRESHOLD))
                 repo = getattr(adapter, "text_tokenizer_repo", None) if tokenizer is not None else None
                 bunsetsu = bool(getattr(adapter, "token_split_bunsetsu", False))
-                self._json(200, describe_tokens(texts, tokenizer, threshold, repo, bunsetsu=bunsetsu))
+                self._json(200, describe_tokens(texts, tokenizer, threshold, repo,
+                                                bunsetsu=bunsetsu, model_generation=model_gen))
                 return
             self._json(404, {"detail": "Not Found"})
         except RequestBodyError as exc:

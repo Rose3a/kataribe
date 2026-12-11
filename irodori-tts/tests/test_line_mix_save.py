@@ -96,6 +96,36 @@ class LineMixSaveTest(unittest.TestCase):
                 adapter.line_mix_save({**payload, "name": "ok", "additionalSpeakers": [
                     {"styleId": 1, "strength": 0.5}]})
 
+    def test_soft_nn_mix_preserves_norm_and_gain_for_64_tokens(self):
+        from safetensors.torch import save_file
+        for idx, name in enumerate(("proto_a", "proto_b")):
+            g = torch.Generator().manual_seed(100 + idx)
+            t = torch.randn((64, 768), generator=g)
+            t = t / t.norm(dim=-1, keepdim=True) * 30.0
+            save_file({"speaker_embedding": t.to(torch.bfloat16)},
+                      str(self.root / f"{name}.v5.speaker.safetensors"))
+        cassette = SpeakerCassette([self.root], preferred_dim=768, preferred_generation="v5")
+        self.assertEqual(cassette.tokens_for("proto_a"), 64)
+        self.assertEqual(cassette.tokens_for("ドラキナ"), 16)
+
+        # 0.5 + 1.0 -> gain=1.0, L2 norm stays near 30 (not doubled)
+        mixed_full = mix_line_speakers(cassette, "proto_a", 0.5, [("proto_b", 1.0)], 768)
+        self.assertEqual(tuple(mixed_full.shape), (64, 768))
+        norms_full = mixed_full.float().norm(dim=-1)
+        self.assertTrue(torch.allclose(norms_full, torch.full_like(norms_full, 30.0), atol=0.6))
+
+        # 0.5 + 0.5 -> gain=0.5, L2 norm stays near 15
+        mixed_half = mix_line_speakers(cassette, "proto_a", 0.5, [("proto_b", 0.5)], 768)
+        norms_half = mixed_half.float().norm(dim=-1)
+        self.assertTrue(torch.allclose(norms_half, torch.full_like(norms_half, 15.0), atol=0.4))
+
+        # 64-token + 16-token -> keeps 64 tokens with uniform norm across all rows
+        mixed_hetero = mix_line_speakers(cassette, "ドラキナ", 1.0, [("proto_a", 1.0)], 768)
+        self.assertEqual(tuple(mixed_hetero.shape), (64, 768))
+        n_first = mixed_hetero[1:16].float().norm(dim=-1).mean().item()
+        n_tail = mixed_hetero[16:].float().norm(dim=-1).mean().item()
+        self.assertAlmostEqual(n_first, n_tail, delta=1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

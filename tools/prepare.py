@@ -15,7 +15,7 @@ sys.path.insert(0, str(BOX / 'runtime' / 'trt-lab' / 'repo'))
 # variables to test another revision without editing this file.
 MODEL_REPO = 'Aratako/Irodori-TTS-v4.1-Small'
 MODEL_REVISION = os.environ.get('IRODORI_MODEL_REVISION', '2b28324dc263ed5e6638b3cf3dd94c82ead07b4b')
-EDITOR_DEFAULT_MODEL = 'rose3/Irodori-TTS-v4.1-Small-Blockwise/bf16'
+EDITOR_DEFAULT_MODEL = 'Aratako/Irodori-TTS-v5-Small'
 CODEC_REPO = 'Aratako/Semantic-DACVAE-Japanese-32dim'
 CODEC_REVISION = os.environ.get('IRODORI_CODEC_REVISION', '47376ee24834d7a05a48ebabfe3cde29b3c5e214')
 

@@ -10,7 +10,8 @@
 境目は全体の設定（token_split_threshold: -10 / -11 / -12 / -13、既定 -13）。0 に近いほど
 よく出る語なので、境目を上げる（-10 に近づける）ほど分ける語が増える。-13 なら4文字以上の
 日本語の語句の約2割（よく出る側）はそのまま残る。スコアの尺度は modernbert-ja のものなので、
-このトークナイザを使うモデル（v4 Small 系）にだけ当てる。
+このトークナイザを使うモデル（v4 Small 系）に当てる。v5 Small 系は同じトークナイザだが、分けなくても
+言える語が多いので既定では当てない（IRODORI_V5_TOKEN_SPLIT=1 で当てる）。
 
 検証（work/len_split/）: ふつうの文ではトークン +8%・音声の長さ +3%、文の読み誤りは増えない。
 読めない語を含む文の OK率は 0.41 → 0.75。生成時間はほとんど変わらない（長さ予測がトークン数を
@@ -25,9 +26,13 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import os
 import re
+import sys
 import threading
 from pathlib import Path
+
+_ANNOTATION_TAG_PATTERN = re.compile(r"\[[^\[\]]*\]|<[^<>]*>")
 
 SPLIT_MARK = "⁣"  # INVISIBLE SEPARATOR
 ZERO_WIDTH_SPACE = "​"
@@ -38,7 +43,7 @@ TOKEN_SPLIT_THRESHOLDS = ("-10", "-11", "-12", "-13", "none")
 DEFAULT_TOKEN_SPLIT_THRESHOLD = "-13"
 # これより短いトークンは分けない（3文字以下のカタカナ語は分けると悪化しやすい）。
 MIN_SPLIT_CHARS = 4
-# 境目の尺度を決めたトークナイザ。これを使うモデル（v4 Small 系）にだけ当てる。
+# 境目の尺度を決めたトークナイザ。これを使うモデル（v4 Small 系。v5 は token_split_applies を参照）に当てる。
 DEFAULT_TOKENIZER_REPO = "sbintuitions/modernbert-ja-310m"
 # 境目以下でも分けないトークン。分けると読めなくなり、まとまりのままなら読める語
 # （work/vocab_single: 語だけで 4回中ほぼ毎回言い間違え、分割なしでは言えた。耳でも確認）。
@@ -134,6 +139,11 @@ FORCE_SPLITS = {
     "年以上前": ("年", "以上", "前"),
     "土日祝日": ("土日", "祝日"),
     "ウェイト": ("ウェ", "イト"),
+    # v5 監査（1,718語 + 840発話 + 耳での確認）で新たに確認した境目付近（-13〜-11）の誤読語
+    "フィンペシア": ("フィン", "ペ", "シア"),
+    "新型コロナウィル": ("新型", "コロナ", "ウィル"),
+    "使用可能": ("使用", "可能"),
+    "ランナー": ("ラン", "ナー"),
 }
 # ひらがな（と長音符・踊り字）だけのトークンは分けない。字のとおりに読むので分けても読みは
 # 変わらず、「か|ならず」「わ|からず」のように語の途中で切れて間や抑揚が崩れるだけ
@@ -162,13 +172,21 @@ def threshold_value(setting) -> float | None:
     return None if setting == "none" else float(setting)
 
 
-def token_split_applies(model_tokenizer_repo: str | None) -> bool:
+def token_split_applies(model_tokenizer_repo: str | None,
+                        model_generation: str | None = None) -> bool:
     """このモデルに語彙分割を当てるか。
 
-    境目の尺度は modernbert-ja の出現度なので、同じトークナイザのモデルだけ。モデルの
-    トークナイザが分からないとき（読み込み前・古い経路）は、当てる側に倒す（エンコード時に
-    Unigram でなければ何もしない）。
+    境目の尺度は modernbert-ja の出現度なので、同じトークナイザのモデル（v4 Small 系）に当てる。
+    v5 は同じトークナイザだが既定で当てない。v5 はテキストエンコーダの学習が進み、v4 で
+    言えなかった語の多くを分けずに言える（浦和レッズ など）。分けると読みが変わる語もある
+    （楽天|市場 → らくてんしじょう。分けなければ らくてんいちば。2026-12-11 に耳で確認、
+    work/v5_split）。境目と例外の語は v4.1 Small で決めたもので、本家の split_rare_tokens も
+    v5 では既定オフ。試すときは IRODORI_V5_TOKEN_SPLIT=1。
+    モデルのトークナイザが分からないとき（読み込み前・古い経路）は、
+    当てる側に倒す（エンコード時に Unigram でなければ何もしない）。
     """
+    if model_generation == "v5" and os.environ.get("IRODORI_V5_TOKEN_SPLIT") != "1":
+        return False
     return not model_tokenizer_repo or str(model_tokenizer_repo) == DEFAULT_TOKENIZER_REPO
 
 
@@ -314,6 +332,48 @@ def split_token_ids(hf_tokenizer, text: str) -> list[int]:
     return _encode_parts(hf_tokenizer, _with_bunsetsu(text))
 
 
+def _tag_char_mask(text: str) -> list[bool] | None:
+    if ("[" not in text and "<" not in text) or not _ANNOTATION_TAG_PATTERN.search(text):
+        return None
+    in_tag = [False] * (len(text) + 1)
+    for match in _ANNOTATION_TAG_PATTERN.finditer(text):
+        in_tag[match.start():match.end()] = [True] * (match.end() - match.start())
+    return in_tag
+
+
+def _encode_low_spans_preserving_tags(backend, low, text: str) -> list[tuple[int, int, int]]:
+    """写しのトークナイザで (id, 開始, 終わり) を返しつつ、[...]/<...> タグ内は元のトークナイザを保つ。"""
+    in_tag = _tag_char_mask(text) if backend is not None else None
+    if in_tag is None:
+        return _encode_low(low, text)
+    plain = backend.encode(text, add_special_tokens=False)
+    split_spans = _encode_low(low, text)
+    shared_ends = sorted({end for _, end in plain.offsets} & {end for _, _, end in split_spans})
+    out: list[tuple[int, int, int]] = []
+    plain_index = split_index = 0
+    for boundary in shared_ends:
+        plain_start, split_start = plain_index, split_index
+        while plain_index < len(plain.ids) and plain.offsets[plain_index][1] <= boundary:
+            plain_index += 1
+        while split_index < len(split_spans) and split_spans[split_index][2] <= boundary:
+            split_index += 1
+        if any(any(in_tag[start:end]) for start, end in plain.offsets[plain_start:plain_index]):
+            out.extend((tid, s, e) for tid, (s, e) in zip(
+                plain.ids[plain_start:plain_index], plain.offsets[plain_start:plain_index]
+            ))
+        else:
+            out.extend(split_spans[split_start:split_index])
+    if plain_index < len(plain.ids) or split_index < len(split_spans):
+        return split_spans
+    return out
+
+
+def _encode_low_preserving_tags(hf_tokenizer, low, text: str) -> list[int]:
+    """写しのトークナイザでエンコードしつつ、[...]/<...> タグ内は元のトークナイザを保つ。"""
+    backend = getattr(hf_tokenizer, "backend_tokenizer", None)
+    return [token_id for token_id, _, _ in _encode_low_spans_preserving_tags(backend, low, text)]
+
+
 def _encode_parts(hf_tokenizer, text: str) -> list[int]:
     low = _active_low(hf_tokenizer)
     ids: list[int] = []
@@ -321,7 +381,7 @@ def _encode_parts(hf_tokenizer, text: str) -> list[int]:
         if not part:
             continue
         if low is not None:
-            ids.extend(token_id for token_id, _, _ in _encode_low(low, part))
+            ids.extend(_encode_low_preserving_tags(hf_tokenizer, low, part))
         else:
             ids.extend(hf_tokenizer.encode(part, add_special_tokens=False))
     return ids
@@ -342,13 +402,18 @@ def split_token_groups(hf_tokenizer, text: str) -> list[int | None]:
     for part in text.split(SPLIT_MARK):
         if not part:
             continue
+        in_tag = _tag_char_mask(part)
         original = backend.encode(part, add_special_tokens=False)
         spans = [offset for token_id, offset in zip(original.ids, original.offsets)
                  if offset[0] != offset[1]
+                 and not (in_tag and any(in_tag[offset[0]:offset[1]]))
                  and _splits(part[offset[0]:offset[1]], scores.get(token_id, 0.0), threshold)]
         base = count
         count += len(spans)
-        for _, start, end in _encode_low(low, part):
+        for _, start, end in _encode_low_spans_preserving_tags(backend, low, part):
+            if in_tag and any(in_tag[start:end]):
+                groups.append(None)
+                continue
             found = [base + i for i, (a, b) in enumerate(spans) if a <= start and end <= b]
             groups.append(found[0] if found and start != end else None)
     return groups
@@ -364,7 +429,7 @@ def install_split_encoding(text_tokenizer) -> None:
     import torch
 
     original_encode = text_tokenizer.encode
-    original_batch = text_tokenizer.batch_encode
+    original_batch = getattr(text_tokenizer, "batch_encode", None)
 
     def plain(text):
         return (SPLIT_MARK not in text and not _BUNSETSU.get()
@@ -378,25 +443,26 @@ def install_split_encoding(text_tokenizer) -> None:
             ids.insert(0, int(text_tokenizer.bos_token_id))
         return torch.tensor(ids, dtype=torch.long)
 
-    def batch_encode(texts, max_length=None):
-        texts = list(texts)
-        if all(plain(t) for t in texts):
-            return original_batch(texts, max_length=max_length)
-        rows = [encode(t).tolist() for t in texts]
-        if max_length is None:
-            max_length = max(max(len(r), 1) for r in rows)
-        if max_length <= 0:
-            raise ValueError(f"max_length must be > 0, got {max_length}")
-        batch = torch.full((len(rows), max_length), text_tokenizer.pad_token_id, dtype=torch.long)
-        mask = torch.zeros((len(rows), max_length), dtype=torch.bool)
-        for index, row in enumerate(rows):
-            row = row[:max_length]
-            batch[index, :len(row)] = torch.tensor(row, dtype=torch.long)
-            mask[index, :len(row)] = True
-        return batch, mask
-
     text_tokenizer.encode = encode
-    text_tokenizer.batch_encode = batch_encode
+    if original_batch is not None:
+        def batch_encode(texts, max_length=None):
+            texts = list(texts)
+            if all(plain(t) for t in texts):
+                return original_batch(texts, max_length=max_length)
+            rows = [encode(t).tolist() for t in texts]
+            if max_length is None:
+                max_length = max(max(len(r), 1) for r in rows)
+            if max_length <= 0:
+                raise ValueError(f"max_length must be > 0, got {max_length}")
+            batch = torch.full((len(rows), max_length), text_tokenizer.pad_token_id, dtype=torch.long)
+            mask = torch.zeros((len(rows), max_length), dtype=torch.bool)
+            for index, row in enumerate(rows):
+                row = row[:max_length]
+                batch[index, :len(row)] = torch.tensor(row, dtype=torch.long)
+                mask[index, :len(row)] = True
+            return batch, mask
+
+        text_tokenizer.batch_encode = batch_encode
     text_tokenizer._split_encoding = True
 
 
@@ -432,7 +498,8 @@ _FALLBACK = None
 
 
 def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
-                    model_tokenizer_repo: str | None = None, bunsetsu: bool = False) -> dict:
+                    model_tokenizer_repo: str | None = None, bunsetsu: bool = False,
+                    model_generation: str | None = None) -> dict:
     """文ごとに、モデルに渡るトークンの分け方を返す（/irodori/tokenize）。
 
     text_tokenizer は読み込み中のモデルの PretrainedTextTokenizer。無ければ（モデル未読み込み）
@@ -456,16 +523,32 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
     if tokenizer is None:
         return {"available": False, "source": source, "threshold": threshold, "applies": False,
                 "bunsetsu": False, "results": []}
-    try:
-        from irodori_tts.text_normalization import normalize_text
-    except ImportError:
-        import unicodedata
+    normalize_text = None
+    if model_generation == "v5":
+        try:
+            from irodori_tts_v5.text_normalization import normalize_text as _v5_norm
+        except ImportError:
+            v5_root = Path(__file__).resolve().parents[2] / "runtime" / "irodori-v5"
+            if (v5_root / "irodori_tts_v5").is_dir() and str(v5_root) not in sys.path:
+                sys.path.insert(0, str(v5_root))
+            try:
+                from irodori_tts_v5.text_normalization import normalize_text as _v5_norm
+            except ImportError:
+                _v5_norm = None
+        if _v5_norm is not None:
+            def normalize_text(text):
+                return _v5_norm(text, preserve_tags=True)
+    if normalize_text is None:
+        try:
+            from irodori_tts.text_normalization import normalize_text
+        except ImportError:
+            import unicodedata
 
-        def normalize_text(text):
-            return unicodedata.normalize("NFKC", text)
+            def normalize_text(text):
+                return unicodedata.normalize("NFKC", text)
     scores = _scores(tokenizer)
     low = None
-    applies = token_split_applies(model_tokenizer_repo)
+    applies = token_split_applies(model_tokenizer_repo, model_generation=model_generation)
     if threshold is not None and applies:
         low = low_score_tokenizer(tokenizer, threshold)
     if bunsetsu:
@@ -481,8 +564,9 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
             for sub in subparts:
                 if not sub:
                     continue
+                in_tag = _tag_char_mask(sub)
                 if encoder is low:
-                    spans = _encode_low(low, sub)
+                    spans = _encode_low_spans_preserving_tags(tokenizer, low, sub)
                 else:
                     encoding = encoder.encode(sub, add_special_tokens=False)
                     spans = [(i, a, b) for i, (a, b) in zip(encoding.ids, encoding.offsets)]
@@ -491,8 +575,9 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
                         continue  # 読み込んだモデルのトークナイザは固定長にパディングすることがある
                     piece = sub[start:end]
                     score = scores.get(token_id, 0.0)
+                    is_tagged = bool(in_tag and any(in_tag[start:end]))
                     tokens.append({"text": piece, "id": token_id, "score": round(score, 2),
-                                   "low": low is not None and _splits(piece, score, threshold)})
+                                   "low": low is not None and not is_tagged and _splits(piece, score, threshold)})
         return tokens
 
     results = []
