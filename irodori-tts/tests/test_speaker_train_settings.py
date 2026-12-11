@@ -13,8 +13,8 @@ import speaker_train_job as job_mod  # noqa: E402
 
 
 def settings(**overrides):
-    base = dict(steps=500, lr=0.01, warmup=0, batch=0, dur_weight=1.0, val_frac=0.05, val_every=0, seed=0,
-                lr_schedule="constant", keep="last")
+    base = dict(tokens=64, init_mode="kmeans", steps=80, lr=0.001, warmup=8, batch=0, dur_weight=1.0,
+                val_frac=0.05, val_every=0, seed=0, lr_schedule="cosine", keep="best")
     base.update(overrides)
     return SimpleNamespace(**base)
 
@@ -64,19 +64,52 @@ class CheckSettingsTest(unittest.TestCase):
         st.check_settings(settings())
 
     def test_out_of_range(self):
-        for bad in (dict(lr=0.0), dict(lr=2.0), dict(steps=10), dict(batch=65), dict(val_frac=0.5),
-                    dict(warmup=500), dict(lr_schedule="step"), dict(keep="first"), dict(steps=500.5),
+        for bad in (dict(tokens=0), dict(tokens=65), dict(tokens=16.5), dict(init_mode="random"),
+                    dict(lr=0.0), dict(lr=2.0), dict(steps=-1), dict(batch=65), dict(val_frac=0.5),
+                    dict(warmup=80), dict(lr_schedule="step"), dict(keep="first"), dict(steps=500.5),
                     dict(lr=float("nan")), dict(seed=True)):
             with self.subTest(bad=bad), self.assertRaises(st.TrainError):
                 st.check_settings(settings(**bad))
 
+    def test_zero_steps_allowed_for_init_only(self):
+        st.check_settings(settings(steps=0, warmup=8))
+
     def test_job_reads_payload_numbers(self):
-        args = job_mod.SpeakerTrainJob._settings({"steps": 300.0, "lr": 1, "lrSchedule": "cosine", "warmup": 20})
-        self.assertEqual((args.steps, args.lr, args.lr_schedule, args.warmup), (300, 1.0, "cosine", 20))
+        args = job_mod.SpeakerTrainJob._settings({
+            "tokens": 16.0, "initMode": "avg", "steps": 300.0, "lr": 1, "lrSchedule": "cosine", "warmup": 20,
+        })
+        self.assertEqual((args.tokens, args.init_mode, args.steps, args.lr, args.lr_schedule, args.warmup),
+                         (16, "avg", 300, 1.0, "cosine", 20))
+        self.assertIsInstance(args.tokens, int)
         self.assertIsInstance(args.steps, int)
         self.assertIsInstance(args.lr, float)
         with self.assertRaises(ValueError):
             job_mod.SpeakerTrainJob._settings({"lr": 5})
+        with self.assertRaises(ValueError):
+            job_mod.SpeakerTrainJob._settings({"tokens": 128})
+
+
+class NormPreservingKMeansTest(unittest.TestCase):
+    def test_restores_target_l2_norm_and_is_deterministic(self):
+        import torch
+
+        gen = torch.Generator().manual_seed(0)
+        raw = torch.randn((200, 32), generator=gen)
+        X = raw * (29.7 / raw.norm(dim=-1, keepdim=True))
+        c1 = st.norm_preserving_kmeans(X, k=15, n_iter=20, seed=7)
+        c2 = st.norm_preserving_kmeans(X, k=15, n_iter=20, seed=7)
+        self.assertEqual(tuple(c1.shape), (15, 32))
+        self.assertTrue(torch.allclose(c1, c2))
+        self.assertTrue(torch.allclose(c1.norm(dim=-1), torch.full((15,), 29.7), atol=1e-4))
+
+    def test_handles_fewer_samples_than_k(self):
+        import torch
+
+        X = torch.randn((5, 16)) * 3.0
+        target = float(X.norm(dim=-1).mean().item())
+        c = st.norm_preserving_kmeans(X, k=12, n_iter=10, seed=0)
+        self.assertEqual(tuple(c.shape), (12, 16))
+        self.assertTrue(torch.allclose(c.norm(dim=-1), torch.full((12,), target), atol=1e-4))
 
 
 class FakeProc:

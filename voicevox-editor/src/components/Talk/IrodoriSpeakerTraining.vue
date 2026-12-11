@@ -2,7 +2,7 @@
   <div class="speaker-train">
     <div class="intro">
       <p class="q-mb-xs">
-        キャラの音声から話者（16
+        キャラの音声から話者（既定 64
         トークンの話者埋め込み）を作ります。モデル本体は変えずに話者ファイルだけを学習するので、TensorRT
         でもそのまま使えます。音声と同じ名前の .txt
         があればセリフとして使い、無い音声は Haas-ja で書き起こします。1〜30
@@ -62,7 +62,7 @@
               mapOptions
               :options="baseModelOptions"
               label="ベースモデル"
-              hint="v4.1 Small と同じ構造のモデルだけ出ます（量子化版・MeanFlow・Large は不可）。"
+              hint="v4.1 Small / v5 Small と同じ構造のモデルが出ます（量子化版・MeanFlow・Large は不可）。v5 モデルで学習した話者は .v5.speaker.safetensors として保存され、v4 版と同名共存できます。"
               :disable="locked"
             >
               <template #after>
@@ -80,7 +80,7 @@
             <QToggle
               v-if="exists"
               v-model="overwrite"
-              class="q-mt-sm"
+              class="q-mt-md"
               :label="`同じ名前の学習した話者「${name.trim()}」を上書きする`"
               :disable="locked"
             />
@@ -144,13 +144,37 @@
             <div class="text-caption field-note q-mb-md">{{ timeHint }}</div>
 
             <div class="fields">
+              <QSelect
+                v-model="form.tokens"
+                dense
+                outlined
+                emitValue
+                mapOptions
+                :options="tokenOptions"
+                label="トークン数"
+                hint="64: 表現力 / 16: 控えめ"
+                :error="!!errors.tokens"
+                :errorMessage="errors.tokens"
+                :disable="locked"
+              />
+              <QSelect
+                v-model="form.initMode"
+                dense
+                outlined
+                emitValue
+                mapOptions
+                :options="initModeOptions"
+                label="初期値の作り方"
+                hint="K-Means はノルム復元"
+                :disable="locked"
+              />
               <QInput
                 v-model.number="form.steps"
                 dense
                 outlined
                 type="number"
                 label="ステップ数"
-                hint="学習の回数"
+                hint="0 = 初期化のみ（学習なし）"
                 :error="!!errors.steps"
                 :errorMessage="errors.steps"
                 :disable="locked"
@@ -759,18 +783,21 @@ const store = useStore();
 
 // エンジンから既定値が取れるまでの値（speaker_train.py の既定と同じ）
 const FALLBACK: Settings = {
-  steps: 500,
-  lr: 0.01,
-  lrSchedule: "constant",
-  warmup: 0,
+  tokens: 64,
+  initMode: "kmeans",
+  steps: 80,
+  lr: 0.001,
+  lrSchedule: "cosine",
+  warmup: 8,
   batch: 0,
   durWeight: 1,
   valFrac: 0.05,
   valEvery: 0,
-  keep: "last",
+  keep: "best",
   seed: 0,
 };
 const INT_KEYS = new Set<FormNumberKey>([
+  "tokens",
   "steps",
   "warmup",
   "batch",
@@ -779,7 +806,8 @@ const INT_KEYS = new Set<FormNumberKey>([
 ]);
 // speaker_train.LIMITS と同じ範囲
 const FALLBACK_LIMITS: Options["limits"] = {
-  steps: [50, 5000],
+  tokens: [1, 64],
+  steps: [0, 5000],
   lr: [1e-5, 1],
   warmup: [0, 2000],
   batch: [0, 64],
@@ -845,9 +873,22 @@ const defaults = computed<Settings>(() => {
 });
 const running = computed(() => status.value?.state === "running");
 const locked = computed(() => running.value || !!props.disable);
-const exists = computed(() =>
-  (options.value?.existing ?? []).includes(name.value.trim()),
-);
+const selectedBaseGeneration = computed<"v4" | "v5">(() => {
+  const found = (options.value?.baseModels ?? []).find(
+    (model) => model.path === baseModel.value,
+  );
+  if (found?.generation === "v5") return "v5";
+  if (found?.generation === "v4") return "v4";
+  return baseModel.value.toLowerCase().includes("v5") ? "v5" : "v4";
+});
+const exists = computed(() => {
+  const trimmed = name.value.trim();
+  const byGen = options.value?.existingByGeneration;
+  if (byGen) {
+    return (byGen[selectedBaseGeneration.value] ?? []).includes(trimmed);
+  }
+  return (options.value?.existing ?? []).includes(trimmed);
+});
 
 // ───────── 入力の確かめ
 const limitsFor = (key: FormNumberKey): [number, number] | undefined => {
@@ -860,6 +901,7 @@ const limitsFor = (key: FormNumberKey): [number, number] | undefined => {
 const errors = computed(() => {
   const out: Partial<Record<FormNumberKey, string>> = {};
   const keys: FormNumberKey[] = [
+    "tokens",
     "steps",
     "lr",
     "warmup",
@@ -878,7 +920,11 @@ const errors = computed(() => {
       out[key] = "整数を入力してください";
     else if (lim && (value < lim[0] || value > lim[1]))
       out[key] = `範囲 ${formatNumber(lim[0])}〜${formatNumber(lim[1])}`;
-    else if (key === "warmup" && value >= form.value.steps)
+    else if (
+      key === "warmup" &&
+      form.value.steps > 0 &&
+      value >= form.value.steps
+    )
       out[key] = "ステップ数より小さく";
   }
   return out;
@@ -903,10 +949,15 @@ const isDefault = computed(
 
 // ───────── 選択肢
 const baseModelOptions = computed(() =>
-  (options.value?.baseModels ?? []).map((model) => ({
-    label: model.source === "local" ? `models\\${model.label}` : model.label,
-    value: model.path,
-  })),
+  (options.value?.baseModels ?? []).map((model) => {
+    const baseLabel =
+      model.source === "local" ? `models\\${model.label}` : model.label;
+    const prefix = model.generation ? `[${model.generation}] ` : "";
+    return {
+      label: `${prefix}${baseLabel}`,
+      value: model.path,
+    };
+  }),
 );
 const deviceOptions = computed(() => [
   {
@@ -916,6 +967,14 @@ const deviceOptions = computed(() => [
   },
   { label: "CPU", value: "cpu" },
 ]);
+const tokenOptions = [
+  { label: "64（既定・表現力重視）", value: 64 },
+  { label: "16（平均化・控えめ）", value: 16 },
+];
+const initModeOptions = [
+  { label: "K-Means・ノルム復元（既定）", value: "kmeans" },
+  { label: "区間平均（従来方式）", value: "avg" },
+];
 const scheduleOptions = [
   { label: "一定", value: "constant" },
   { label: "cosine（最後に向けて下げる）", value: "cosine" },
@@ -934,8 +993,8 @@ const compareOptions = computed(() =>
 );
 const timeHint = computed(() =>
   device.value === "cuda"
-    ? "GPU: 500 ステップで数分（VRAM は約 2GB）。書き起こしと音声の符号化に別に数分かかります。"
-    : "CPU: 短いセリフ中心なら 500 ステップで 10〜15 分、長い音声が多いと 30 分以上かかります。",
+    ? "GPU: 80 ステップで約 1〜2 分（VRAM は約 2GB）。書き起こしと音声の符号化に別に数分かかります。"
+    : "CPU: 80 ステップで数分〜10 分ほどかかります（長い音声が多いとさらに時間がかかります）。",
 );
 
 // ───────── 状態の表示
@@ -1280,12 +1339,19 @@ const valRows = computed(() => {
 const configLines = computed(() => {
   const c = status.value?.config;
   if (!c) return [];
+  const tokens = c.tokens ?? Math.round(c.params / 768);
+  const initLabel =
+    c.init_mode === "avg"
+      ? "区間平均"
+      : c.init_mode === "kmeans"
+        ? "K-Means・ノルム復元"
+        : "ゼロショット";
   return [
     `バッチ ${c.batch} · ${c.dtype} · 勾配チェックポイント ${c.grad_ckpt > 0 ? "あり" : "なし"}`,
     `学習に使う音声 ${c.train_clips} 本 · 検証 ${c.val_clips} 本${c.val_clips > 0 ? `（${c.val_points} 点、${c.val_every} ステップごと）` : "（検証なし）"}`,
     `学習率 ${formatNumber(c.lr)} · ${c.lr_schedule === "cosine" ? "cosine" : "一定"}${c.warmup > 0 ? ` · ウォームアップ ${c.warmup}` : ""}`,
     `時間予測の重み ${formatNumber(c.dur_weight)} · 保存 ${c.keep === "best" ? "検証 loss 最小" : "最後"} · シード ${c.seed}`,
-    `学習するパラメーター ${c.params.toLocaleString()} 個（16 トークン × 768） · 記録は ${c.report_every} ステップごとの平均`,
+    `学習するパラメーター ${c.params.toLocaleString()} 個（${tokens} トークン × 768 · 初期値 ${initLabel}） · 記録は ${c.report_every} ステップごとの平均`,
   ];
 });
 const hasDetails = computed(
@@ -1359,7 +1425,7 @@ async function loadOptions() {
     // 古いエンジン（学習の設定・過去の学習を返さない）でも画面が壊れないようにそろえる
     const value: Options = {
       ...(raw as Options),
-      limits: raw.limits ?? FALLBACK_LIMITS,
+      limits: { ...FALLBACK_LIMITS, ...(raw.limits ?? {}) },
       runs: raw.runs ?? [],
       valMinTotal: raw.valMinTotal ?? 24,
     };
@@ -1389,6 +1455,8 @@ function applyRecord(record: TrainRecord) {
   const s = record.settings;
   if (s) {
     form.value = toForm({
+      tokens: s.tokens ?? 16,
+      initMode: s.init_mode ?? "avg",
       steps: s.steps,
       lr: s.lr,
       lrSchedule: s.lr_schedule,
@@ -1404,6 +1472,8 @@ function applyRecord(record: TrainRecord) {
   } else {
     form.value = toForm({
       ...defaults.value,
+      tokens: 16,
+      initMode: "avg",
       steps: record.steps,
       lr: record.lr,
       durWeight: record.dur_weight || defaults.value.durWeight,
@@ -1438,6 +1508,8 @@ function restoreFromParams(params: TrainRequest) {
 }
 function pickSettings(params: TrainRequest): Settings {
   return {
+    tokens: params.tokens ?? defaults.value.tokens,
+    initMode: params.initMode ?? defaults.value.initMode,
     steps: params.steps,
     lr: params.lr,
     lrSchedule: params.lrSchedule,
@@ -1467,6 +1539,7 @@ async function poll() {
         await refreshIrodoriSpeakers(props.endpoint);
       } finally {
         await store.actions.LOAD_CHARACTER({ engineId: props.engineId });
+        await store.actions.LOAD_DEFAULT_STYLE_IDS();
       }
       void loadOptions();
     }
@@ -1649,7 +1722,7 @@ watch(
 .fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px 12px;
+  gap: 10px 12px;
 }
 .help :deep(.q-item) {
   padding-left: 0;

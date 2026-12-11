@@ -1,10 +1,12 @@
-"""話者学習: 音声（とセリフのテキスト）から、16 トークンの話者埋め込み（.speaker.safetensors）を作る。
+"""話者学習: 音声（とセリフのテキスト）から、話者埋め込み（.speaker.safetensors、既定 64 トークン）を作る。
 
 調べたことと数字は work/speaker_ft/NOTES.md（git 管理外）。要点:
-- ベースモデル（v4.1 Small と同じ構造なら何でも）は全部凍結し、16 トークンだけを学習する。成果物は話者ファイル 1 個で、
+- ベースモデル（v4.1 Small / v5 Small）は全部凍結し、話者埋め込みトークンだけを学習する。成果物は話者ファイル 1 個で、
   PyTorch でも TensorRT でもそのまま使える（plan の作り直し不要）。
-- 初期値は話者エンコーダ（ゼロショット）の出力から作る（1 個目 = 平均トークン、残り 15 = 区間平均）。
-  同じ声の合い具合に届く step 数がおよそ半分になる。
+- 初期値は話者エンコーダ（ゼロショット）の出力から作る。
+  - kmeans（既定）: 参照音声ごとの speaker_norm 出力から Token #0 = 全体平均、残りをノルム保存 K-Means で抽出
+    （重心平均によるノルム縮小を speaker_norm 本来の L2 スケールへ復元）。既定 64 トークン・lr=1e-3・80 ステップで安定収束。
+  - avg（従来方式）: 最大 60 秒を連結して区間平均（adaptive_avg_pool1d）。16 トークンと組み合わせると平均化されて抑揚が控えめになる。
 - 時間予測器（= 話速）が見る話者の情報は 1 個目のトークンだけ。speed=learn（既定）では時間予測の誤差も
   話者トークンに流して、キャラの話速を覚えさせる。speed=keep は 1 個目を初期値のまま固定（話速はゼロショット相当）。
   何もしない（元の話者学習）と、1 個目が RF の誤差だけで動いて話速が崩れる（ゆっくりのキャラが速くなる）。
@@ -15,7 +17,7 @@
 流れ: 音声を集める → テキストが無いものを Haas-ja で書き起こす（haas_worker.py、別の venv）→ 前後の無音を詰めて
 DACVAE で符号化 → 学習 → 話者フォルダに保存。進捗は標準出力に JSON 1 行ずつ（エンジンの speaker_train_job.py が読む）。
 
-    python speaker_train.py --name <話者の名前> --data <音声のフォルダ> [--base <モデル>] [--speed learn|keep] [--steps 500]
+    python speaker_train.py --name <話者の名前> --data <音声のフォルダ> [--base <モデル>] [--tokens 64] [--init-mode kmeans|avg] [--steps 80]
 """
 from __future__ import annotations
 
@@ -43,10 +45,16 @@ MAX_TEXT_LEN = 256
 MIN_SECONDS = 1.0
 MAX_FRAMES = 750  # 30 秒（ベースの学習と同じ上限）
 TRIM_PAD_SECONDS = 0.05
-DEFAULT_STEPS = 500
-DEFAULT_LR = 0.01
+DEFAULT_STEPS = 80
+DEFAULT_LR = 0.001
+DEFAULT_LR_SCHEDULE = "cosine"
+DEFAULT_WARMUP = 8
+DEFAULT_KEEP = "best"
 DEFAULT_DUR_WEIGHT = 1.0
+DEFAULT_TOKENS = 64
+DEFAULT_INIT_MODE = "kmeans"
 LR_SCHEDULES = ("constant", "cosine")
+INIT_MODES = ("kmeans", "avg")
 # 検証: 学習に使わない音声を少し取り分け、決まった t と雑音で loss を測る（学習の loss は t が毎回違うので揺れが大きい）。
 # 本数が少ないときは取り分けない（学習の音声を減らさない）
 DEFAULT_VAL_FRAC = 0.05
@@ -56,7 +64,10 @@ VAL_MIN_TOTAL = 24
 VAL_T_POINTS = 4  # 学習の t の分布（logit-normal）を 4 等分した各区間の真ん中
 KEEP_CHOICES = ("last", "best")
 INIT_REF_SECONDS = 60.0
-TOKENS = 16
+INIT_KMEANS_SECONDS_GPU = 7200.0  # GPU 時は最大 120 分まで全クリップから K-Means クラスタを作る
+INIT_KMEANS_SECONDS_CPU = 180.0   # CPU 時はエンコード負荷を抑えるため最大 3 分
+KMEANS_ITERS = 45
+TOKENS = DEFAULT_TOKENS
 SPEAKER_SUBDIR = "学習した話者"
 TRAIN_META_SUFFIX = ".train.json"
 CODEC_REPO = "Aratako/Semantic-DACVAE-Japanese-32dim"
@@ -95,7 +106,8 @@ def validate_name(name: str) -> str:
 
 # 学習の設定で選べる範囲（エディタの入力欄とエンジンの確かめにも使う）。(下限, 上限, 名前)
 LIMITS = {
-    "steps": (50, 5000, "ステップ数"),
+    "tokens": (1, 64, "トークン数"),
+    "steps": (0, 5000, "ステップ数"),
     "lr": (1e-5, 1.0, "学習率"),
     "warmup": (0, 2000, "ウォームアップ"),
     "batch": (0, 64, "バッチ"),
@@ -109,28 +121,58 @@ LIMITS = {
 def check_settings(args) -> None:
     """学習の設定が範囲内か。外れていれば TrainError（日本語の説明）。"""
     for key, (lo, hi, label) in LIMITS.items():
-        value = getattr(args, key)
+        if not hasattr(args, key):
+            if key == "tokens":
+                value = DEFAULT_TOKENS
+            else:
+                raise TrainError(f"{label}が指定されていません")
+        else:
+            value = getattr(args, key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise TrainError(f"{label}が数ではありません: {value!r}")
         if isinstance(lo, int) and not isinstance(value, int):
             raise TrainError(f"{label}は整数です: {value!r}")
         if not lo <= value <= hi:
             raise TrainError(f"{label}は {lo:g}〜{hi:g} です（{value:g}）")
-    if args.warmup >= args.steps:
+    if args.steps > 0 and args.warmup >= args.steps:
         raise TrainError(f"ウォームアップ（{args.warmup}）はステップ数（{args.steps}）より小さくしてください")
     if args.lr_schedule not in LR_SCHEDULES:
         raise TrainError(f"学習率の変え方は {' / '.join(LR_SCHEDULES)} です")
     if args.keep not in KEEP_CHOICES:
         raise TrainError(f"保存する話者は {' / '.join(KEEP_CHOICES)} です")
+    init_mode = getattr(args, "init_mode", DEFAULT_INIT_MODE)
+    if init_mode not in INIT_MODES:
+        raise TrainError(f"初期値の作り方は {' / '.join(INIT_MODES)} です")
 
 
 def speaker_root() -> Path:
     return Path(os.environ.get("IRODORI_EMBED_DIR", str(BOX_ROOT / "speakers")))
 
 
-def output_paths(name: str) -> tuple[Path, Path]:
+def output_paths(name: str, generation: str = "v4") -> tuple[Path, Path]:
     folder = speaker_root() / SPEAKER_SUBDIR / name
-    return folder / f"{name}.speaker.safetensors", folder / f"{name}{TRAIN_META_SUFFIX}"
+    gen_tag = ".v5" if generation == "v5" else ""
+    return folder / f"{name}{gen_tag}.speaker.safetensors", folder / f"{name}{gen_tag}{TRAIN_META_SUFFIX}"
+
+
+def is_v5_checkpoint_config(config: dict | None) -> bool:
+    return isinstance(config, dict) and "prefix_dim" in config
+
+
+def checkpoint_generation_for_spec(spec: str | None) -> str:
+    """ベースモデル指定（ローカルパスまたは HF repo id）から世代 ('v5'/'v4') を推定する。"""
+    if not spec:
+        path = BOX_ROOT / "models" / "model.safetensors"
+    else:
+        path = Path(spec).expanduser()
+    if path.is_file():
+        try:
+            return "v5" if is_v5_checkpoint_config(checkpoint_config(path)) else "v4"
+        except (OSError, ValueError):
+            pass
+    if spec and "v5" in str(spec).lower():
+        return "v5"
+    return "v4"
 
 
 def haas_python() -> Path | None:
@@ -314,10 +356,16 @@ def file_key(path: str) -> str:
     return hashlib.sha1(f"{Path(path).resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:20]
 
 
-def encode(items: list[dict], device: str, work: Path, pct: tuple[float, float]) -> None:
+def encode(items: list[dict], device: str, work: Path, pct: tuple[float, float],
+           generation: str = "v4") -> None:
     import soundfile as sf
     import torch
-    from irodori_tts.codec import DACVAECodec
+    from tts_cli import _import_runtime
+    _import_runtime(generation)
+    if generation == "v5":
+        from irodori_tts_v5.codec import DACVAECodec
+    else:
+        from irodori_tts.codec import DACVAECodec
 
     lat_dir = work / "latents"
     lat_dir.mkdir(parents=True, exist_ok=True)
@@ -358,10 +406,17 @@ def resolve_checkpoint(spec: str | None) -> Path:
     path = Path(spec).expanduser()
     if path.is_file():
         return path.resolve()
-    from irodori_tts import inference_runtime as ir
+    from tts_cli import _import_runtime
+    _import_runtime("v5")
     try:
         os.environ.setdefault("HF_HUB_OFFLINE", "0")
-        return Path(ir.download_hf_checkpoint(spec))
+        from irodori_tts_v5.checkpoint import download_hf_checkpoint
+        try:
+            return Path(download_hf_checkpoint(spec))
+        except ValueError:
+            _import_runtime("v4")
+            from irodori_tts import inference_runtime as ir
+            return Path(ir.download_hf_checkpoint(spec))
     except Exception as exc:  # noqa: BLE001
         raise TrainError(f"ベースモデルが見つかりません: {spec}（{exc}）") from exc
 
@@ -378,7 +433,7 @@ def checkpoint_config(path: Path) -> dict:
 
 
 def compatible(config: dict) -> str | None:
-    """話者学習に使えないなら理由。v4.1 Small と同じ構造（RF・幅 1280・12 層・話者 768・token_sum の時間予測）だけ。"""
+    """話者学習に使えないなら理由。v4.1 Small / v5 Small（RF・幅 1280・12 層・話者 768・時間予測付き）に対応。"""
     if not config:
         return "設定（config_json）の無いモデルです"
     if config.get("_quantized"):
@@ -386,6 +441,13 @@ def compatible(config: dict) -> str | None:
     if config.get("flow_parameterization") == "meanflow":
         return "MeanFlow のモデルでは学習できません"
     want = {"model_dim": 1280, "num_layers": 12, "speaker_dim": 768}
+    if is_v5_checkpoint_config(config):
+        for key, value in want.items():
+            if config.get(key) != value:
+                return f"v5 Small と構造が違います（{key}={config.get(key)}）"
+        if not config.get("use_duration_predictor", True):
+            return "時間予測の無いモデルです"
+        return None
     for key, value in want.items():
         if config.get(key) != value:
             return f"v4.1 Small と構造が違います（{key}={config.get(key)}）"
@@ -417,11 +479,13 @@ def list_base_models(model_dir: Path | None = None) -> list[dict]:
             return
         seen.add(key)
         try:
-            why = compatible(checkpoint_config(path))
+            cfg = checkpoint_config(path)
+            why = compatible(cfg)
         except (OSError, ValueError):
             return
         if why is None:
-            found.append({"path": str(path), "label": label, "source": source})
+            gen = "v5" if is_v5_checkpoint_config(cfg) else "v4"
+            found.append({"path": str(path), "label": label, "source": source, "generation": gen})
 
     model_dir = model_dir or (BOX_ROOT / "models")
     if model_dir.is_dir():
@@ -447,7 +511,21 @@ def list_base_models(model_dir: Path | None = None) -> list[dict]:
 
 def load_model(ckpt: Path, dtype):
     from tts_cli import _import_runtime
-    _import_runtime()
+    cfg_raw = checkpoint_config(ckpt)
+    if is_v5_checkpoint_config(cfg_raw):
+        _import_runtime("v5")
+        from irodori_tts_v5.checkpoint import build_model, load_checkpoint, load_tokenizer
+        loaded = load_checkpoint(ckpt)
+        model = build_model(loaded)
+        move(model, "cpu", dtype=dtype)
+        for p in model.parameters():
+            p.requires_grad_(False)
+        tok = load_tokenizer(ckpt, model.cfg)
+        if model.duration_predictor is not None and not bool(model.duration_predictor.bracket_codes.any()):
+            model.duration_predictor.set_bracket_codes(tok.tokenizer)
+        return model, model.cfg, tok, "v5"
+
+    _import_runtime("v4")
     from irodori_tts import inference_runtime as ir
     from irodori_tts.config import ModelConfig, merge_dataclass_overrides
     from irodori_tts.model import TextToLatentRFDiT
@@ -465,7 +543,7 @@ def load_model(ckpt: Path, dtype):
     src, local = ir._resolve_tokenizer_source(ckpt, cfg.text_tokenizer_repo)
     tok = PretrainedTextTokenizer.from_pretrained(repo_id=src, add_bos=bool(cfg.text_add_bos), local_files_only=local,
                                                   revision=None if local else cfg.text_encoder_revision)
-    return model, cfg, tok
+    return model, cfg, tok, "v4"
 
 
 def move(module, device, dtype=None) -> None:
@@ -482,10 +560,13 @@ def move(module, device, dtype=None) -> None:
                     m._buffers[k] = b.to(device=device)
 
 
-def use_efficient_attention() -> None:
+def use_efficient_attention(generation: str = "v4") -> None:
     """マスク付き attention を efficient attention にする（cuDNN 優先のままだと学習の逆伝播が 7 倍遅い）。"""
     from torch.nn.attention import SDPBackend
-    import irodori_tts.attention as attn_mod
+    if generation == "v5":
+        import irodori_tts_v5.attention as attn_mod
+    else:
+        import irodori_tts.attention as attn_mod
 
     attn_mod._SDPA_PRIORITY = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
 
@@ -519,26 +600,76 @@ def split_rows(total: int, frac: float, seed: int) -> tuple[list[int], list[int]
 
 def auto_val_every(steps: int, cuda: bool) -> int:
     """検証の間隔の既定。GPU は全体で約 20 回、CPU は重いので約 10 回。"""
+    if steps <= 0:
+        return 1
     target = steps / (20 if cuda else 10)
     return max(5, int(round(target / 5.0)) * 5)
+
+
+def norm_preserving_kmeans(X, k: int, *, n_iter: int = KMEANS_ITERS, seed: int = 0, device=None):
+    """speaker_norm の出力 (N, D) から k 個の代表クラスタを作り、重心平均で縮んだ L2 ノルムを元のスケールへ戻す。"""
+    import torch
+
+    X = X.to(device=device if device is not None else X.device, dtype=torch.float32)
+    n_samples, dim = X.shape
+    if k <= 0:
+        return X.new_empty((0, dim))
+    target_norm = float(X.norm(dim=-1).mean().item())
+    if n_samples <= k:
+        # 足りないぶんはそのまま並べ、先頭から折り返して k 個にそろえる
+        reps = [X]
+        rem = k - n_samples
+        while rem > 0:
+            take = min(rem, n_samples)
+            reps.append(X[:take])
+            rem -= take
+        out = torch.cat(reps, dim=0)
+        return out * (target_norm / out.norm(dim=-1, keepdim=True).clamp_min(1e-8))
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 42)
+    x_norm2 = (X * X).sum(dim=1)
+    centers = torch.empty((k, dim), device=X.device, dtype=torch.float32)
+    centers[0] = X[int(torch.randint(0, n_samples, (1,), generator=gen).item())]
+    min_dists = (x_norm2 + (centers[0] * centers[0]).sum() - 2.0 * (X @ centers[0])).clamp_min(0.0)
+    for c in range(1, k):
+        total_d = float(min_dists.sum().item())
+        if total_d <= 1e-12:
+            idx = int(torch.randint(0, n_samples, (1,), generator=gen).item())
+        else:
+            probs = (min_dists / total_d).cpu()
+            idx = int(torch.multinomial(probs, 1, generator=gen).item())
+        centers[c] = X[idx]
+        d_new = (x_norm2 + (centers[c] * centers[c]).sum() - 2.0 * (X @ centers[c])).clamp_min(0.0)
+        min_dists = torch.minimum(min_dists, d_new)
+
+    for _ in range(n_iter):
+        c_norm2 = (centers * centers).sum(dim=1)
+        dists = (x_norm2[:, None] + c_norm2[None, :] - 2.0 * (X @ centers.T)).clamp_min(0.0)
+        labels = dists.argmin(dim=1)
+        new_centers = centers.clone()
+        counts = torch.bincount(labels, minlength=k)
+        sums = torch.zeros_like(centers)
+        sums.index_add_(0, labels, X)
+        non_empty = counts > 0
+        new_centers[non_empty] = sums[non_empty] / counts[non_empty].unsqueeze(1).float()
+        if torch.allclose(new_centers, centers, atol=1e-5):
+            centers = new_centers
+            break
+        centers = new_centers
+
+    return centers * (target_norm / centers.norm(dim=-1, keepdim=True).clamp_min(1e-8))
 
 
 def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
           val_ids: list[int] | None = None) -> tuple:
     import torch
     import torch.nn.functional as F
-    from irodori_tts.duration import build_duration_features
-    from irodori_tts.model import patch_sequence_with_mask
 
     dev = torch.device(args.device)
     cuda = dev.type == "cuda"
     dtype = torch.bfloat16 if cuda else torch.float32
     batch = args.batch or (16 if cuda else 4)
     ckpt_every = args.grad_ckpt if args.grad_ckpt is not None else (1 if cuda else 0)
-    if cuda:
-        use_efficient_attention()
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
 
@@ -549,38 +680,84 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
 
     progress("load", pct[0], "ベースモデルを読み込んでいます")
     lat = [torch.load(r["latent"], map_location="cpu", weights_only=True).float() for r in rows]
-    model, cfg, tok = load_model(ckpt, dtype)
+    model, cfg, tok, generation = load_model(ckpt, dtype)
+    is_v5 = generation == "v5"
+    if cuda:
+        use_efficient_attention(generation)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    if is_v5:
+        from irodori_tts_v5.conditions import Conditions
+        from irodori_tts_v5.layers import patch_sequence_with_mask
+        from irodori_tts_v5.model import _prepend_masked_mean_token as v5_prepend_mean
+    else:
+        from irodori_tts.duration import build_duration_features
+        from irodori_tts.model import patch_sequence_with_mask
     model.train()
 
     # 初期値（ゼロショット）: 話者エンコーダだけ載せて計算し、下ろす（検証の音声は使わない）
+    tokens = int(getattr(args, "tokens", DEFAULT_TOKENS))
+    init_mode = getattr(args, "init_mode", DEFAULT_INIT_MODE)
     order = list(train_ids)
     random.Random(args.seed).shuffle(order)
-    pieces, total = [], 0
-    for i in order:
-        pieces.append(lat[i])
-        total += rows[i]["frames"]
-        if total >= INIT_REF_SECONDS * FPS:
-            break
     move(model.speaker_encoder, dev)
     move(model.speaker_norm, dev)
-    ref = torch.cat(pieces)[None].to(dev, dtype)
-    with torch.no_grad():
-        rl, rm = patch_sequence_with_mask(seq=ref, mask=torch.ones(ref.shape[:2], dtype=torch.bool, device=dev),
-                                          patch_size=cfg.speaker_patch_size)
-        st = model.speaker_norm(model.speaker_encoder(rl, rm))
-        st, _ = model._prepend_masked_mean_token(st, rm)
-    st = st[0].float()
-    init = torch.cat([st[:1], F.adaptive_avg_pool1d(st[1:].T[None], TOKENS - 1)[0].T]).cpu()
+    model.speaker_encoder.eval()
+    if init_mode == "kmeans":
+        progress("load", pct[0] + 0.5, f"話者エンコーダから {tokens} トークンの初期値（K-Means）を作っています")
+        max_sec = INIT_KMEANS_SECONDS_GPU if cuda else INIT_KMEANS_SECONDS_CPU
+        chosen, total = [], 0
+        for i in order:
+            chosen.append(i)
+            total += rows[i]["frames"]
+            if total >= max_sec * FPS:
+                break
+        tok_chunks = []
+        with torch.no_grad():
+            for i in chosen:
+                ref = lat[i][None].to(dev, dtype)
+                rl, rm = patch_sequence_with_mask(seq=ref, mask=torch.ones(ref.shape[:2], dtype=torch.bool, device=dev),
+                                                  patch_size=cfg.speaker_patch_size)
+                tok_chunks.append(model.speaker_norm(model.speaker_encoder(rl, rm))[0].float().cpu())
+        X_all = torch.cat(tok_chunks, dim=0)
+        del tok_chunks
+        token0 = X_all.mean(dim=0, keepdim=True)
+        if tokens == 1:
+            init = token0.contiguous()
+        else:
+            protos = norm_preserving_kmeans(X_all, k=tokens - 1, n_iter=KMEANS_ITERS, seed=args.seed, device=dev)
+            init = torch.cat([token0, protos.cpu()], dim=0).contiguous()
+            del protos
+        del X_all
+    else:
+        pieces, total = [], 0
+        for i in order:
+            pieces.append(lat[i])
+            total += rows[i]["frames"]
+            if total >= INIT_REF_SECONDS * FPS:
+                break
+        ref = torch.cat(pieces)[None].to(dev, dtype)
+        with torch.no_grad():
+            rl, rm = patch_sequence_with_mask(seq=ref, mask=torch.ones(ref.shape[:2], dtype=torch.bool, device=dev),
+                                              patch_size=cfg.speaker_patch_size)
+            st = model.speaker_norm(model.speaker_encoder(rl, rm))
+            st, _ = v5_prepend_mean(st, rm) if is_v5 else model._prepend_masked_mean_token(st, rm)
+        st = st[0].float()
+        if tokens == 1:
+            init = st[:1].cpu().contiguous()
+        else:
+            init = torch.cat([st[:1], F.adaptive_avg_pool1d(st[1:].T[None], tokens - 1)[0].T]).cpu().contiguous()
+        del ref, rl, rm, st
     move(model.speaker_encoder, "cpu")
     model.speaker_encoder = None
-    del ref, rl, rm, st
     if cuda:
         torch.cuda.empty_cache()
 
-    # テキストを前計算（推論と同じく 256 まで詰めて計算し、実際の長さだけ残す）して、modernbert は下ろす
+    # テキストを前計算して modernbert を下ろす（v5 は text_ids も保持し、caption/prefix バックボーンも外す）
     progress("load", pct[0] + 1, "セリフのテキストを前計算しています")
     texts = sorted({r["text"] for r in rows})
     cache: dict[str, torch.Tensor] = {}
+    id_cache: dict[str, torch.Tensor] = {}
     move(model.pretrained_text_backbone, dev)
     move(model.text_encoder, dev)
     move(model.text_norm, dev)
@@ -588,17 +765,32 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
     with torch.no_grad():
         for k in range(0, len(texts), 32):
             part = texts[k:k + 32]
-            ids, mask = tok.batch_encode(part, max_length=MAX_TEXT_LEN)
+            if is_v5:
+                from torch.nn.utils.rnn import pad_sequence
+                encoded = [tok.encode(t)[:1024] for t in part]
+                ids = pad_sequence(encoded, batch_first=True, padding_value=tok.pad_token_id)
+                mask = torch.arange(ids.shape[1])[None] < torch.tensor([len(x) for x in encoded])[:, None]
+            else:
+                ids, mask = tok.batch_encode(part, max_length=MAX_TEXT_LEN)
             ids, mask = ids.to(dev), mask.to(dev)
             ts = model.text_norm(model.text_encoder(model.pretrained_text_backbone, ids, mask))
             for j, t in enumerate(part):
-                cache[t] = ts[j, : int(mask[j].sum())].to("cpu", torch.bfloat16 if cuda else torch.float32)
+                length = int(mask[j].sum())
+                cache[t] = ts[j, :length].to("cpu", torch.bfloat16 if cuda else torch.float32)
+                if is_v5:
+                    id_cache[t] = ids[j, :length].to("cpu", torch.long)
+    model.set_gradient_checkpointing(ckpt_every > 0, store_every=ckpt_every if ckpt_every > 1 else 0)
     move(model.pretrained_text_backbone, "cpu")
     model.pretrained_text_backbone = None
+    if is_v5:
+        move(getattr(model, "pretrained_caption_backbone", None), "cpu")
+        model.pretrained_caption_backbone = None
+        move(getattr(model, "prefix_encoder", None), "cpu")
+        model.prefix_encoder = None
+    skip_children = {"speaker_encoder", "pretrained_text_backbone", "pretrained_caption_backbone", "prefix_encoder"}
     for name, child in model.named_children():
-        if child is not None and name != "speaker_encoder":
+        if child is not None and name not in skip_children:
             move(child, dev)
-    model.set_gradient_checkpointing(ckpt_every > 0, store_every=ckpt_every if ckpt_every > 1 else 0)
     if cuda:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(dev)
@@ -611,11 +803,12 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
         keep_mask[0] = 0
         spk.register_hook(lambda g: g * keep_mask)
     dur_weight = args.dur_weight if args.speed == "learn" else 0.0
-    schedule = getattr(args, "lr_schedule", "constant")
-    warmup = max(0, min(int(getattr(args, "warmup", 0)), args.steps - 1))
-    opt = torch.optim.AdamW([spk], lr=args.lr * lr_factor(1, args.steps, schedule, warmup),
+    schedule = getattr(args, "lr_schedule", DEFAULT_LR_SCHEDULE)
+    warmup = max(0, min(int(getattr(args, "warmup", 0)), max(0, args.steps - 1)))
+    opt = torch.optim.AdamW([spk], lr=args.lr * lr_factor(1, max(1, args.steps), schedule, warmup),
                             betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
-    cap_dim = cfg.caption_dim_resolved
+    cap_dim = int(cfg.caption_dim) if is_v5 else cfg.caption_dim_resolved
+    pad_id = tok.pad_token_id if is_v5 else 0
 
     def batch_tensors(ids_):
         bsz = len(ids_)
@@ -626,6 +819,7 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
         L = max(cache[t].shape[0] for t in btexts)
         ts = torch.zeros((bsz, L, cache[btexts[0]].shape[-1]), dtype=cache[btexts[0]].dtype)
         tm = torch.zeros((bsz, L), dtype=torch.bool)
+        tids = torch.full((bsz, L), pad_id, dtype=torch.long) if is_v5 else None
         for j, i in enumerate(ids_):
             n = rows[i]["frames"]
             x0[j, :n] = lat[i][:n]
@@ -633,10 +827,13 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
             m = cache[btexts[j]].shape[0]
             ts[j, :m] = cache[btexts[j]]
             tm[j, :m] = True
-        feats = build_duration_features(btexts, token_counts=tm.sum(dim=1), max_text_len=MAX_TEXT_LEN,
-                                        has_speaker=torch.ones(bsz, dtype=torch.bool))
+            if is_v5:
+                tids[j, :m] = id_cache[btexts[j]]
+        feats = (tids.to(dev) if is_v5 else build_duration_features(
+            btexts, token_counts=tm.sum(dim=1), max_text_len=MAX_TEXT_LEN,
+            has_speaker=torch.ones(bsz, dtype=torch.bool)).to(dev))
         frames = torch.tensor([rows[i]["frames"] for i in ids_], dtype=torch.float32)
-        return (x0.to(dev), valid.to(dev), ts.to(dev, dtype), tm.to(dev), feats.to(dev), frames.to(dev))
+        return (x0.to(dev), valid.to(dev), ts.to(dev, dtype), tm.to(dev), feats, frames.to(dev))
 
     def conditions(bsz):
         st_ = spk.to(dtype)[None].expand(bsz, -1, -1)
@@ -645,8 +842,40 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
         cm_ = torch.zeros((bsz, 1), dtype=torch.bool, device=dev)
         return st_, sm_, cs_, cm_
 
+    def forward_velocity(x_t, t_val, ts, tm, st_, sm_, cs_, cm_, valid):
+        if is_v5:
+            bsz = x_t.shape[0]
+            conds = Conditions(
+                text=ts, text_mask=tm,
+                speaker=st_, speaker_mask=sm_,
+                voice=cs_, voice_mask=cm_,
+                style=cs_, style_mask=cm_,
+                prefix=torch.zeros((bsz, 1, cfg.prefix_dim), dtype=dtype, device=dev),
+                prefix_mask=torch.zeros((bsz, 1), dtype=torch.bool, device=dev),
+                prefix_positions=torch.zeros((bsz, 1), dtype=torch.long, device=dev),
+                target_start=torch.zeros((bsz,), dtype=torch.long, device=dev),
+            )
+            return model.velocity(x_t=x_t, t=t_val, conditions=conds, latent_mask=valid)
+        return model.forward_with_encoded_conditions(
+            x_t=x_t, t=t_val, text_state=ts, text_mask=tm,
+            speaker_state=st_, speaker_mask=sm_, caption_state=cs_,
+            caption_mask=cm_, latent_mask=valid)
+
     def predict_log_frames(ts, tm, feats, st_, sm_, cs_, cm_, has_speaker=True, detach=True):
         bsz = ts.shape[0]
+        if is_v5:
+            spk_in = (torch.zeros((bsz, 1, cfg.speaker_dim), dtype=dtype, device=dev)
+                      if st_ is None else (st_.detach() if detach else st_))
+            zero_cap = torch.zeros((bsz, cap_dim), dtype=dtype, device=dev)
+            return model.duration_predictor(
+                ts.detach(),
+                text_mask=tm,
+                text_ids=feats,
+                speaker_state=spk_in,
+                has_speaker=torch.full((bsz,), has_speaker, dtype=torch.bool, device=dev),
+                voice_vec=zero_cap,
+                style_vec=zero_cap,
+            ).float()
         return model.predict_duration_log_frames(
             text_state=ts, text_mask=tm, speaker_state=st_, speaker_mask=sm_, caption_state=cs_, caption_mask=cm_,
             duration_features=feats, has_speaker=torch.full((bsz,), has_speaker, dtype=torch.bool, device=dev),
@@ -687,9 +916,7 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
                 t = torch.tensor([val_t[q] for _, q in chunk], device=dev, dtype=torch.float32)
                 x_t = ((1 - t[:, None, None]) * x0 + t[:, None, None] * noise).to(dtype)
                 st_, sm_, cs_, cm_ = (c[: len(chunk)] for c in st_all)
-                v = model.forward_with_encoded_conditions(x_t=x_t, t=t.to(dtype), text_state=ts, text_mask=tm,
-                                                          speaker_state=st_, speaker_mask=sm_, caption_state=cs_,
-                                                          caption_mask=cm_, latent_mask=valid)
+                v = forward_velocity(x_t, t.to(dtype), ts, tm, st_, sm_, cs_, cm_, valid)
                 diff = ((v.float() - (noise - x0)) ** 2).mean(dim=-1)
                 w = valid.float()
                 total += float(((diff * w).sum(-1) / w.sum(-1).clamp_min(1)).sum())
@@ -706,7 +933,8 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
     emit("config", batch=batch, grad_ckpt=ckpt_every, dtype=str(dtype).replace("torch.", ""),
          train_clips=len(train_ids), val_clips=len(val_ids), val_points=len(val_pairs), val_every=val_every if val_ids else 0,
          report_every=report_every, lr=args.lr, lr_schedule=schedule, warmup=warmup, steps=args.steps,
-         dur_weight=dur_weight, params=int(spk.numel()), keep=getattr(args, "keep", "last"), seed=args.seed)
+         dur_weight=dur_weight, params=int(spk.numel()), tokens=tokens, init_mode=init_mode,
+         keep=getattr(args, "keep", DEFAULT_KEEP), seed=args.seed)
 
     history: dict[str, list] = {"train": [], "val": []}
     best = {"loss": math.inf, "step": 0, "spk": None}
@@ -747,9 +975,7 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
         noise = torch.randn_like(x0)
         x_t = ((1 - t[:, None, None]) * x0 + t[:, None, None] * noise).to(dtype)
         st_, sm_, cs_, cm_ = conditions(bsz)
-        v = model.forward_with_encoded_conditions(x_t=x_t, t=t.to(dtype), text_state=ts, text_mask=tm,
-                                                  speaker_state=st_, speaker_mask=sm_, caption_state=cs_,
-                                                  caption_mask=cm_, latent_mask=valid)
+        v = forward_velocity(x_t, t.to(dtype), ts, tm, st_, sm_, cs_, cm_, valid)
         diff = ((v.float() - (noise - x0)) ** 2).mean(dim=-1)
         w = valid.float()
         rf = ((diff * w).sum(-1) / w.sum(-1).clamp_min(1)).mean()
@@ -840,6 +1066,7 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
             metrics["peak_vram_gb"] = round(torch.cuda.max_memory_allocated(dev) / GB, 2)
     return spk.detach().float().cpu().contiguous(), metrics, {
         "batch": batch, "grad_ckpt": ckpt_every, "dtype": str(dtype).replace("torch.", ""),
+        "tokens": tokens, "init_mode": init_mode,
         "train_clips": len(train_ids), "val_clips": len(val_ids), "val_every": val_every if val_ids else 0,
         "report_every": report_every, "history": history}
 
@@ -850,9 +1077,6 @@ def run(args) -> dict:
     import torch
 
     name = validate_name(args.name)
-    target, meta_path = output_paths(name)
-    if target.exists() and not args.overwrite:
-        raise TrainError(f"「{name}」という学習した話者はもうあります。別の名前にするか、上書きを選んでください")
     if args.device == "auto":
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -861,9 +1085,14 @@ def run(args) -> dict:
 
     data_dir = Path(args.data).expanduser().resolve()
     ckpt = resolve_checkpoint(args.base)
-    why = compatible(checkpoint_config(ckpt))
+    ckpt_cfg = checkpoint_config(ckpt)
+    why = compatible(ckpt_cfg)
     if why:
         raise TrainError(f"このモデルは話者学習のベースにできません: {why}")
+    generation = "v5" if is_v5_checkpoint_config(ckpt_cfg) else "v4"
+    target, meta_path = output_paths(name, generation)
+    if target.exists() and not args.overwrite:
+        raise TrainError(f"「{name}」という学習した話者（{generation}）はもうあります。別の名前にするか、上書きを選んでください")
 
     work = Path(args.work_dir).resolve() if args.work_dir else (
         BOX_ROOT / ".cache" / "speaker-train" / hashlib.sha1(str(data_dir).lower().encode("utf-8")).hexdigest()[:16])
@@ -895,15 +1124,21 @@ def run(args) -> dict:
             replaced += 1
     stats["text_replaced_by_asr"] = replaced
     from tts_cli import _import_runtime
-    _import_runtime()
-    from irodori_tts.text_normalization import normalize_text
-    for it in usable:
-        if it["text"]:
-            it["text"] = normalize_text(it["text"]).strip()
+    _import_runtime(generation)
+    if generation == "v5":
+        from irodori_tts_v5.text_normalization import normalize_text as _v5_norm
+        for it in usable:
+            if it["text"]:
+                it["text"] = _v5_norm(it["text"], preserve_tags=True).strip()
+    else:
+        from irodori_tts.text_normalization import normalize_text
+        for it in usable:
+            if it["text"]:
+                it["text"] = normalize_text(it["text"]).strip()
     with_text = [it for it in usable if it["text"] and has_words(it["text"])]
     stats["no_text"] = len(usable) - len(with_text)
 
-    encode(with_text, args.device, work, (25 if targets else 5, 45))
+    encode(with_text, args.device, work, (25 if targets else 5, 45), generation=generation)
     rows = [it for it in with_text if it["frames"] <= MAX_FRAMES]
     stats["too_long"] = len(with_text) - len(rows)
     stats["used"] = len(rows)
@@ -926,11 +1161,15 @@ def run(args) -> dict:
     progress("save", 98, "話者を保存しています")
     from safetensors.torch import save_file
     target.parent.mkdir(parents=True, exist_ok=True)
+    tokens = int(getattr(args, "tokens", DEFAULT_TOKENS))
+    init_mode = getattr(args, "init_mode", DEFAULT_INIT_MODE)
     meta = {
         "trainer": "kataribe speaker_train v2",
+        "irodori_generation": generation,
         "base_checkpoint": str(ckpt),
         "base_sha1_head": hashlib.sha1(ckpt.open("rb").read(1 << 20)).hexdigest()[:16],
-        "speed": args.speed, "steps": str(metrics["saved_step"]), "tokens": str(TOKENS), "init": "zeroshot",
+        "speed": args.speed, "steps": str(metrics["saved_step"]), "tokens": str(tokens),
+        "init": "norm_preserving_kmeans" if init_mode == "kmeans" else "zeroshot",
         "lr": str(args.lr), "lr_schedule": args.lr_schedule,
         "actual_over_predicted": str(metrics["actual_over_predicted"]),
         "pace_vs_base": str(metrics["pace_vs_base"]),
@@ -938,12 +1177,13 @@ def run(args) -> dict:
     tmp = target.with_suffix(".tmp")
     save_file({"speaker_embedding": embedding}, str(tmp), metadata=meta)
     os.replace(tmp, target)
-    settings = {"steps": args.steps, "lr": args.lr, "lr_schedule": args.lr_schedule, "warmup": args.warmup,
+    settings = {"tokens": tokens, "init_mode": init_mode,
+                "steps": args.steps, "lr": args.lr, "lr_schedule": args.lr_schedule, "warmup": args.warmup,
                 "batch": args.batch, "dur_weight": args.dur_weight, "speed": args.speed, "val_frac": args.val_frac,
                 "val_every": args.val_every, "keep": args.keep, "seed": args.seed, "device": args.device,
                 "verify_text": bool(args.verify_text)}
     record = {
-        "version": 2, "name": name, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "version": 2, "name": name, "generation": generation, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
         "data_dir": str(data_dir), "base_checkpoint": str(ckpt), "speed": args.speed, "steps": args.steps,
         "lr": args.lr, "dur_weight": args.dur_weight if args.speed == "learn" else 0.0, "device": args.device,
         **run_cfg, "settings": settings, "data": stats, "metrics": metrics, "history": history,
@@ -955,10 +1195,14 @@ def run(args) -> dict:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="音声から話者（16 トークンの話者埋め込み）を学習する")
+    ap = argparse.ArgumentParser(description="音声から話者（話者埋め込み）を学習する")
     ap.add_argument("--name", required=True, help="話者の名前（speakers/学習した話者/<名前>/ に保存）")
     ap.add_argument("--data", required=True, help="音声のフォルダ（同じ名前の .txt があればセリフとして使う。無ければ Haas-ja で書き起こす）")
     ap.add_argument("--base", default=None, help="ベースモデル（.safetensors か HF の repo id）。既定 models/model.safetensors")
+    ap.add_argument("--tokens", type=int, default=DEFAULT_TOKENS,
+                    help=f"話者埋め込みのトークン数（1〜64、既定 {DEFAULT_TOKENS}）")
+    ap.add_argument("--init-mode", choices=INIT_MODES, default=DEFAULT_INIT_MODE,
+                    help="初期値の作り方: kmeans = ノルム保存 K-Means（既定） / avg = 区間平均（従来方式）")
     ap.add_argument("--speed", choices=["learn", "keep"], default="learn",
                     help="learn = キャラの話速も学習する / keep = 話速は学習しない（ゼロショット相当）")
     ap.add_argument("--steps", type=int, default=DEFAULT_STEPS)
@@ -966,14 +1210,14 @@ def main(argv=None) -> int:
     ap.add_argument("--batch", type=int, default=0, help="0 = 自動（GPU 16 / CPU 4）")
     ap.add_argument("--grad-ckpt", type=int, default=None, help="勾配チェックポイント（既定 GPU 1 / CPU 0）")
     ap.add_argument("--lr", type=float, default=DEFAULT_LR)
-    ap.add_argument("--lr-schedule", choices=LR_SCHEDULES, default="constant",
+    ap.add_argument("--lr-schedule", choices=LR_SCHEDULES, default=DEFAULT_LR_SCHEDULE,
                     help="学習率の変え方: constant = 一定 / cosine = 最後に向けて 0 近くまで下げる")
-    ap.add_argument("--warmup", type=int, default=0, help="学習率を 0 から上げていくステップ数")
+    ap.add_argument("--warmup", type=int, default=DEFAULT_WARMUP, help="学習率を 0 から上げていくステップ数")
     ap.add_argument("--dur-weight", type=float, default=DEFAULT_DUR_WEIGHT)
     ap.add_argument("--val-frac", type=float, default=DEFAULT_VAL_FRAC,
                     help=f"検証に回す音声の割合（0 で検証しない。{VAL_MIN_TOTAL} 本未満のときも検証しない）")
     ap.add_argument("--val-every", type=int, default=0, help="検証の間隔（ステップ）。0 = 自動（GPU 約 20 回・CPU 約 10 回）")
-    ap.add_argument("--keep", choices=KEEP_CHOICES, default="last",
+    ap.add_argument("--keep", choices=KEEP_CHOICES, default=DEFAULT_KEEP,
                     help="保存する話者: last = 最後 / best = 検証 loss が一番低かったとき（検証が無ければ最後）")
     ap.add_argument("--stop-file", default=None, help="このファイルができたら、その時点の話者を保存して終える")
     ap.add_argument("--verify-text", type=int, default=1,

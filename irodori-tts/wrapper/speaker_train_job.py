@@ -24,8 +24,8 @@ LOG_LINES = 200
 STOP_FILE = HERE.parents[1] / ".cache" / "speaker-train" / "stop.flag"
 
 # エディタの要求のキー → speaker_train の引数名（数の設定）
-NUMBER_KEYS = {"steps": "steps", "lr": "lr", "warmup": "warmup", "batch": "batch", "durWeight": "dur_weight",
-               "valFrac": "val_frac", "valEvery": "val_every", "seed": "seed"}
+NUMBER_KEYS = {"tokens": "tokens", "steps": "steps", "lr": "lr", "warmup": "warmup", "batch": "batch",
+               "durWeight": "dur_weight", "valFrac": "val_frac", "valEvery": "val_every", "seed": "seed"}
 
 # フォルダ選びの画面（Windows では新しい形式のフォルダ選択）。Tk はエンジンのスレッドと混ぜないよう、別プロセスで開く
 _PICK_FOLDER_SCRIPT = r"""
@@ -101,14 +101,20 @@ class SpeakerTrainJob:
             "baseModels": st.list_base_models(),
             "haasAvailable": st.haas_python() is not None,
             "cudaAvailable": cuda,
-            "defaults": {"steps": st.DEFAULT_STEPS, "speed": "learn", "device": "cuda" if cuda else "cpu",
-                         "lr": st.DEFAULT_LR, "lrSchedule": "constant", "warmup": 0, "batch": 0,
-                         "durWeight": st.DEFAULT_DUR_WEIGHT, "valFrac": st.DEFAULT_VAL_FRAC, "valEvery": 0,
-                         "keep": "last", "seed": 0},
+            "defaults": {"tokens": st.DEFAULT_TOKENS, "initMode": st.DEFAULT_INIT_MODE,
+                         "steps": st.DEFAULT_STEPS, "speed": "learn", "device": "cuda" if cuda else "cpu",
+                         "lr": st.DEFAULT_LR, "lrSchedule": st.DEFAULT_LR_SCHEDULE, "warmup": st.DEFAULT_WARMUP,
+                         "batch": 0, "durWeight": st.DEFAULT_DUR_WEIGHT, "valFrac": st.DEFAULT_VAL_FRAC, "valEvery": 0,
+                         "keep": st.DEFAULT_KEEP, "seed": 0},
             "limits": {key: [st.LIMITS[arg][0], st.LIMITS[arg][1]] for key, arg in NUMBER_KEYS.items()},
             "valMinTotal": st.VAL_MIN_TOTAL,
             "speakerFolder": str(st.speaker_root() / st.SPEAKER_SUBDIR),
-            "existing": sorted(p.parent.name for p in (st.speaker_root() / st.SPEAKER_SUBDIR).glob("*/*.speaker.safetensors")),
+            "existing": sorted({p.parent.name for p in (st.speaker_root() / st.SPEAKER_SUBDIR).glob("*/*.speaker.safetensors")}),
+            "existingByGeneration": {
+                "v4": sorted({p.parent.name for p in (st.speaker_root() / st.SPEAKER_SUBDIR).glob("*/*.speaker.safetensors")
+                              if not p.name.endswith(".v5.speaker.safetensors")}),
+                "v5": sorted({p.parent.name for p in (st.speaker_root() / st.SPEAKER_SUBDIR).glob("*/*.v5.speaker.safetensors")}),
+            },
             "runs": SpeakerTrainJob.runs(),
         }
 
@@ -126,7 +132,8 @@ class SpeakerTrainJob:
                 continue
             if not isinstance(rec, dict):
                 continue
-            found.append({"name": path.parent.name, "created": rec.get("created"), "steps": rec.get("steps"),
+            found.append({"name": path.parent.name, "generation": rec.get("generation") or ("v5" if path.name.endswith(f".v5{st.TRAIN_META_SUFFIX}") else "v4"),
+                          "created": rec.get("created"), "steps": rec.get("steps"),
                           "lr": rec.get("lr"), "hasHistory": bool((rec.get("history") or {}).get("train")),
                           "metrics": rec.get("metrics") or {}})
         return sorted(found, key=lambda r: str(r.get("created") or ""), reverse=True)
@@ -139,9 +146,11 @@ class SpeakerTrainJob:
             name = st.validate_name(name)
         except st.TrainError as exc:
             raise ValueError(str(exc)) from exc
-        _, path = st.output_paths(name)
-        if not path.is_file():
+        candidates = [st.output_paths(name, "v5")[1], st.output_paths(name, "v4")[1]]
+        existing = [p for p in candidates if p.is_file()]
+        if not existing:
             raise FileNotFoundError(f"「{name}」の学習の記録がありません")
+        path = max(existing, key=lambda p: p.stat().st_mtime)
         return json.loads(path.read_text(encoding="utf-8"))
 
     # ------------------------------------------------------------ 開始・中止
@@ -150,9 +159,14 @@ class SpeakerTrainJob:
         """学習の設定（数・選択）を読み、speaker_train.check_settings で範囲を確かめる。"""
         import speaker_train as st
 
-        args = SimpleNamespace(lr_schedule=payload.get("lrSchedule", "constant"), keep=payload.get("keep", "last"))
-        defaults = {"steps": st.DEFAULT_STEPS, "lr": st.DEFAULT_LR, "warmup": 0, "batch": 0,
-                    "dur_weight": st.DEFAULT_DUR_WEIGHT, "val_frac": st.DEFAULT_VAL_FRAC, "val_every": 0, "seed": 0}
+        args = SimpleNamespace(
+            lr_schedule=payload.get("lrSchedule", st.DEFAULT_LR_SCHEDULE),
+            keep=payload.get("keep", st.DEFAULT_KEEP),
+            init_mode=payload.get("initMode", st.DEFAULT_INIT_MODE),
+        )
+        defaults = {"tokens": st.DEFAULT_TOKENS, "steps": st.DEFAULT_STEPS, "lr": st.DEFAULT_LR,
+                    "warmup": st.DEFAULT_WARMUP, "batch": 0, "dur_weight": st.DEFAULT_DUR_WEIGHT,
+                    "val_frac": st.DEFAULT_VAL_FRAC, "val_every": 0, "seed": 0}
         for key, arg in NUMBER_KEYS.items():
             value = payload.get(key, defaults[arg])
             # 整数の設定に 500.0 のような値が来たら整数にする（JSON の数は区別しない）
@@ -189,14 +203,16 @@ class SpeakerTrainJob:
         args = self._settings(payload)
         verify = bool(payload.get("verifyText", True))
         overwrite = bool(payload.get("overwrite", False))
-        target, _ = st.output_paths(name)
+        generation = st.checkpoint_generation_for_spec(base)
+        target, _ = st.output_paths(name, generation)
         if target.exists() and not overwrite:
-            raise ValueError(f"「{name}」という学習した話者はもうあります。別の名前にするか、上書きを選んでください")
+            raise ValueError(f"「{name}」という学習した話者（{generation}）はもうあります。別の名前にするか、上書きを選んでください")
 
         with self.lock:
             if self.state["state"] == "running":
                 raise RuntimeError("話者学習はもう動いています。終わるか中止してから始めてください")
             params = {"name": name, "dataDir": data, "baseModel": base or None, "speed": speed, "device": device,
+                      "tokens": args.tokens, "initMode": args.init_mode,
                       "steps": args.steps, "lr": args.lr, "lrSchedule": args.lr_schedule, "warmup": args.warmup,
                       "batch": args.batch, "durWeight": args.dur_weight, "valFrac": args.val_frac,
                       "valEvery": args.val_every, "keep": args.keep, "seed": args.seed,
@@ -209,6 +225,7 @@ class SpeakerTrainJob:
         STOP_FILE.parent.mkdir(parents=True, exist_ok=True)
         STOP_FILE.unlink(missing_ok=True)
         cmd = [sys.executable, str(HERE / "speaker_train.py"), "--name", name, "--data", data,
+               "--tokens", str(args.tokens), "--init-mode", args.init_mode,
                "--speed", speed, "--steps", str(args.steps), "--device", device, "--verify-text", "1" if verify else "0",
                "--lr", repr(float(args.lr)), "--lr-schedule", args.lr_schedule, "--warmup", str(args.warmup),
                "--batch", str(args.batch), "--dur-weight", repr(float(args.dur_weight)),
