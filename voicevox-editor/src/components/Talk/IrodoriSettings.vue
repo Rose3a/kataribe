@@ -262,37 +262,177 @@
               referenceStrengthValue.toFixed(1)
             }}</span>
           </div>
-          <QInput
-            v-model="captionText"
-            outlined
-            dense
-            autogrow
-            type="textarea"
-            label="キャプション（任意）"
-            hint="声の特徴・話し方など。例: 落ち着いた男性の声で、低めのトーンでゆっくり読み上げてください。空欄なら未指定"
-            :maxlength="2000"
-            counter
-            :disable="locked"
-            @update:model-value="saveCaption"
-          />
-          <div v-if="captionText.trim()" class="strength-row">
-            <label>キャプションの強度</label>
-            <QSlider
-              v-model="captionStrengthValue"
+          <template v-if="isV5">
+            <QInput
+              v-model="styleCaptionText"
+              outlined
               dense
-              snap
-              color="primary"
-              :min="0"
-              :max="1"
-              :step="0.1"
+              autogrow
+              type="textarea"
+              label="スタイルキャプション（話し方・感情・場面）"
+              hint="話し方・感情・場面の指示。例: 楽しそうに弾む口調で、ゆっくり優しく。話者や声質キャプションと併用できます"
+              :maxlength="2000"
+              counter
               :disable="locked"
-              aria-label="キャプションの強度"
-              @change="saveStrength('captionStrength', captionStrengthValue)"
+              @update:model-value="saveStyleCaption"
             />
-            <span class="strength-value">{{
-              captionStrengthValue.toFixed(1)
-            }}</span>
-          </div>
+            <QInput
+              v-model="voiceCaptionText"
+              outlined
+              dense
+              autogrow
+              type="textarea"
+              label="声質キャプション（声の特徴・話者なし専用）"
+              :hint="voiceCaptionHint"
+              :maxlength="2000"
+              counter
+              :disable="locked || meanflow || hasActiveSpeakerSource"
+              @update:model-value="saveVoiceCaption"
+            />
+            <p
+              v-if="hasActiveSpeakerSource && voiceCaptionText.trim()"
+              class="settings-hint text-warning"
+            >
+              現在、話者・音声参照と声質キャプションが両方指定されています（v5 では併用不可）。話者を「話者なし」にするか、声質キャプションを空欄にしてください。
+            </p>
+            <div
+              v-if="
+                captionText.trim() &&
+                !voiceCaptionText.trim() &&
+                !styleCaptionText.trim()
+              "
+              class="v5-legacy-caption-note"
+            >
+              <p class="settings-hint">
+                旧キャプションが残っています（「{{
+                  captionText.trim().slice(0, 40)
+                }}{{ captionText.trim().length > 40 ? "…" : "" }}」）。
+                このままでも話者あり時はスタイル、話者なし時は声質として使われます。
+              </p>
+              <div class="row q-gutter-xs">
+                <QBtn
+                  flat
+                  dense
+                  noCaps
+                  size="sm"
+                  color="primary"
+                  label="スタイル欄へ移す"
+                  :disable="locked"
+                  @click="migrateLegacyCaption('style')"
+                />
+                <QBtn
+                  flat
+                  dense
+                  noCaps
+                  size="sm"
+                  color="primary"
+                  label="声質欄へ移す"
+                  :disable="locked || hasActiveSpeakerSource"
+                  @click="migrateLegacyCaption('voice')"
+                />
+              </div>
+            </div>
+            <QExpansionItem
+              dense
+              icon="sell"
+              label="インライン演技タグを挿入（v5）"
+              caption="セリフ文に <whisper> や [laughing] を追加（右クリックでも挿入可）"
+              class="v5-tag-helper"
+            >
+              <div class="v5-tag-helper-body">
+                <div class="v5-tag-group-title">
+                  スコープタグ（セリフ全体を囲む・右クリックなら選択範囲を囲む）
+                </div>
+                <div class="v5-tag-chips">
+                  <QBtn
+                    v-for="tag in V5_SCOPED_TAGS"
+                    :key="tag.name"
+                    outline
+                    dense
+                    noCaps
+                    size="sm"
+                    color="primary"
+                    :label="`<${tag.name}> ${tag.label}`"
+                    :title="tag.description"
+                    :disable="locked"
+                    @click="wrapLineWithScopedTag(`<${tag.name}>`, `</${tag.name}>`)"
+                  />
+                </div>
+                <div class="v5-tag-group-title q-mt-xs">
+                  定番セット（スコープ＋演技でセリフ全体を囲む）
+                </div>
+                <div class="v5-tag-chips">
+                  <QBtn
+                    v-for="preset in V5_SCOPED_PRESETS"
+                    :key="preset.open + preset.close"
+                    outline
+                    dense
+                    noCaps
+                    size="sm"
+                    color="secondary"
+                    :label="preset.label"
+                    :title="preset.description"
+                    :disable="locked"
+                    @click="wrapLineWithScopedTag(preset.open, preset.close)"
+                  />
+                </div>
+                <div
+                  v-for="group in V5_BRACKET_TAG_GROUPS"
+                  :key="group.label"
+                  class="q-mt-xs"
+                >
+                  <div class="v5-tag-group-title">{{ group.label }}</div>
+                  <div class="v5-tag-chips">
+                    <QBtn
+                      v-for="item in group.items"
+                      :key="item.tag"
+                      flat
+                      dense
+                      noCaps
+                      size="sm"
+                      class="v5-bracket-chip"
+                      :label="`${item.tag} ${item.label}`"
+                      :disable="locked"
+                      @click="prependBracketTag(item.tag, item.kind)"
+                    />
+                  </div>
+                </div>
+              </div>
+            </QExpansionItem>
+          </template>
+          <template v-else>
+            <QInput
+              v-model="captionText"
+              outlined
+              dense
+              autogrow
+              type="textarea"
+              label="キャプション（任意）"
+              hint="声の特徴・話し方など。例: 落ち着いた男性の声で、低めのトーンでゆっくり読み上げてください。空欄なら未指定"
+              :maxlength="2000"
+              counter
+              :disable="locked"
+              @update:model-value="saveCaption"
+            />
+            <div v-if="captionText.trim()" class="strength-row">
+              <label>キャプションの強度</label>
+              <QSlider
+                v-model="captionStrengthValue"
+                dense
+                snap
+                color="primary"
+                :min="0"
+                :max="1"
+                :step="0.1"
+                :disable="locked"
+                aria-label="キャプションの強度"
+                @change="saveStrength('captionStrength', captionStrengthValue)"
+              />
+              <span class="strength-value">{{
+                captionStrengthValue.toFixed(1)
+              }}</span>
+            </div>
+          </template>
           <QSeparator spaced />
           <IrodoriVoiceDesign :engineId :activeAudioKey />
           <QSeparator spaced />
@@ -345,7 +485,11 @@
             :options="tokenSplits"
             emit-value
             map-options
-            hint="学習の少ない長いトークン（浦和レッズ など）を細かく分けて読ませます。境目は全体の設定で選べます"
+            :hint="
+              isV5
+                ? 'v5 モデルでは使いません（分けなくても読める語が多く、分けると読みが変わる語があるため）'
+                : '学習の少ない長いトークン（浦和レッズ など）を細かく分けて読ませます。境目は全体の設定で選べます'
+            "
             :disable="locked"
             @update:model-value="saveTokenSplit"
           />
@@ -357,8 +501,12 @@
             :options="lengthChecks"
             emit-value
             map-options
-            hint="時間予測が長すぎたとき、読み終えた位置を測って短く作り直します（遅い話速で効きます。作り直すと TensorRT で約1.5倍、PyTorch で約1.7倍の時間。INT4・MeanFlow・Large では何もしません）"
-            :disable="locked"
+            :hint="
+              isV5
+                ? 'v5 モデルでは使いません'
+                : '時間予測が長すぎたとき、読み終えた位置を測って短く作り直します（遅い話速で効きます。作り直すと TensorRT で約1.5倍、PyTorch で約1.7倍の時間。INT4・MeanFlow・Large では何もしません）'
+            "
+            :disable="locked || isV5"
             @update:model-value="saveLengthCheck"
           />
         </div>
@@ -493,7 +641,88 @@
               </div>
             </template>
           </QInput>
-          <div class="row q-col-gutter-sm irodori-cfg-row">
+          <template v-if="isV5">
+            <div class="row q-col-gutter-sm irodori-cfg-row">
+              <QInput
+                v-model="cfgTextText"
+                outlined
+                dense
+                type="number"
+                label="テキストCFG"
+                hint="既定値: 3（0〜20）"
+                inputmode="decimal"
+                :min="0"
+                :max="20"
+                :step="0.5"
+                :disable="locked || meanflow"
+                class="col-4 irodori-number-input"
+                @change="saveLineCfg('cfgText', cfgTextText)"
+              />
+              <QInput
+                v-model="cfgSpeakerText"
+                outlined
+                dense
+                type="number"
+                label="スピーカーCFG"
+                hint="v5既定: 5（0〜20）"
+                inputmode="decimal"
+                :min="0"
+                :max="20"
+                :step="0.5"
+                :disable="locked || meanflow"
+                class="col-4 irodori-number-input"
+                @change="saveLineCfg('cfgSpeaker', cfgSpeakerText)"
+              />
+              <QInput
+                v-model="cfgTagText"
+                outlined
+                dense
+                type="number"
+                label="タグCFG"
+                hint="v5既定: 5（0〜20）"
+                inputmode="decimal"
+                :min="0"
+                :max="20"
+                :step="0.5"
+                :disable="locked || meanflow"
+                class="col-4 irodori-number-input"
+                @change="saveLineCfg('cfgTag', cfgTagText)"
+              />
+            </div>
+            <div class="row q-col-gutter-sm irodori-cfg-row">
+              <QInput
+                v-model="cfgVoiceText"
+                outlined
+                dense
+                type="number"
+                label="声質CFG"
+                hint="既定値: 3（0〜20）"
+                inputmode="decimal"
+                :min="0"
+                :max="20"
+                :step="0.5"
+                :disable="locked || meanflow"
+                class="col-6 irodori-number-input"
+                @change="saveLineCfg('cfgVoice', cfgVoiceText)"
+              />
+              <QInput
+                v-model="cfgStyleText"
+                outlined
+                dense
+                type="number"
+                label="スタイルCFG"
+                hint="v5既定: 5（0〜20）"
+                inputmode="decimal"
+                :min="0"
+                :max="20"
+                :step="0.5"
+                :disable="locked || meanflow"
+                class="col-6 irodori-number-input"
+                @change="saveLineCfg('cfgStyle', cfgStyleText)"
+              />
+            </div>
+          </template>
+          <div v-else class="row q-col-gutter-sm irodori-cfg-row">
             <QInput
               v-model="cfgTextText"
               outlined
@@ -563,7 +792,8 @@
             <template v-else>
               CFGは、テキスト・キャプション・話者にどれだけ忠実に従うかの強さです。
               上げるほど指定に沿いますが、上げすぎると不自然になることがあります。
-              CFGの範囲は、CFGをかけるステップの多さです（既定 1）。
+              CFGの範囲は、CFGをかけるステップの多さです（既定
+              {{ isV5 ? "1" : "0.75" }}）。
               下げると生成の序盤だけにかかって速くなり、0 で CFG を使いません。
             </template>
           </p>
@@ -614,8 +844,9 @@ import {
 } from "@/store/audioGenerate";
 import {
   IRODORI_DEFAULT_CFG_CAPTION,
-  IRODORI_DEFAULT_CFG_SPEAKER,
-  IRODORI_DEFAULT_CFG_RANGE,
+  IRODORI_DEFAULT_CFG_VOICE,
+  IRODORI_DEFAULT_CFG_STYLE,
+  IRODORI_DEFAULT_CFG_TAG,
   IRODORI_DEFAULT_CFG_TEXT,
   IRODORI_DEFAULT_CAPTION_STRENGTH,
   IRODORI_DEFAULT_REFERENCE_STRENGTH,
@@ -632,13 +863,26 @@ import {
   type IrodoriKanaStyle,
   type IrodoriLengthCheck,
   type IrodoriTokenSplit,
+  irodoriDefaultCfgRange,
+  irodoriDefaultCfgSpeaker,
   irodoriDefaultSteps,
   irodoriMeanflow,
+  irodoriV5,
+  irodoriMaxTextChars,
   IRODORI_DEFAULT_STEPS,
   irodoriBlockwise,
   irodoriBlockwiseFromStatus,
   irodoriBlockwiseLookahead,
+  irodoriBlockwiseLookaheadSupported,
+  irodoriBlockwiseLookaheadSupportedFromModelInfo,
 } from "@/domain/irodori";
+import {
+  applyV5BracketTag,
+  type V5BracketTagKind,
+  V5_BRACKET_TAG_GROUPS,
+  V5_SCOPED_PRESETS,
+  V5_SCOPED_TAGS,
+} from "@/domain/v5InlineTags";
 import {
   previewSliderHelper,
   type PreviewSliderHelper,
@@ -666,9 +910,12 @@ const selectedAudioKeys = computed(() =>
     ? store.getters.SELECTED_AUDIO_KEYS
     : [props.activeAudioKey],
 );
-// 選択中モデルの既定ステップ数（MeanFlow は4、RF は8）。エンジンの modelInfo から更新する。
-// irodori より先に定義する（irodori が init 時にこの値を使うため）。
+// 選択中モデルの既定ステップ数（MeanFlow は4、RF は8）とモデル世代。エンジンの modelInfo から更新する。
+// irodori より先に定義する（irodori と immediate watch が init 時にこれらの値を参照するため）。
 const defaultSteps = computed(() => irodoriDefaultSteps.value);
+// MeanFlow モデルでは Schedule と CFG がエンジン側で無効化される。
+const meanflow = computed(() => irodoriMeanflow.value);
+const isV5 = computed(() => irodoriV5.value);
 watch(
   defaultSteps,
   (value, previous) => {
@@ -712,6 +959,11 @@ watch(
     if (modelInfo == undefined) return;
     irodoriDefaultSteps.value = modelInfo.defaultSteps;
     irodoriMeanflow.value = modelInfo.meanflow;
+    irodoriV5.value = modelInfo.v5 === true;
+    irodoriMaxTextChars.value =
+      modelInfo.maxTextChars ?? (modelInfo.v5 ? 1024 : 256);
+    irodoriBlockwiseLookaheadSupported.value =
+      irodoriBlockwiseLookaheadSupportedFromModelInfo(modelInfo);
   },
   { immediate: true },
 );
@@ -729,8 +981,11 @@ const irodori = computed(() => {
     seconds: value?.seconds ?? null,
     cfgText: value?.cfgText ?? IRODORI_DEFAULT_CFG_TEXT,
     cfgCaption: value?.cfgCaption ?? IRODORI_DEFAULT_CFG_CAPTION,
-    cfgSpeaker: value?.cfgSpeaker ?? IRODORI_DEFAULT_CFG_SPEAKER,
-    cfgRange: value?.cfgRange ?? IRODORI_DEFAULT_CFG_RANGE,
+    cfgSpeaker: value?.cfgSpeaker ?? irodoriDefaultCfgSpeaker(isV5.value),
+    cfgVoice: value?.cfgVoice ?? IRODORI_DEFAULT_CFG_VOICE,
+    cfgStyle: value?.cfgStyle ?? IRODORI_DEFAULT_CFG_STYLE,
+    cfgTag: value?.cfgTag ?? IRODORI_DEFAULT_CFG_TAG,
+    cfgRange: value?.cfgRange ?? irodoriDefaultCfgRange(isV5.value),
     captionStrength: value?.captionStrength ?? IRODORI_DEFAULT_CAPTION_STRENGTH,
     referenceStrength:
       value?.referenceStrength ?? IRODORI_DEFAULT_REFERENCE_STRENGTH,
@@ -816,10 +1071,15 @@ const tokenSplitValue = ref<IrodoriTokenSplit>(IRODORI_DEFAULT_TOKEN_SPLIT);
 const lengthCheckValue = ref<IrodoriLengthCheck>(IRODORI_DEFAULT_LENGTH_CHECK);
 const secondsValue = ref<number | null>(null);
 const captionText = ref("");
+const voiceCaptionText = ref("");
+const styleCaptionText = ref("");
 const cfgTextText = ref("");
 const cfgCaptionText = ref("");
 const cfgSpeakerText = ref("");
-const cfgRangeValue = ref(IRODORI_DEFAULT_CFG_RANGE);
+const cfgVoiceText = ref("");
+const cfgStyleText = ref("");
+const cfgTagText = ref("");
+const cfgRangeValue = ref(irodoriDefaultCfgRange());
 const captionStrengthValue = ref(IRODORI_DEFAULT_CAPTION_STRENGTH);
 const referenceStrengthValue = ref(IRODORI_DEFAULT_REFERENCE_STRENGTH);
 const speakerStrengthValue = ref(IRODORI_DEFAULT_SPEAKER_STRENGTH);
@@ -837,9 +1097,14 @@ watch(
     lengthCheckValue.value = value.lengthCheck;
     secondsValue.value = value.seconds;
     captionText.value = value.caption ?? "";
+    voiceCaptionText.value = value.voiceCaption ?? "";
+    styleCaptionText.value = value.styleCaption ?? "";
     cfgTextText.value = String(value.cfgText);
     cfgCaptionText.value = String(value.cfgCaption);
     cfgSpeakerText.value = String(value.cfgSpeaker);
+    cfgVoiceText.value = String(value.cfgVoice);
+    cfgStyleText.value = String(value.cfgStyle);
+    cfgTagText.value = String(value.cfgTag);
     cfgRangeValue.value = value.cfgRange;
     captionStrengthValue.value = value.captionStrength;
     referenceStrengthValue.value = value.referenceStrength;
@@ -864,17 +1129,29 @@ watch(
   },
   { immediate: true },
 );
-type LineCfgKey = "cfgText" | "cfgCaption" | "cfgSpeaker";
-const lineCfgDefaults: Record<LineCfgKey, number> = {
-  cfgText: IRODORI_DEFAULT_CFG_TEXT,
-  cfgCaption: IRODORI_DEFAULT_CFG_CAPTION,
-  cfgSpeaker: IRODORI_DEFAULT_CFG_SPEAKER,
-};
+type LineCfgKey =
+  | "cfgText"
+  | "cfgCaption"
+  | "cfgSpeaker"
+  | "cfgVoice"
+  | "cfgStyle"
+  | "cfgTag";
+function lineCfgDefault(key: LineCfgKey): number {
+  if (key === "cfgSpeaker") return irodoriDefaultCfgSpeaker(isV5.value);
+  if (key === "cfgText") return IRODORI_DEFAULT_CFG_TEXT;
+  if (key === "cfgCaption") return IRODORI_DEFAULT_CFG_CAPTION;
+  if (key === "cfgVoice") return IRODORI_DEFAULT_CFG_VOICE;
+  if (key === "cfgStyle") return IRODORI_DEFAULT_CFG_STYLE;
+  return IRODORI_DEFAULT_CFG_TAG;
+}
 // エラー表示では内部のキー名ではなく、画面の欄名を使う。
 const lineCfgLabels: Record<LineCfgKey, string> = {
   cfgText: "テキストCFG",
   cfgCaption: "キャプションCFG",
   cfgSpeaker: "スピーカーCFG",
+  cfgVoice: "声質CFG",
+  cfgStyle: "スタイルCFG",
+  cfgTag: "タグCFG",
 };
 function saveSteps(input: string | number | null = stepsValue.value) {
   const value = Number(input);
@@ -954,23 +1231,26 @@ function saveSeconds(value: number | null) {
     irodori: { ...irodori.value, seconds: value },
   });
 }
+function setCfgInputText(key: LineCfgKey, text: string) {
+  if (key === "cfgText") cfgTextText.value = text;
+  else if (key === "cfgCaption") cfgCaptionText.value = text;
+  else if (key === "cfgSpeaker") cfgSpeakerText.value = text;
+  else if (key === "cfgVoice") cfgVoiceText.value = text;
+  else if (key === "cfgStyle") cfgStyleText.value = text;
+  else cfgTagText.value = text;
+}
 function saveLineCfg(key: LineCfgKey, input: string | number | null) {
   const raw = String(input ?? "").trim();
   if (raw === "") {
-    const defaultValue = lineCfgDefaults[key];
-    if (key === "cfgText") cfgTextText.value = String(defaultValue);
-    if (key === "cfgCaption") cfgCaptionText.value = String(defaultValue);
-    if (key === "cfgSpeaker") cfgSpeakerText.value = String(defaultValue);
+    const defaultValue = lineCfgDefault(key);
+    setCfgInputText(key, String(defaultValue));
     saveLineCfg(key, defaultValue);
     return;
   }
   const value = Number(raw);
   if (!Number.isFinite(value) || value < 0 || value > 20) {
     error.value = `${lineCfgLabels[key]}は0〜20の数値だけ入力してください`;
-    const currentValue = irodori.value[key];
-    if (key === "cfgText") cfgTextText.value = String(currentValue);
-    if (key === "cfgCaption") cfgCaptionText.value = String(currentValue);
-    if (key === "cfgSpeaker") cfgSpeakerText.value = String(currentValue);
+    setCfgInputText(key, String(irodori.value[key]));
     return;
   }
   error.value = "";
@@ -1017,6 +1297,67 @@ function saveCaption() {
   void store.actions.COMMAND_SET_IRODORI_SETTINGS({
     audioKey: props.activeAudioKey,
     irodori: { ...irodori.value, caption: value || undefined },
+  });
+}
+function saveVoiceCaption() {
+  const value = voiceCaptionText.value.trim();
+  void store.actions.COMMAND_SET_IRODORI_SETTINGS({
+    audioKey: props.activeAudioKey,
+    irodori: { ...irodori.value, voiceCaption: value || undefined },
+  });
+}
+function saveStyleCaption() {
+  const value = styleCaptionText.value.trim();
+  void store.actions.COMMAND_SET_IRODORI_SETTINGS({
+    audioKey: props.activeAudioKey,
+    irodori: { ...irodori.value, styleCaption: value || undefined },
+  });
+}
+function migrateLegacyCaption(target: "style" | "voice") {
+  const value = captionText.value.trim();
+  if (!value) return;
+  if (target === "style") {
+    styleCaptionText.value = value;
+  } else {
+    voiceCaptionText.value = value;
+  }
+  captionText.value = "";
+  void store.actions.COMMAND_SET_IRODORI_SETTINGS({
+    audioKey: props.activeAudioKey,
+    irodori: {
+      ...irodori.value,
+      caption: undefined,
+      ...(target === "style"
+        ? { styleCaption: value }
+        : { voiceCaption: value }),
+    },
+  });
+}
+function prependBracketTag(tag: string, kind: V5BracketTagKind) {
+  const item = audioItem.value;
+  if (!item || locked.value) return;
+  const current = item.text;
+  // 行頭に既存の [...] があるときに delivery タグを追加したらカンマ結合する
+  const leading = kind === "delivery" ? current.match(/^\[[^[\]]+\]/) : null;
+  const cursor = leading ? leading[0].length : 0;
+  const { text: next } = applyV5BracketTag(current, cursor, tag, kind);
+  if (next === current) return;
+  void store.actions.COMMAND_CHANGE_AUDIO_TEXT({
+    audioKey: props.activeAudioKey,
+    text: next,
+  });
+}
+function wrapLineWithScopedTag(open: string, close: string) {
+  const item = audioItem.value;
+  if (!item || locked.value) return;
+  const current = item.text;
+  const next =
+    current.startsWith(open) && current.endsWith(close)
+      ? current.slice(open.length, current.length - close.length)
+      : `${open}${current}${close}`;
+  void store.actions.COMMAND_CHANGE_AUDIO_TEXT({
+    audioKey: props.activeAudioKey,
+    text: next,
   });
 }
 type StrengthKey = "captionStrength" | "referenceStrength" | "speakerStrength";
@@ -1400,10 +1741,12 @@ const convertFullWidthNumbers = (inputStr: string) => {
   }
   return convertedInputStr;
 };
-const durations = [
+const durations = computed(() => [
   { label: "自動", value: null },
-  ...[3, 5, 10, 15, 30].map((value) => ({ label: `${value}秒`, value })),
-];
+  ...(isV5.value ? [3, 5, 10, 15, 30, 45, 60] : [3, 5, 10, 15, 30]).map(
+    (value) => ({ label: `${value}秒`, value }),
+  ),
+]);
 const scheduleModes = [
   { label: "sway", value: "sway" },
   { label: "linear", value: "linear" },
@@ -1433,8 +1776,32 @@ const locked = computed(() => store.getters.UI_LOCKED);
 const showStepsQualityWarning = computed(
   () => stepsValue.value < defaultSteps.value,
 );
-// MeanFlow モデルでは Schedule と CFG がエンジン側で無効化される。
-const meanflow = computed(() => irodoriMeanflow.value);
+const primaryCharacter = computed(() =>
+  (store.state.characterInfos[props.engineId] ?? []).find(
+    (character) =>
+      character.metas.speakerUuid === audioItem.value?.voice.speakerId &&
+      character.metas.styles.some(
+        (style) => style.styleId === audioItem.value?.voice.styleId,
+      ),
+  ),
+);
+const hasActiveSpeakerSource = computed(
+  () =>
+    Boolean(referenceAudioName.value) ||
+    additionalSpeakersValue.value.length > 0 ||
+    (primaryCharacter.value != undefined &&
+      primaryCharacter.value.metas.speakerName !== "話者なし" &&
+      speakerStrengthValue.value > 0),
+);
+const voiceCaptionHint = computed(() => {
+  if (meanflow.value) {
+    return "v5 MeanFlow モデルでは声質キャプションは使えません";
+  }
+  if (hasActiveSpeakerSource.value) {
+    return "話者・音声参照と声質キャプションは併用できません。使うときは話者を「話者なし」にしてください";
+  }
+  return "声質・人物像の指示。例: 明るく透明感のある若い女性の声。空欄ならランダムな声質";
+});
 // 話速だけは VOICEVOX 本体と同じく、複数選択中の全行に適用される。
 const speedTargetCount = computed(() => selectedAudioKeys.value.length);
 </script>
@@ -1698,5 +2065,33 @@ const speedTargetCount = computed(() => selectedAudioKeys.value.length);
   :deep(.q-btn:hover) {
   background: var(--color-primary);
   color: var(--color-display-on-primary);
+}
+.v5-legacy-caption-note {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px dashed rgba(var(--color-primary-rgb), 0.4);
+}
+.v5-tag-helper {
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  border-radius: 6px;
+}
+.v5-tag-helper-body {
+  padding: 6px 8px 10px;
+}
+.v5-tag-group-title {
+  font-size: 0.72rem;
+  opacity: 0.78;
+  margin-bottom: 4px;
+}
+.v5-tag-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.v5-bracket-chip {
+  border: 1px solid rgba(128, 128, 128, 0.3);
+  border-radius: 4px;
+  font-size: 0.72rem;
+  padding: 1px 6px;
 }
 </style>

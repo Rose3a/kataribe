@@ -110,10 +110,15 @@ export type AudioItem = {
     lengthCheck?: "on" | "off";
     seconds?: number | null;
     caption?: string;
+    voiceCaption?: string;
+    styleCaption?: string;
     captionStrength?: number;
     cfgText?: number;
     cfgCaption?: number;
     cfgSpeaker?: number;
+    cfgVoice?: number;
+    cfgStyle?: number;
+    cfgTag?: number;
     cfgRange?: number;
     referenceStrength?: number;
     speakerStrength?: number;
@@ -132,9 +137,17 @@ export type AudioState = {
   nowGenerating: boolean;
 };
 
+export type FetchAudioTakeMeta = {
+  cacheId: string;
+  conditionKey: string;
+  seed: number;
+  contextId?: string;
+};
+
 export type FetchAudioResult = {
   audioQuery: EditorAudioQuery;
   blob: Blob;
+  takeMeta?: FetchAudioTakeMeta;
 };
 
 /**
@@ -485,7 +498,28 @@ export type AudioStoreTypes = {
       audioKey?: AudioKey;
       /** 前のセリフから続けて生成するときの、直前のセリフの音声。 */
       context?: IrodoriLineContext;
+      /** シードを一時上書きして合成する場合に指定する（自動リテイク用）。 */
+      seedOverride?: number;
+      /** false のとき、この生成結果で行の採用音声（lastAudioIds）を上書きしない。 */
+      rememberAsActive?: boolean;
     }): Promise<FetchAudioResult>;
+  };
+
+  GENERATE_AUDIO_RETAKE: {
+    action(payload: {
+      audioKey: AudioKey;
+      targetCount?: number;
+      /** true のとき上限内で必ず 1 テイク追加する（手動 [+] ボタン用）。 */
+      appendOne?: boolean;
+    }): Promise<boolean>;
+  };
+
+  PLAY_AUDIO_TAKE: {
+    action(payload: { audioKey: AudioKey; takeId: string }): Promise<boolean>;
+  };
+
+  SELECT_AUDIO_TAKE: {
+    action(payload: { audioKey: AudioKey; takeId: string }): Promise<void>;
   };
 
   CONNECT_AUDIO: {

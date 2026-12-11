@@ -48,6 +48,12 @@
           </QMenu>
         </QBtn>
       </div>
+      <div v-if="currentVoice.voiceCaption" class="text-caption current-caption">
+        作ったときの声質キャプション: {{ currentVoice.voiceCaption }}
+      </div>
+      <div v-if="currentVoice.styleCaption" class="text-caption current-caption">
+        作ったときのスタイルキャプション: {{ currentVoice.styleCaption }}
+      </div>
       <div v-if="currentVoice.caption" class="text-caption current-caption">
         作ったときのキャプション: {{ currentVoice.caption }}
       </div>
@@ -141,6 +147,8 @@ type SavedVoice = {
   id: string;
   name: string;
   caption: string;
+  voiceCaption?: string;
+  styleCaption?: string;
   speakerUuid: string;
 };
 

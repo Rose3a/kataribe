@@ -81,6 +81,9 @@
         </template>
       </QSelect>
       <div v-if="modelInfo" class="text-caption q-mb-sm">
+        <span v-if="modelInfo.v5" class="text-primary text-weight-bold"
+          >v5 ·
+        </span>
         {{ modelInfo.kind === "hf" ? "Hugging Face" : "ローカル" }} ·
         {{ modelInfo.flowParameterization }} · 既定
         {{ modelInfo.defaultSteps }} ステップ
@@ -139,8 +142,7 @@
         文字以上で出現度（トークナイザーのスコア）が境目以下のまとまりトークン（浦和レッズ
         など）を使わず、細かいトークンに分けて読ませます。-10
         に近いほど分割する語が増え、誤読は減りますが、間が増えて発話が少し長くなります。出現度は
-        v4 Small
-        系（modernbert-ja）のものなので、そのモデルにのみ適用されます。{{
+        v4 Small 系（modernbert-ja）のものなので、それらのモデルにのみ適用されます。{{
           tokenSplitNote
         }}
       </div>
@@ -154,7 +156,7 @@
         助詞・助動詞のあとに自立語が来る位置でも分けて読ませます（に乗|ったら →
         に|乗った|ら、 はありますか →
         は|ありますか）。文脈で読みが決まる語（上手・寒気など）の読み精度が少し改善します。語彙分割と同じく
-        v4 Small
+        v4 Small 系・v5 Small
         系のモデルにのみ適用され、セリフごとの語彙分割が「使う」のときに有効です。{{
           tokenSplitBunsetsuNote
         }}
@@ -163,14 +165,20 @@
         v-model="actingTags"
         dense
         label="他の TTS の演技タグを絵文字にする"
-        :disable="locked"
+        :disable="locked || modelInfo?.v5 === true"
       />
       <div class="text-caption q-mb-sm">
-        [laughing]・&lt;sigh&gt;・(laughs)・(笑) のような演技指定を、Irodori-TTS
-        が対応する絵文字（🤭・😮‍💨 など）に置き換えます。[short pause] などの間は
-        ⏸️ の数に変換します。[] と &lt;&gt;
-        の中で表にないもの（効果音・話者タグなど）は削除し、()
-        は表にあるときだけ置き換えます。オフにすると、タグをそのまま読み上げます（切り替え時にすぐ保存されます）。
+        <template v-if="modelInfo?.v5">
+          v5 モデルでは [laughing] や &lt;whisper&gt;
+          などの演技タグをモデルが直接解釈するため、絵文字への自動変換は無効になります。
+        </template>
+        <template v-else>
+          [laughing]・&lt;sigh&gt;・(laughs)・(笑)
+          のような演技指定を、Irodori-TTS が対応する絵文字（🤭・😮‍💨
+          など）に置き換えます。[short pause] などの間は ⏸️ の数に変換します。[]
+          と &lt;&gt; の中で表にないもの（効果音・話者タグなど）は削除し、()
+          は表にあるときだけ置き換えます。オフにすると、タグをそのまま読み上げます（切り替え時にすぐ保存されます）。
+        </template>
       </div>
       <QToggle
         v-model="streamPlayback"
@@ -185,12 +193,11 @@
       <QToggle
         v-model="blockwise"
         dense
-        label="前のセリフから続けて生成（Blockwise 対応モデルのみ）"
+        label="前のセリフから続けて生成（Blockwise / v5 対応モデル）"
         :disable="locked || !blockwiseAvailable"
       />
       <div class="text-caption q-mb-sm">
-        直前のセリフが同じ話者で生成済みなら、その音声の末尾（最大 10
-        秒）を参照して生成するため、セリフの間や抑揚が自然につながります。連続再生や書き出しのように上から順に生成すると、全体が自然につながります。直前のセリフを再生成すると、後続のセリフも再生成されます（切り替え時にすぐ保存されます）。{{
+        直前のセリフが同じ話者で生成済みなら、その音声の末尾を参照して生成するため、セリフの間や抑揚が自然につながります。連続再生や書き出しのように上から順に生成すると、全体が自然につながります。直前のセリフを再生成すると、後続のセリフも再生成されます（切り替え時にすぐ保存されます）。{{
           blockwiseNote
         }}
       </div>
@@ -198,13 +205,23 @@
         v-model="blockwiseLookahead"
         dense
         class="q-ml-md"
-        label="次のセリフも読んで生成（試作）"
-        :disable="locked || !blockwiseAvailable || !blockwise"
+        label="次のセリフも読んで生成（試作・v4 Blockwise のみ）"
+        :disable="
+          locked ||
+          !blockwiseAvailable ||
+          !blockwise ||
+          !blockwiseLookaheadAvailable
+        "
       />
       <div class="text-caption q-mb-sm q-ml-md">
-        次のセリフが同じ話者なら、その文も合わせて生成し、このセリフの話し終わりで切り出します。続きを意識した抑揚になるため、行末が毎回言い切りになりにくくなります。生成時間は約
-        2
-        倍になります。次のセリフの文を修正すると、このセリフも再生成されます（切り替え時にすぐ保存されます）。
+        <template v-if="modelInfo?.v5">
+          v5 モデルでは「前のセリフから続けて生成」のみ対応し、次のセリフの先読みは使われません。
+        </template>
+        <template v-else>
+          次のセリフが同じ話者なら、その文も合わせて生成し、このセリフの話し終わりで切り出します。続きを意識した抑揚になるため、行末が毎回言い切りになりにくくなります。生成時間は約
+          2
+          倍になります。次のセリフの文を修正すると、このセリフも再生成されます（切り替え時にすぐ保存されます）。
+        </template>
       </div>
       <QToggle
         v-model="lowVram"
@@ -328,6 +345,11 @@
             を置いて一覧を更新します。
           </p>
           <p>
+            v5 用の話者は、同じ話者のフォルダに 名前.v5.speaker.safetensors（例:
+            tsukuyomi.v5.speaker.safetensors）として置くと、同じ話者・同じ画像のまま
+            v5 選択時に自動で切り替わります。未用意の既存 v4.1 話者もそのまま互換利用できます。
+          </p>
+          <p>
             v4-Large 用の話者は、同じ話者のフォルダに
             名前.1280.speaker.safetensors（例:
             tsukuyomi.1280.speaker.safetensors）として置くと、同じ話者・同じ画像のまま
@@ -381,8 +403,12 @@ import {
   irodoriDefaultSteps,
   irodoriBlockwise,
   irodoriBlockwiseLookahead,
+  irodoriBlockwiseLookaheadSupported,
+  irodoriBlockwiseLookaheadSupportedFromModelInfo,
+  irodoriMaxTextChars,
   irodoriMeanflow,
   irodoriStreamPlayback,
+  irodoriV5,
 } from "@/domain/irodori";
 import type {
   IrodoriModelInfo as ModelInfo,
@@ -446,7 +472,12 @@ watch(defaultSteps, (value) => {
   irodoriDefaultSteps.value = value;
 });
 watch(modelInfo, (value) => {
-  if (value) irodoriMeanflow.value = value.meanflow;
+  if (!value) return;
+  irodoriMeanflow.value = value.meanflow;
+  irodoriV5.value = value.v5 === true;
+  irodoriMaxTextChars.value = value.maxTextChars ?? (value.v5 ? 1024 : 256);
+  irodoriBlockwiseLookaheadSupported.value =
+    irodoriBlockwiseLookaheadSupportedFromModelInfo(value);
 });
 // ストリーミング再生。切り替えるとすぐエンジンへ保存する（モデルの再読み込みは起きない）。
 const streamPlayback = computed<boolean>({
@@ -470,6 +501,9 @@ const streamPlayback = computed<boolean>({
 // 前のセリフから続けて生成（blockwise）。切り替えるとすぐエンジンへ保存する（モデルの再読み込みは起きない）。
 // 使えるのは対応モデル（use_latent_prefix）を PyTorch（CPU / CUDA）か TensorRT で動かしているときだけ。
 const blockwiseModel = computed(() => modelInfo.value?.blockwise === true);
+const blockwiseLookaheadAvailable = computed(() =>
+  irodoriBlockwiseLookaheadSupportedFromModelInfo(modelInfo.value),
+);
 const blockwiseBackend = computed(() =>
   IRODORI_BLOCKWISE_BACKENDS.includes(appliedSettings.value?.backend ?? ""),
 );
@@ -478,7 +512,7 @@ const blockwiseAvailable = computed(
 );
 const blockwiseNote = computed(() => {
   if (!blockwiseModel.value)
-    return "いまのモデルは対応していません（Irodori-TTS-v4.1-Small-Blockwise などの対応モデルで使えます）。";
+    return "いまのモデルは対応していません（Irodori-TTS v5 や v4.1-Small-Blockwise などの対応モデルで使えます）。";
   if (!blockwiseBackend.value)
     return "DirectML では使えません。NVIDIA / TensorRT・CUDA か CPU を選んで「設定を適用」してください。";
   return "";
@@ -630,6 +664,9 @@ const tokenSplitNote = computed(() => {
   const state = tokenSplit.value;
   if (!state) return "";
   if (tokenSplitThreshold.value === "none") return "";
+  if (modelInfo.value?.v5 && !state.applies) {
+    return "v5 モデルでは使いません（分けなくても読める語が多く、分けると読みが変わる語があるため）。";
+  }
   return state.applies
     ? "現在のモデルで有効です（セリフごとの語彙分割が「使う」のとき）。"
     : "現在のモデルはトークナイザーが異なるため適用されません。";
@@ -696,7 +733,46 @@ type ModelOption = {
 const modelOptions = ref<ModelOption[]>([
   {
     label:
-      "Irodori-TTS v4.1 Small Blockwise bf16（既定・前のセリフから続けて生成）",
+      "Irodori-TTS v5 Small（既定・Voice/Style 分離・演技タグ・続き生成）",
+    value: "Aratako/Irodori-TTS-v5-Small",
+    group: "v5 系（次世代・Voice/Style 分離・演技タグ）",
+    description:
+      "RFモデル / 声質・スタイル独立制御・<whisper>等タグ・続き生成 / TensorRT・CUDA・CPU / MIT",
+    license: "MIT",
+    note: "約4.5GBをダウンロードします。声質（Voice）と話し方（Style）の独立制御、インライン演技タグ（[laughing]・<whisper>など）、最大60秒の長文・続き生成に対応した新世代モデルです。NVIDIA（TensorRT・CUDA）または CPU で動作します（DirectML は不可）。TensorRT では初回だけ v5 用 plan を構築します（数分）。既存の v4.1 Small 話者も互換フォールバックで利用でき、名前.v5.speaker.safetensors を置くと自動で切り替わります。",
+    unsupportedBackends: ["radeon"],
+  },
+  {
+    label: "Irodori-TTS v5 Small MF（4ステップ・高速 MeanFlow）",
+    value: "Aratako/Irodori-TTS-v5-Small-MF",
+    group: "v5 系（次世代・Voice/Style 分離・演技タグ）",
+    description:
+      "MeanFlowモデル（4ステップ・CFGなし）/ 演技タグ・スタイル制御・続き生成（声質キャプション非対応）/ TensorRT・CUDA・CPU / MIT",
+    license: "MIT",
+    note: "v5 Small の MeanFlow 蒸留版です。4ステップ・CFG なしで高速に生成できます。スタイル指示・インライン演技タグ・続き生成に対応しますが、声質キャプション（Voice Design）には対応していません（話者または参照音声を使います）。NVIDIA（TensorRT・CUDA）または CPU で動作します（DirectML は不可）。TensorRT では初回だけ MeanFlow 用 plan を構築します（数分）。",
+    unsupportedBackends: ["radeon"],
+  },
+  {
+    label: "Irodori-TTS v5 Small INT8（省メモリ・CUDA 向け）",
+    value: "Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only",
+    group: "v5 系（次世代・Voice/Style 分離・演技タグ）",
+    description: "RFモデル・INT8 量子化 / CUDA・CPU / MIT",
+    license: "MIT",
+    note: "約2.4GBをダウンロードします。v5 Small の INT8 量子化版です。NVIDIA / CUDA または CPU 専用（TensorRT 不可）。",
+    unsupportedBackends: ["trt", "radeon"],
+  },
+  {
+    label: "Irodori-TTS v5 Small INT4（TensorRT 対応・さらに省メモリ）",
+    value: "Aratako/Irodori-TTS-v5-Small-Quantized/int4-weight-only",
+    group: "v5 系（次世代・Voice/Style 分離・演技タグ）",
+    description: "RFモデル・INT4 量子化 / TensorRT・CUDA / MIT",
+    license: "MIT",
+    note: "約1.5GBをダウンロードします。v5 Small の INT4 量子化版です。NVIDIA（TensorRT・CUDA）で動作します（TensorRT では初回だけ INT4 用 plan を構築します）。",
+    unsupportedBackends: ["radeon"],
+  },
+  {
+    label:
+      "Irodori-TTS v4.1 Small Blockwise bf16（前のセリフから続けて生成）",
     value: "rose3/Irodori-TTS-v4.1-Small-Blockwise/bf16",
     group: "Small 系（軽量・おすすめ）",
     description:

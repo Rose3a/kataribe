@@ -24,6 +24,14 @@
     <span v-if="showLabel" class="character-button-label">
       {{ selectedCharacter ? selectedVoiceInfoText : placeholderLabel }}
     </span>
+    <span
+      v-if="showLabel && selectedCharacter && speakerTokenBadge(selectedCharacter)"
+      class="speaker-token-badge selected-token-badge"
+      :class="speakerTokenBadge(selectedCharacter)?.cls"
+      :title="speakerTokenBadge(selectedCharacter)?.tooltip"
+    >
+      {{ speakerTokenBadge(selectedCharacter)?.label }}
+    </span>
     <div v-if="loading" class="loading">
       <QSpinner color="primary" size="1.6rem" :thickness="7" />
     </div>
@@ -145,6 +153,22 @@
                 <div class="speaker-name">
                   {{ characterInfo.metas.speakerName }}
                 </div>
+                <span
+                  v-if="speakerTokenBadge(characterInfo)"
+                  class="speaker-token-badge"
+                  :class="speakerTokenBadge(characterInfo)?.cls"
+                  :title="speakerTokenBadge(characterInfo)?.tooltip"
+                >
+                  {{ speakerTokenBadge(characterInfo)?.label }}
+                </span>
+                <span
+                  v-if="speakerGenBadge(characterInfo)"
+                  class="speaker-gen-badge"
+                  :class="speakerGenBadge(characterInfo)?.cls"
+                  :title="speakerGenBadge(characterInfo)?.tooltip"
+                >
+                  {{ speakerGenBadge(characterInfo)?.label }}
+                </span>
               </QBtn>
               <!-- スタイルが2つ以上あるものだけ、スタイル選択ボタンを表示する-->
               <template v-if="characterInfo.metas.styles.length >= 2">
@@ -246,6 +270,7 @@
 import { debounce, QBtn } from "quasar";
 import { computed, type Ref, ref } from "vue";
 import { useStore } from "@/store";
+import { irodoriV5 } from "@/domain/irodori";
 import type { CharacterInfo, SpeakerId, Voice } from "@/type/preload";
 import { formatCharacterStyleName } from "@/store/utility";
 import { useEngineIcons } from "@/composables/useEngineIcons";
@@ -297,6 +322,59 @@ const selectedCharacter = computed(() => {
   );
   return character;
 });
+
+function speakerTokenBadge(
+  characterInfo: CharacterInfo,
+): { label: string; cls: string; tooltip: string } | undefined {
+  const tokens = characterInfo.metas.irodoriSpeakerTokens;
+  if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) {
+    return undefined;
+  }
+  const rounded = Math.round(tokens);
+  return {
+    label: `${rounded}t`,
+    cls: rounded >= 64 ? "is-tok64" : "is-tok-other",
+    tooltip:
+      rounded >= 64
+        ? `${rounded}トークン話者埋め込み（新方式）`
+        : `${rounded}トークン話者埋め込み`,
+  };
+}
+
+function speakerGenBadge(
+  characterInfo: CharacterInfo,
+): { label: string; cls: string; tooltip: string } | undefined {
+  const gen = characterInfo.metas.irodoriSpeakerGeneration;
+  const match = characterInfo.metas.irodoriGenerationMatch;
+  if (!gen) return undefined;
+  if (gen === "voice") {
+    return irodoriV5.value
+      ? {
+          label: "汎用",
+          cls: "is-universal",
+          tooltip: "声づくりの声（参照音声ベースのため v4 / v5 共通で使えます）",
+        }
+      : undefined;
+  }
+  if (match === "fallback") {
+    return {
+      label: `${gen}互換`,
+      cls: "is-fallback",
+      tooltip:
+        gen === "v4"
+          ? "v4.1 用の話者ファイルを互換モードで使用しています（同名で .v5.speaker.safetensors を置くと自動で切り替わります）"
+          : "v5 用の話者ファイルを互換モードで使用しています",
+    };
+  }
+  if (gen === "v5") {
+    return {
+      label: "v5",
+      cls: "is-v5",
+      tooltip: "v5 用の話者ファイル（.v5.speaker.safetensors）を使用しています",
+    };
+  }
+  return undefined;
+}
 
 const selectedVoiceInfoText = computed(() => {
   if (!selectedCharacter.value) {
@@ -614,6 +692,27 @@ const onMenuBeforeShow = () => {
   }
 }
 
+.selected-token-badge {
+  flex: 0 0 auto;
+  margin-left: 0.35rem;
+  padding: 0.05rem 0.32rem;
+  border-radius: 0.25rem;
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+
+  &.is-tok64 {
+    background-color: rgba(33, 150, 243, 0.16);
+    color: #1976d2;
+  }
+
+  &.is-tok-other {
+    background-color: rgba(128, 128, 128, 0.15);
+    color: #777;
+  }
+}
+
 </style>
 
 <style lang="scss">
@@ -664,6 +763,53 @@ const onMenuBeforeShow = () => {
     flex: 1 1 0;
     min-width: 0;
     text-align: left;
+  }
+
+  .speaker-token-badge {
+    flex: 0 0 auto;
+    margin-left: 0.35rem;
+    padding: 0.05rem 0.32rem;
+    border-radius: 0.25rem;
+    font-size: 0.68rem;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: 0.02em;
+
+    &.is-tok64 {
+      background-color: rgba(33, 150, 243, 0.16);
+      color: #1976d2;
+    }
+
+    &.is-tok-other {
+      background-color: rgba(128, 128, 128, 0.15);
+      color: #777;
+    }
+  }
+
+  .speaker-gen-badge {
+    flex: 0 0 auto;
+    margin-left: 0.4rem;
+    padding: 0.05rem 0.35rem;
+    border-radius: 0.25rem;
+    font-size: 0.7rem;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: 0.02em;
+
+    &.is-v5 {
+      background-color: rgba(38, 166, 154, 0.2);
+      color: #26a69a;
+    }
+
+    &.is-fallback {
+      background-color: rgba(242, 192, 55, 0.22);
+      color: #d49b00;
+    }
+
+    &.is-universal {
+      background-color: rgba(128, 128, 128, 0.18);
+      color: #888;
+    }
   }
 }
 </style>

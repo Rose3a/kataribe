@@ -1,6 +1,20 @@
 import { ref } from "vue";
 
 export const IRODORI_DEFAULT_SEED = 4763674;
+/** 自動リテイクの既定・最小・最大回数（1 で自動リテイク無効、最大 5 テイクまで）。 */
+export const IRODORI_DEFAULT_AUTO_RETAKE_COUNT = 2;
+export const IRODORI_MIN_AUTO_RETAKE_COUNT = 1;
+export const IRODORI_MAX_AUTO_RETAKE_COUNT = 5;
+
+export function clampAutoRetakeCount(value: number | undefined): number {
+  if (value == undefined || !Number.isFinite(value)) {
+    return IRODORI_DEFAULT_AUTO_RETAKE_COUNT;
+  }
+  return Math.min(
+    IRODORI_MAX_AUTO_RETAKE_COUNT,
+    Math.max(IRODORI_MIN_AUTO_RETAKE_COUNT, Math.trunc(value)),
+  );
+}
 export const IRODORI_DEFAULT_STEPS = 8;
 /** MeanFlow（蒸留）モデルの既定ステップ数。 */
 export const IRODORI_MEANFLOW_DEFAULT_STEPS = 4;
@@ -35,9 +49,15 @@ export const IRODORI_DEFAULT_LENGTH_CHECK: IrodoriLengthCheck = "on";
 export const IRODORI_DEFAULT_CFG_TEXT = 3;
 export const IRODORI_DEFAULT_CFG_CAPTION = 3;
 export const IRODORI_DEFAULT_CFG_SPEAKER = 3;
-// CFG をかけるステップの範囲。1 で従来どおり、0 で CFG なし（エンジンが cfg_min_t に換算する）。
-// 0.75（cfg_min_t 0.625）でも聞いて問題なく、1 より速いので既定にする。
+/** Irodori-TTS v5 の本家既定値（text=3, speaker=5, voice=3, style=5, tag=5, cfg_min_t=0.5 相当 cfgRange=1）。 */
+export const IRODORI_V5_DEFAULT_CFG_SPEAKER = 5;
+export const IRODORI_DEFAULT_CFG_VOICE = 3;
+export const IRODORI_DEFAULT_CFG_STYLE = 5;
+export const IRODORI_DEFAULT_CFG_TAG = 5;
+// CFG をかけるステップの範囲。1 で本家既定（cfg_min_t=0.5）、0 で CFG なし（エンジンが cfg_min_t に換算する）。
+// v4 では 0.75（cfg_min_t 0.625）でも聞いて問題なく速いので既定にし、v5 では本家既定の 1（cfg_min_t 0.5）に合わせる。
 export const IRODORI_DEFAULT_CFG_RANGE = 0.75;
+export const IRODORI_V5_DEFAULT_CFG_RANGE = 1;
 export const IRODORI_DEFAULT_CAPTION_STRENGTH = 1;
 export const IRODORI_DEFAULT_REFERENCE_STRENGTH = 1;
 export const IRODORI_DEFAULT_SPEAKER_STRENGTH = 1;
@@ -59,6 +79,25 @@ export const IRODORI_MAX_STEPS = 80;
 export const irodoriMeanflow = ref(false);
 
 /**
+ * 選択中モデルが Irodori-TTS v5 系か。
+ * Voice / Style キャプション分離、インラインタグ補助、v5 専用 CFG 欄の出し分けに使う。
+ */
+export const irodoriV5 = ref(false);
+
+/** 選択中モデルに応じたスピーカーCFG の既定値（v5: 5、v4: 3）。 */
+export function irodoriDefaultCfgSpeaker(isV5 = irodoriV5.value): number {
+  return isV5 ? IRODORI_V5_DEFAULT_CFG_SPEAKER : IRODORI_DEFAULT_CFG_SPEAKER;
+}
+
+/** 選択中モデルに応じた CFG 範囲の既定値（v5: 1 [cfg_min_t=0.5]、v4: 0.75 [cfg_min_t=0.625]）。 */
+export function irodoriDefaultCfgRange(isV5 = irodoriV5.value): number {
+  return isV5 ? IRODORI_V5_DEFAULT_CFG_RANGE : IRODORI_DEFAULT_CFG_RANGE;
+}
+
+/** 選択中モデルの 1 セリフあたりの最大文字数（v4 は 256、v5 は 1024）。 */
+export const irodoriMaxTextChars = ref(256);
+
+/**
  * ストリーミング再生が有効か（設定の stream_playback）。
  * IrodoriGlobalSettings.vue が反映し、再生側（PLAY_AUDIO）が参照する。
  */
@@ -71,10 +110,13 @@ export const irodoriStreamPlayback = ref(false);
 export const irodoriBlockwise = ref(false);
 
 /**
- * 次のセリフも読んで生成するか（設定の blockwise_lookahead。前のセリフから続けて生成が有効なときだけ）。
+ * 次のセリフも読んで生成するか（設定の blockwise_lookahead。前のセリフから続けて生成が有効で、モデルが先読み対応のときだけ）。
  * IrodoriGlobalSettings.vue が反映し、生成側（FETCH_AUDIO・ストリーミング再生）が参照する。
  */
 export const irodoriBlockwiseLookahead = ref(false);
+
+/** 選択中モデルが「次のセリフも読んで生成（lookahead）」に対応するか（v4 Blockwise のみ。v5 は非対応）。 */
+export const irodoriBlockwiseLookaheadSupported = ref(true);
 
 /** 前のセリフから続けて生成できるエンジン。TensorRT は prefix を caption 枠に足して渡す。DirectML の DiT は prefix の入力を持たない。 */
 export const IRODORI_BLOCKWISE_BACKENDS = ["cpu", "cuda", "trt"];
@@ -86,6 +128,19 @@ export function irodoriBlockwiseFromStatus(status: IrodoriStatus): boolean {
     status.modelInfo?.blockwise === true &&
     IRODORI_BLOCKWISE_BACKENDS.includes(status.settings.backend)
   );
+}
+
+/** 選択中モデルが先読み（blockwise_lookahead）に対応するか。古いエンジンでは blockwise と同じ扱い。 */
+export function irodoriBlockwiseLookaheadSupportedFromModelInfo(
+  modelInfo:
+    | Pick<IrodoriModelInfo, "blockwise" | "blockwiseLookahead" | "v5">
+    | undefined,
+): boolean {
+  if (!modelInfo) return false;
+  if (modelInfo.blockwiseLookahead !== undefined) {
+    return modelInfo.blockwiseLookahead === true;
+  }
+  return modelInfo.blockwise === true && modelInfo.v5 !== true;
 }
 
 /** エンジンが持つ機能（/irodori/backend の features）。 */
@@ -220,6 +275,16 @@ export type IrodoriModelInfo = {
   kind: "hf" | "local";
   resolved: string | null;
   downloaded: boolean;
+  /** モデル世代（"v5" / "v4"）。古いエンジンは返さない。 */
+  generation?: "v4" | "v5";
+  /** v5 モデルか。 */
+  v5?: boolean;
+  /** Voice / Style キャプション分離に対応するか（v5）。 */
+  separateCaptions?: boolean;
+  /** インライン演技タグ（[...] / <...>）に対応するか（v5）。 */
+  inlineTags?: boolean;
+  /** v5 Continuation に対応するか。 */
+  continuation?: boolean;
   flowParameterization: string;
   meanflow: boolean;
   /** 全行共通の既定ステップ数（設定の default_steps）。 */
@@ -231,8 +296,12 @@ export type IrodoriModelInfo = {
   quantization?: string | null;
   /** モデルが使うテキストのトークナイザ。語彙分割を当てるかの判定に使う。 */
   textTokenizerRepo?: string | null;
-  /** 前のセリフから続けて生成できるモデルか（use_latent_prefix）。古いエンジンは返さない。 */
+  /** 前のセリフから続けて生成できるモデルか（use_latent_prefix または v5）。古いエンジンは返さない。 */
   blockwise?: boolean;
+  /** 次のセリフも読んで生成（先読み）できるモデルか（v4 Blockwise のみ）。 */
+  blockwiseLookahead?: boolean;
+  /** 1 セリフの最大文字数（v4 は 256、v5 は 1024）。 */
+  maxTextChars?: number;
   license?: string;
   licenseUrl?: string;
 };
@@ -318,15 +387,20 @@ export type IrodoriStorageStatus = {
   freedBytes?: number;
 };
 
-/** 話者学習でベースに選べるモデル（v4.1 Small と同じ構造で、手元にあるもの）。 */
+/** 話者学習でベースに選べるモデル（v4.1 Small / v5 Small で手元にあるもの）。 */
 export type IrodoriSpeakerTrainBaseModel = {
   path: string;
   label: string;
   source: "local" | "huggingface";
+  generation?: "v4" | "v5";
 };
 
 /** 学習の設定（数・選択）。エンジンの既定値と同じ形。 */
 export type IrodoriSpeakerTrainSettings = {
+  /** 話者埋め込みのトークン数（1〜64、既定 64）。 */
+  tokens: number;
+  /** 初期値の作り方: kmeans = ノルム保存 K-Means（既定） / avg = 従来の区間平均。 */
+  initMode: "kmeans" | "avg";
   steps: number;
   lr: number;
   /** constant = 一定 / cosine = 最後に向けて 0 近くまで下げる。 */
@@ -346,12 +420,13 @@ export type IrodoriSpeakerTrainSettings = {
 
 export type IrodoriSpeakerTrainNumberKey = Exclude<
   keyof IrodoriSpeakerTrainSettings,
-  "lrSchedule" | "keep"
+  "lrSchedule" | "keep" | "initMode"
 >;
 
 /** 過去の学習（speakers/学習した話者/<名前>/<名前>.train.json）の一覧の 1 件。 */
 export type IrodoriSpeakerTrainRun = {
   name: string;
+  generation?: "v4" | "v5";
   created: string | null;
   steps: number | null;
   lr: number | null;
@@ -377,6 +452,8 @@ export type IrodoriSpeakerTrainOptions = {
   speakerFolder: string;
   /** すでにある学習した話者の名前。 */
   existing: string[];
+  /** 世代ごとの既存の学習話者名（v4 / v5 で同名共存できる）。 */
+  existingByGeneration?: { v4: string[]; v5: string[] };
   runs: IrodoriSpeakerTrainRun[];
 };
 
@@ -428,6 +505,8 @@ export type IrodoriSpeakerTrainConfig = {
   batch: number;
   grad_ckpt: number;
   dtype: string;
+  tokens?: number;
+  init_mode?: "kmeans" | "avg";
   train_clips: number;
   val_clips: number;
   val_points: number;
@@ -493,6 +572,8 @@ export type IrodoriSpeakerTrainRecord = {
   dur_weight: number;
   batch?: number;
   settings?: {
+    tokens?: number;
+    init_mode?: "kmeans" | "avg";
     steps: number;
     lr: number;
     lr_schedule: "constant" | "cosine";

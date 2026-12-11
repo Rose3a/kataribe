@@ -51,8 +51,12 @@ export interface AudioQuery {
     irodoriLengthCheck?: 'on' | 'off';
     /** Per-item Irodori target duration in seconds; null uses automatic duration. */
     irodoriSeconds?: number | null;
-    /** Per-item Irodori caption. */
+    /** Per-item Irodori caption (v4 unified caption; v5 compatibility fallback). */
     irodoriCaption?: string;
+    /** Per-item Irodori v5 voice caption (timbre/persona; mutually exclusive with speaker). */
+    irodoriVoiceCaption?: string;
+    /** Per-item Irodori v5 style caption (delivery/emotion/scene; combinable with any speaker). */
+    irodoriStyleCaption?: string;
     /** Per-item Irodori caption condition strength. */
     irodoriCaptionStrength?: number;
     /** Per-item Irodori text CFG. */
@@ -61,6 +65,12 @@ export interface AudioQuery {
     irodoriCfgCaption?: number;
     /** Per-item Irodori speaker CFG. */
     irodoriCfgSpeaker?: number;
+    /** Per-item Irodori v5 voice caption CFG. */
+    irodoriCfgVoice?: number;
+    /** Per-item Irodori v5 style caption CFG. */
+    irodoriCfgStyle?: number;
+    /** Per-item Irodori v5 inline tag CFG. */
+    irodoriCfgTag?: number;
     /** Per-item Irodori CFG step range (0..1, 1 = default). */
     irodoriCfgRange?: number;
     /** Per-item Irodori reference-audio condition strength. */
@@ -195,10 +205,15 @@ export function AudioQueryFromJSONTyped(json: any, ignoreDiscriminator: boolean)
         'irodoriEnglishSpacing': !exists(json, 'irodori_english_spacing') ? undefined : json['irodori_english_spacing'],
         'irodoriSeconds': !exists(json, 'irodori_seconds') ? undefined : json['irodori_seconds'],
         'irodoriCaption': !exists(json, 'irodori_caption') ? undefined : json['irodori_caption'],
+        'irodoriVoiceCaption': !exists(json, 'irodori_voice_caption') ? undefined : json['irodori_voice_caption'],
+        'irodoriStyleCaption': !exists(json, 'irodori_style_caption') ? undefined : json['irodori_style_caption'],
         'irodoriCaptionStrength': !exists(json, 'irodori_caption_strength') ? undefined : json['irodori_caption_strength'],
         'irodoriCfgText': !exists(json, 'irodori_cfg_text') ? undefined : json['irodori_cfg_text'],
         'irodoriCfgCaption': !exists(json, 'irodori_cfg_caption') ? undefined : json['irodori_cfg_caption'],
         'irodoriCfgSpeaker': !exists(json, 'irodori_cfg_speaker') ? undefined : json['irodori_cfg_speaker'],
+        'irodoriCfgVoice': !exists(json, 'irodori_cfg_voice') ? undefined : json['irodori_cfg_voice'],
+        'irodoriCfgStyle': !exists(json, 'irodori_cfg_style') ? undefined : json['irodori_cfg_style'],
+        'irodoriCfgTag': !exists(json, 'irodori_cfg_tag') ? undefined : json['irodori_cfg_tag'],
         'irodoriCfgRange': !exists(json, 'irodori_cfg_range') ? undefined : json['irodori_cfg_range'],
         'irodoriReferenceStrength': !exists(json, 'irodori_reference_strength') ? undefined : json['irodori_reference_strength'],
         'irodoriSpeakerStrength': !exists(json, 'irodori_speaker_strength') ? undefined : json['irodori_speaker_strength'],
@@ -243,10 +258,15 @@ export function AudioQueryToJSON(value?: AudioQuery | null): any {
         'irodori_english_spacing': value.irodoriEnglishSpacing,
         'irodori_seconds': value.irodoriSeconds,
         'irodori_caption': value.irodoriCaption,
+        'irodori_voice_caption': value.irodoriVoiceCaption,
+        'irodori_style_caption': value.irodoriStyleCaption,
         'irodori_caption_strength': value.irodoriCaptionStrength,
         'irodori_cfg_text': value.irodoriCfgText,
         'irodori_cfg_caption': value.irodoriCfgCaption,
         'irodori_cfg_speaker': value.irodoriCfgSpeaker,
+        'irodori_cfg_voice': value.irodoriCfgVoice,
+        'irodori_cfg_style': value.irodoriCfgStyle,
+        'irodori_cfg_tag': value.irodoriCfgTag,
         'irodori_cfg_range': value.irodoriCfgRange,
         'irodori_reference_strength': value.irodoriReferenceStrength,
         'irodori_speaker_strength': value.irodoriSpeakerStrength,

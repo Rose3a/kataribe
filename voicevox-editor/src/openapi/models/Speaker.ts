@@ -67,6 +67,12 @@ export interface Speaker {
      * This optional extension is ignored by standard VOICEVOX engines.
      */
     irodoriFolder?: string;
+    /** Irodori speaker embedding generation ("v5" | "v4" | "voice" | null). */
+    irodoriSpeakerGeneration?: "v5" | "v4" | "voice" | null;
+    /** Compatibility against the active model ("exact" | "fallback" | "universal" | null). */
+    irodoriGenerationMatch?: "exact" | "fallback" | "universal" | null;
+    /** Speaker embedding token count (e.g. 64 or 16), or null for voice designs / no-speaker. */
+    irodoriSpeakerTokens?: number | null;
 }
 
 /**
@@ -98,6 +104,9 @@ export function SpeakerFromJSONTyped(json: any, ignoreDiscriminator: boolean): S
         'version': json['version'],
         'supportedFeatures': !exists(json, 'supported_features') ? undefined : SpeakerSupportedFeaturesFromJSON(json['supported_features']),
         'irodoriFolder': !exists(json, 'irodori_folder') ? undefined : json['irodori_folder'],
+        'irodoriSpeakerGeneration': !exists(json, 'irodori_speaker_generation') ? undefined : json['irodori_speaker_generation'],
+        'irodoriGenerationMatch': !exists(json, 'irodori_generation_match') ? undefined : json['irodori_generation_match'],
+        'irodoriSpeakerTokens': !exists(json, 'irodori_speaker_tokens') ? undefined : json['irodori_speaker_tokens'],
     };
 }
 
@@ -116,5 +125,8 @@ export function SpeakerToJSON(value?: Speaker | null): any {
         'version': value.version,
         'supported_features': SpeakerSupportedFeaturesToJSON(value.supportedFeatures),
         'irodori_folder': value.irodoriFolder,
+        'irodori_speaker_generation': value.irodoriSpeakerGeneration,
+        'irodori_generation_match': value.irodoriGenerationMatch,
+        'irodori_speaker_tokens': value.irodoriSpeakerTokens,
     };
 }
