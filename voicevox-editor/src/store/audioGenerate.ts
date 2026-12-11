@@ -12,8 +12,9 @@ import { convertAudioQueryFromEditorToEngine } from "./proxy";
 import { generateTempUniqueId } from "./utility";
 import {
   IRODORI_DEFAULT_CFG_CAPTION,
-  IRODORI_DEFAULT_CFG_SPEAKER,
-  IRODORI_DEFAULT_CFG_RANGE,
+  IRODORI_DEFAULT_CFG_VOICE,
+  IRODORI_DEFAULT_CFG_STYLE,
+  IRODORI_DEFAULT_CFG_TAG,
   IRODORI_DEFAULT_CFG_TEXT,
   IRODORI_DEFAULT_CAPTION_STRENGTH,
   IRODORI_DEFAULT_REFERENCE_STRENGTH,
@@ -28,12 +29,22 @@ import {
   IRODORI_DEFAULT_AUDIO_CACHE_MB,
   irodoriBlockwise,
   irodoriBlockwiseLookahead,
+  irodoriBlockwiseLookaheadSupported,
+  irodoriDefaultCfgRange,
+  irodoriDefaultCfgSpeaker,
   irodoriDefaultSteps,
+  irodoriV5,
 } from "@/domain/irodori";
 import type { AudioKey } from "@/type/preload";
 import { AudioQueryToJSON } from "@/openapi/models";
 import { irodoriRequest } from "@/helpers/irodoriEngine";
 import { pcm16ToWav, readIrodoriPcmStream } from "@/helpers/irodoriStream";
+import {
+  bumpLineAudioContextVersion,
+  clearAudioTakes,
+  lineAudioContextVersion,
+  randomIrodoriSeed,
+} from "./audioTakes";
 
 /**
  * 生成済み音声のキャッシュ。キーにセリフの文・話者・Irodori の設定が入っているので、
@@ -50,6 +61,8 @@ export function clearAudioCache() {
   audioCacheRevision++;
   audioBlobCache.clear();
   audioBlobCacheBytes = 0;
+  lastAudioIds.clear();
+  clearAudioTakes();
 }
 
 /** キャッシュの上限（MB）。0 なら持たない。 */
@@ -94,8 +107,37 @@ function putCachedAudio(id: string, blob: Blob) {
  */
 const lastAudioIds = new Map<AudioKey, string>();
 
-function rememberLineAudio(audioKey: AudioKey | undefined, id: string) {
-  if (audioKey != undefined) lastAudioIds.set(audioKey, id);
+export function rememberLineAudio(
+  audioKey: AudioKey | undefined,
+  id: string,
+  blob?: Blob,
+) {
+  if (blob != undefined && !audioBlobCache.has(id)) {
+    putCachedAudio(id, blob);
+  }
+  if (audioKey != undefined) {
+    const prev = lastAudioIds.get(audioKey);
+    lastAudioIds.set(audioKey, id);
+    if (prev !== id) {
+      bumpLineAudioContextVersion();
+    }
+  }
+}
+
+export function forgetLineAudio(audioKey: AudioKey) {
+  if (lastAudioIds.delete(audioKey)) {
+    bumpLineAudioContextVersion();
+  }
+}
+
+/** リアクティブに直前行の採用音声 ID を取得する（UI で続き生成のズレ検知に使う）。 */
+export function currentPreviousLineContextId(
+  state: AudioStoreState,
+  audioKey: AudioKey,
+): string | undefined {
+  // リアクティブ依存を登録する
+  void lineAudioContextVersion.value;
+  return previousLineContext(state, audioKey)?.id;
 }
 
 /**
@@ -139,7 +181,11 @@ export function nextLineText(
   state: AudioStoreState,
   audioKey: AudioKey | undefined,
 ): string | undefined {
-  if (!irodoriBlockwise.value || !irodoriBlockwiseLookahead.value)
+  if (
+    !irodoriBlockwise.value ||
+    !irodoriBlockwiseLookahead.value ||
+    !irodoriBlockwiseLookaheadSupported.value
+  )
     return undefined;
   if (audioKey == undefined) return undefined;
   const index = state.audioKeys.indexOf(audioKey);
@@ -168,20 +214,43 @@ type Instance = {
   invoke: IEngineConnectorFactoryActionsMapper;
 };
 
+/** 実際に合成へ渡す確定シード値を決める（ランダム指定時はここで 31-bit 正整数を確定する）。 */
+export function resolveEffectiveSeed(
+  audioItem: AudioItem,
+  seedOverride?: number,
+): number {
+  if (seedOverride != undefined && Number.isFinite(seedOverride)) {
+    return Math.trunc(seedOverride);
+  }
+  if (audioItem.irodori?.seed === null) {
+    return randomIrodoriSeed();
+  }
+  return audioItem.irodori?.seed ?? IRODORI_DEFAULT_SEED;
+}
+
+/** `seed` と未設定キーを取り除いた Irodori 設定。条件キーの比較に使う。 */
+function normalizeIrodoriWithoutSeed(
+  irodori: AudioItem["irodori"],
+): Record<string, unknown> | undefined {
+  if (irodori == undefined) return undefined;
+  const entries = Object.entries(irodori).filter(
+    ([key, value]) => key !== "seed" && value !== undefined,
+  );
+  if (entries.length === 0) return undefined;
+  return Object.fromEntries(entries);
+}
+
 /** `synthesis` に渡す引数（通常の生成とストリーミング再生で共有する）。 */
 function synthesisParams(
   state: AudioStoreState & SettingStoreState,
   audioItem: AudioItem,
   engineAudioQuery: ReturnType<typeof convertAudioQueryFromEditorToEngine>,
+  effectiveSeed: number,
   irodoriContextAudio?: { dataUrl: string },
   irodoriNextText?: string,
   irodoriPrevText?: string,
 ) {
   const speaker = audioItem.voice.styleId;
-  const effectiveSeed =
-    audioItem.irodori?.seed === null
-      ? null
-      : (audioItem.irodori?.seed ?? IRODORI_DEFAULT_SEED);
   return {
     audioQuery: {
       ...engineAudioQuery,
@@ -203,14 +272,29 @@ function synthesisParams(
         audioItem.irodori?.lengthCheck ?? IRODORI_DEFAULT_LENGTH_CHECK,
       irodoriSeconds: audioItem.irodori?.seconds ?? null,
       irodoriCaption: audioItem.irodori?.caption,
+      irodoriVoiceCaption: irodoriV5.value
+        ? audioItem.irodori?.voiceCaption
+        : undefined,
+      irodoriStyleCaption: irodoriV5.value
+        ? audioItem.irodori?.styleCaption
+        : undefined,
       irodoriCaptionStrength:
         audioItem.irodori?.captionStrength ?? IRODORI_DEFAULT_CAPTION_STRENGTH,
       irodoriCfgText: audioItem.irodori?.cfgText ?? IRODORI_DEFAULT_CFG_TEXT,
       irodoriCfgCaption:
         audioItem.irodori?.cfgCaption ?? IRODORI_DEFAULT_CFG_CAPTION,
       irodoriCfgSpeaker:
-        audioItem.irodori?.cfgSpeaker ?? IRODORI_DEFAULT_CFG_SPEAKER,
-      irodoriCfgRange: audioItem.irodori?.cfgRange ?? IRODORI_DEFAULT_CFG_RANGE,
+        audioItem.irodori?.cfgSpeaker ?? irodoriDefaultCfgSpeaker(),
+      irodoriCfgVoice: irodoriV5.value
+        ? (audioItem.irodori?.cfgVoice ?? IRODORI_DEFAULT_CFG_VOICE)
+        : undefined,
+      irodoriCfgStyle: irodoriV5.value
+        ? (audioItem.irodori?.cfgStyle ?? IRODORI_DEFAULT_CFG_STYLE)
+        : undefined,
+      irodoriCfgTag: irodoriV5.value
+        ? (audioItem.irodori?.cfgTag ?? IRODORI_DEFAULT_CFG_TAG)
+        : undefined,
+      irodoriCfgRange: audioItem.irodori?.cfgRange ?? irodoriDefaultCfgRange(),
       irodoriReferenceStrength:
         audioItem.irodori?.referenceStrength ??
         IRODORI_DEFAULT_REFERENCE_STRENGTH,
@@ -242,30 +326,45 @@ export async function fetchAudioFromAudioItem(
     audioItem,
     audioKey,
     context,
+    seedOverride,
+    rememberAsActive = true,
   }: {
     audioItem: AudioItem;
     audioKey?: AudioKey;
     context?: IrodoriLineContext;
+    seedOverride?: number;
+    rememberAsActive?: boolean;
   },
 ): Promise<FetchAudioResult> {
   const engineId = audioItem.voice.engineId;
   // モーフィングは前のセリフから続けて生成できない
   if (audioItem.morphingInfo != undefined) context = undefined;
   const nextText = nextLineText(state, audioKey);
+  const effectiveSeed = resolveEffectiveSeed(audioItem, seedOverride);
 
-  const [id, audioQuery] = await generateUniqueIdAndQuery(
+  const [id, audioQuery, conditionKey] = await generateUniqueIdAndQuery(
     state,
     audioItem,
+    effectiveSeed,
     context?.id,
     nextText,
   );
   if (audioQuery == undefined)
     throw new Error("audioQuery is not defined for audioItem");
 
+  const takeMeta = {
+    cacheId: id,
+    conditionKey,
+    seed: effectiveSeed,
+    contextId: context?.id,
+  };
+
   const cached = getCachedAudio(id);
   if (cached != undefined) {
-    rememberLineAudio(audioKey, id);
-    return { audioQuery, blob: cached };
+    if (rememberAsActive) {
+      rememberLineAudio(audioKey, id, cached);
+    }
+    return { audioQuery, blob: cached, takeMeta };
   }
 
   const speaker = audioItem.voice.styleId;
@@ -291,6 +390,7 @@ export async function fetchAudioFromAudioItem(
         state,
         audioItem,
         engineAudioQuery,
+        effectiveSeed,
         await contextAudio(context),
         nextText,
         context?.text,
@@ -298,8 +398,10 @@ export async function fetchAudioFromAudioItem(
     );
   }
   putCachedAudio(id, blob);
-  rememberLineAudio(audioKey, id);
-  return { audioQuery, blob };
+  if (rememberAsActive) {
+    rememberLineAudio(audioKey, id, blob);
+  }
+  return { audioQuery, blob, takeMeta };
 }
 
 /**
@@ -327,22 +429,42 @@ export async function streamAudioFromAudioItem(
     signal: AbortSignal;
     onPcm: (samples: Int16Array, sampleRate: number) => void | Promise<void>;
   },
-): Promise<{ blob: Blob; streamed: boolean } | undefined> {
+): Promise<
+  | {
+      blob: Blob;
+      streamed: boolean;
+      takeMeta: {
+        cacheId: string;
+        conditionKey: string;
+        seed: number;
+        contextId?: string;
+      };
+    }
+  | undefined
+> {
   const engineId = audioItem.voice.engineId;
   if (audioItem.morphingInfo != undefined) return undefined;
   const nextText = nextLineText(state, audioKey);
-  const [id, audioQuery] = await generateUniqueIdAndQuery(
+  const effectiveSeed = resolveEffectiveSeed(audioItem);
+  const [id, audioQuery, conditionKey] = await generateUniqueIdAndQuery(
     state,
     audioItem,
+    effectiveSeed,
     context?.id,
     nextText,
   );
   if (audioQuery == undefined)
     throw new Error("audioQuery is not defined for audioItem");
+  const takeMeta = {
+    cacheId: id,
+    conditionKey,
+    seed: effectiveSeed,
+    contextId: context?.id,
+  };
   const cached = getCachedAudio(id);
   if (cached != undefined) {
-    rememberLineAudio(audioKey, id);
-    return { blob: cached, streamed: false };
+    rememberLineAudio(audioKey, id, cached);
+    return { blob: cached, streamed: false, takeMeta };
   }
 
   const params = synthesisParams(
@@ -352,6 +474,7 @@ export async function streamAudioFromAudioItem(
       audioQuery,
       state.engineManifests[engineId].defaultSamplingRate,
     ),
+    effectiveSeed,
     await contextAudio(context),
     nextText,
     context?.text,
@@ -385,9 +508,9 @@ export async function streamAudioFromAudioItem(
   const blob = pcm16ToWav(parts, sampleRate);
   if (revision === audioCacheRevision) {
     putCachedAudio(id, blob);
-    rememberLineAudio(audioKey, id);
+    rememberLineAudio(audioKey, id, blob);
   }
-  return { blob, streamed: true };
+  return { blob, streamed: true, takeMeta };
 }
 
 /**
@@ -398,7 +521,12 @@ export async function lineSynthesisRequest(
   state: AudioStoreState & SettingStoreState,
   audioItem: AudioItem,
 ): Promise<{ speaker: number; query: unknown }> {
-  const [, audioQuery] = await generateUniqueIdAndQuery(state, audioItem);
+  const effectiveSeed = resolveEffectiveSeed(audioItem);
+  const [, audioQuery] = await generateUniqueIdAndQuery(
+    state,
+    audioItem,
+    effectiveSeed,
+  );
   if (audioQuery == undefined)
     throw new Error("先にこのセリフを生成してください");
   const params = synthesisParams(
@@ -408,6 +536,7 @@ export async function lineSynthesisRequest(
       audioQuery,
       state.engineManifests[audioItem.voice.engineId].defaultSamplingRate,
     ),
+    effectiveSeed,
   );
   return {
     speaker: params.speaker,
@@ -469,11 +598,12 @@ export async function generateLabFromAudioQuery(
 async function generateUniqueIdAndQuery(
   state: SettingStoreState,
   audioItem: AudioItem,
+  effectiveSeed: number,
   /** 前のセリフから続けて生成するときの、直前のセリフの音声のキャッシュキー。 */
   contextId?: string,
   /** 次のセリフも読んで生成するときの、次のセリフの文。 */
   nextText?: string,
-): Promise<[string, EditorAudioQuery | undefined]> {
+): Promise<[string, EditorAudioQuery | undefined, string]> {
   audioItem = JSON.parse(JSON.stringify(audioItem)) as AudioItem;
   const audioQuery = audioItem.query;
   if (audioQuery != undefined) {
@@ -482,26 +612,23 @@ async function generateUniqueIdAndQuery(
     audioQuery.outputStereo = state.savingSetting.outputStereo;
   }
 
-  const effectiveSeed =
-    audioItem.irodori?.seed === null
-      ? null
-      : (audioItem.irodori?.seed ?? IRODORI_DEFAULT_SEED);
-  const cacheNonce = effectiveSeed === null ? crypto.randomUUID() : undefined;
-  const id = await generateTempUniqueId([
+  const irodoriWithoutSeed = normalizeIrodoriWithoutSeed(audioItem.irodori);
+  const conditionParts = [
     audioCacheRevision,
     audioItem.text,
     audioQuery,
     audioItem.voice,
     audioItem.morphingInfo,
-    audioItem.irodori,
-    cacheNonce,
+    irodoriWithoutSeed,
     state.experimentalSetting.enableInterrogativeUpspeak, // このフラグが違うと、同じAudioQueryで違う音声が生成されるので追加
     // 続けて生成したセリフは、前のセリフの音声が変われば別の音声になる
     ...(contextId != undefined ? [contextId] : []),
     // 次のセリフも読んで生成したセリフは、次のセリフの文が変われば別の音声になる
     ...(nextText != undefined ? [{ nextText }] : []),
-  ]);
-  return [id, audioQuery];
+  ];
+  const conditionKey = await generateTempUniqueId(conditionParts);
+  const id = await generateTempUniqueId([...conditionParts, { effectiveSeed }]);
+  return [id, audioQuery, conditionKey];
 }
 
 export function isMorphable(

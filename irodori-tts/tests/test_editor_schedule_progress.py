@@ -47,6 +47,9 @@ AUDIO_ITEM_SCHEMA = (
 AUDIO_GENERATE = (
     PROJECT_ROOT / "voicevox-editor" / "src" / "store" / "audioGenerate.ts"
 ).read_text(encoding="utf-8")
+AUDIO_TAKES = (
+    PROJECT_ROOT / "voicevox-editor" / "src" / "store" / "audioTakes.ts"
+).read_text(encoding="utf-8")
 IRODORI_CONSTANTS = (
     PROJECT_ROOT / "voicevox-editor" / "src" / "domain" / "irodori.ts"
 ).read_text(encoding="utf-8")
@@ -148,7 +151,7 @@ class EditorScheduleProgressTests(unittest.TestCase):
         )
         self.assertRegex(
             EDITOR_ENGINE,
-            r"settings\s*=[\s\S]*?sway_coeff\s*(?:=|:)\s*-1\.0",
+            r"(?:settings|SETTINGS)\s*=[\s\S]*?sway_coeff\s*(?:=|:)\s*-1\.0",
             "editor defaults must use sway_coeff=-1.0",
         )
         self.assertRegex(EDITOR_ENGINE, r"seed\s*=\s*4763674")
@@ -177,7 +180,7 @@ class EditorScheduleProgressTests(unittest.TestCase):
             r"progress\s*=\s*(?:\{[^}]*|dict\([^)]*)\bactive\b",
             "editor must maintain active, percent, and stage progress fields",
         )
-        progress_start = EDITOR_ENGINE.index("progress")
+        progress_start = EDITOR_ENGINE.index("self.progress = ")
         progress_declaration = EDITOR_ENGINE[progress_start : progress_start + 400]
         self.assertIn("percent", progress_declaration)
         self.assertIn("stage", progress_declaration)
@@ -279,15 +282,20 @@ class EditorScheduleProgressTests(unittest.TestCase):
         synthesis = AUDIO_GENERATE[AUDIO_GENERATE.index("function synthesisParams(") :]
         self.assertRegex(synthesis, r"irodori_seed\s*:\s*effectiveSeed")
         self.assertIn("IRODORI_DEFAULT_SEED = 4763674", IRODORI_CONSTANTS)
+        # 空のシードは合成ごとに乱数のシードにする（リテイクと同じ randomIrodoriSeed）
         self.assertRegex(
             AUDIO_GENERATE,
-            r"(?:irodori_seed|seed)[\s\S]{0,220}(?:Math\.random|crypto\.randomUUID|randomUUID)",
-            "blank per-line seeds must receive a random cache nonce",
+            r"irodori\?\.seed === null\)\s*\{\s*return randomIrodoriSeed\(\)",
+            "blank per-line seeds must receive a random seed",
+        )
+        self.assertRegex(
+            AUDIO_TAKES,
+            r"function randomIrodoriSeed\(\)[\s\S]{0,200}(?:getRandomValues|Math\.random)",
         )
         self.assertRegex(
             AUDIO_GENERATE,
-            r"(?:cacheNonce|CacheNonce|nonce|Nonce)[\s\S]{0,220}(?:generateTempUniqueId|cache|Cache)|(?:cache|Cache)[\s\S]{0,220}(?:cacheNonce|CacheNonce|nonce|Nonce)",
-            "the random value must participate in the synthesis cache key",
+            r"generateTempUniqueId\(\[[^\]]*\{\s*effectiveSeed\s*\}\s*\]\)",
+            "the effective seed must participate in the synthesis cache key",
         )
 
     def test_audio_info_passes_active_key_and_exposes_reference_controls(self):

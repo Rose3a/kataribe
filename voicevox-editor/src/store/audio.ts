@@ -31,17 +31,31 @@ import { createPartialStore } from "./vuex";
 import { determineNextPresetKey } from "./preset";
 import {
   fetchAudioFromAudioItem,
+  forgetLineAudio,
   generateLabFromAudioQuery,
   handlePossiblyNotMorphableError,
   isMorphable,
   previousLineContext,
+  rememberLineAudio,
+  resolveEffectiveSeed,
   streamAudioFromAudioItem,
 } from "./audioGenerate";
 import {
-  IRODORI_DEFAULT_CFG_CAPTION,
-  IRODORI_DEFAULT_CFG_SPEAKER,
-  IRODORI_DEFAULT_CFG_TEXT,
+  audioTakeGroups,
+  pickNextRetakeSeed,
+  playingTakeState,
+  readWavDurationSec,
+  recordPrimaryTake,
+  recordRetake,
+  removeAudioTakes,
+  selectTake,
+  setGeneratingRetakes,
+  type AudioTake,
+} from "./audioTakes";
+import {
+  clampAutoRetakeCount,
   IRODORI_DEFAULT_SEED,
+  IRODORI_MAX_AUTO_RETAKE_COUNT,
   irodoriStreamPlayback,
 } from "@/domain/irodori";
 import { createEngineUrl } from "@/domain/url";
@@ -257,6 +271,60 @@ export function applyAudioPresetToAudioItem(
   newAudioItem.morphingInfo = morphingInfo ? { ...morphingInfo } : undefined;
 
   return newAudioItem;
+}
+
+// バックグラウンド自動リテイクの世代カウンタ。
+// メイン再生・連続再生・書き出しが始まると世代を進めて進行中の裏リテイクを即中断する。
+let backgroundRetakeGeneration = 0;
+
+function cancelBackgroundRetakes() {
+  backgroundRetakeGeneration++;
+}
+
+function recordPrimaryAudioTake(
+  audioKey: AudioKey,
+  blob: Blob,
+  takeMeta: NonNullable<FetchAudioResult["takeMeta"]>,
+) {
+  const take: AudioTake = {
+    id: takeMeta.cacheId,
+    seed: takeMeta.seed,
+    blob,
+    cacheId: takeMeta.cacheId,
+    contextId: takeMeta.contextId,
+  };
+  recordPrimaryTake(audioKey, takeMeta.conditionKey, take);
+  void readWavDurationSec(blob).then((durationSec) => {
+    if (durationSec != undefined) {
+      take.durationSec = durationSec;
+    }
+  });
+}
+
+function scheduleBackgroundRetakes(
+  audioKeys: AudioKey[],
+  runOneLine: (
+    audioKey: AudioKey,
+    isCanceled: () => boolean,
+  ) => Promise<void>,
+) {
+  const uniqueKeys = [...new Set(audioKeys)];
+  if (uniqueKeys.length === 0) return;
+  const generation = ++backgroundRetakeGeneration;
+  const isCanceled = () => generation !== backgroundRetakeGeneration;
+  void (async () => {
+    for (const audioKey of uniqueKeys) {
+      if (isCanceled()) break;
+      try {
+        await runOneLine(audioKey, isCanceled);
+      } catch (e) {
+        window.backend.logError(
+          e,
+          `Failed to generate background retake for ${audioKey}.`,
+        );
+      }
+    }
+  })();
 }
 
 export const audioStoreState: AudioStoreState = {
@@ -476,6 +544,9 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
               speakerUuid: SpeakerId(baseSpeaker.speakerUuid),
               speakerName: baseSpeaker.name,
               irodoriFolder: baseSpeaker.irodoriFolder,
+              irodoriSpeakerGeneration: baseSpeaker.irodoriSpeakerGeneration,
+              irodoriGenerationMatch: baseSpeaker.irodoriGenerationMatch,
+              irodoriSpeakerTokens: baseSpeaker.irodoriSpeakerTokens,
               styles: await stylesPromise,
               policy: baseCharacterInfo.policy,
             },
@@ -678,12 +749,18 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
       }
       return (
         flattenCharacterInfos
-          // ユーザーが並び替えた順番に並び替え
-          .sort(
-            (a, b) =>
-              state.userCharacterOrder.indexOf(a.metas.speakerUuid) -
-              state.userCharacterOrder.indexOf(b.metas.speakerUuid),
-          )
+          // ユーザーが並び替えた順番に並び替え（未登録の新話者は末尾に並べる）
+          .sort((a, b) => {
+            const indexA = state.userCharacterOrder.indexOf(
+              a.metas.speakerUuid,
+            );
+            const indexB = state.userCharacterOrder.indexOf(
+              b.metas.speakerUuid,
+            );
+            const orderA = indexA === -1 ? Number.MAX_SAFE_INTEGER : indexA;
+            const orderB = indexB === -1 ? Number.MAX_SAFE_INTEGER : indexB;
+            return orderA - orderB;
+          })
       );
     },
   },
@@ -806,18 +883,31 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
 
       const text = payload.text ?? "";
 
-      const defaultSpeakerId = userOrderedCharacterInfos[0].metas.speakerUuid;
-      const defaultStyleId = state.defaultStyleIds.find(
-        (styleId) => styleId.speakerUuid === defaultSpeakerId,
-      );
-      if (defaultStyleId == undefined)
-        throw new Error("defaultStyleId == undefined");
-
-      const voice = payload.voice ?? {
-        engineId: defaultStyleId.engineId,
-        speakerId: defaultStyleId.speakerUuid,
-        styleId: defaultStyleId.defaultStyleId,
-      };
+      let voice = payload.voice;
+      if (voice == undefined) {
+        const defaultCharacter = userOrderedCharacterInfos[0];
+        const defaultSpeakerId = defaultCharacter.metas.speakerUuid;
+        const defaultStyleId = state.defaultStyleIds.find(
+          (styleId) => styleId.speakerUuid === defaultSpeakerId,
+        );
+        if (defaultStyleId != undefined) {
+          voice = {
+            engineId: defaultStyleId.engineId,
+            speakerId: defaultStyleId.speakerUuid,
+            styleId: defaultStyleId.defaultStyleId,
+          };
+        } else {
+          const fallbackStyle = defaultCharacter.metas.styles[0];
+          if (fallbackStyle == undefined) {
+            throw new Error("defaultStyleId == undefined");
+          }
+          voice = {
+            engineId: fallbackStyle.engineId,
+            speakerId: defaultSpeakerId,
+            styleId: fallbackStyle.styleId,
+          };
+        }
+      }
 
       const baseAudioItem = payload.baseAudioItem;
 
@@ -841,9 +931,6 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
         voice,
         irodori: {
           seed: IRODORI_DEFAULT_SEED,
-          cfgText: IRODORI_DEFAULT_CFG_TEXT,
-          cfgCaption: IRODORI_DEFAULT_CFG_CAPTION,
-          cfgSpeaker: IRODORI_DEFAULT_CFG_SPEAKER,
         },
       };
       if (query != undefined) {
@@ -973,6 +1060,8 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
       state.audioKeys.splice(state.audioKeys.indexOf(audioKey), 1);
       delete state.audioItems[audioKey];
       delete state.audioStates[audioKey];
+      removeAudioTakes(audioKey);
+      forgetLineAudio(audioKey);
     },
   },
 
@@ -992,6 +1081,9 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
 
   SET_AUDIO_TEXT: {
     mutation(state, { audioKey, text }: { audioKey: AudioKey; text: string }) {
+      if (state.audioItems[audioKey].text !== text) {
+        removeAudioTakes(audioKey);
+      }
       state.audioItems[audioKey].text = text;
     },
   },
@@ -1182,6 +1274,14 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
 
   SET_AUDIO_VOICE: {
     mutation(state, { audioKey, voice }: { audioKey: AudioKey; voice: Voice }) {
+      const prev = state.audioItems[audioKey].voice;
+      if (
+        prev.engineId !== voice.engineId ||
+        prev.speakerId !== voice.speakerId ||
+        prev.styleId !== voice.styleId
+      ) {
+        removeAudioTakes(audioKey);
+      }
       state.audioItems[audioKey].voice = voice;
     },
   },
@@ -1499,6 +1599,13 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
         context: previousLineContext(state, audioKey),
         ...options,
       });
+      if (
+        result.takeMeta != undefined &&
+        audioItem.morphingInfo == undefined &&
+        audioItem.text.trim() !== ""
+      ) {
+        recordPrimaryAudioTake(audioKey, result.blob, result.takeMeta);
+      }
       // 文字ごとの発話時刻（再生中のセリフを文字ごとに表示する・ASR の口パクで使う）を、
       // 音声ができた時点で先に取りに行く。結果は音声ごとにキャッシュされ、再生時はそれを待つだけになる
       if (state.showPlaybackTextFollow || state.lipSyncTimeline === "asr") {
@@ -1519,6 +1626,8 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
           audioKey?: AudioKey;
           context?: IrodoriLineContext;
           cacheOnly?: boolean;
+          seedOverride?: number;
+          rememberAsActive?: boolean;
         },
       ) => {
         const instance = await actions.INSTANTIATE_ENGINE_CONNECTOR({
@@ -1527,6 +1636,187 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
         return fetchAudioFromAudioItem(state, instance, options);
       },
     ),
+  },
+
+  /**
+   * 既存セリフに対して別シードのテイクを UI ロックなしで裏生成する。
+   * 採用テイク（selectedTakeId / lastAudioIds）は変更しない。
+   */
+  GENERATE_AUDIO_RETAKE: {
+    async action(
+      { actions, state },
+      {
+        audioKey,
+        targetCount,
+        appendOne = false,
+      }: {
+        audioKey: AudioKey;
+        targetCount?: number;
+        appendOne?: boolean;
+      },
+    ): Promise<boolean> {
+      const generationAtStart = appendOne
+        ? ++backgroundRetakeGeneration
+        : backgroundRetakeGeneration;
+      const isCanceled = () =>
+        generationAtStart !== backgroundRetakeGeneration ||
+        state.nowPlayingContinuously;
+
+      const initialItem = state.audioItems[audioKey];
+      const group = audioTakeGroups[audioKey];
+      if (
+        initialItem == undefined ||
+        group == undefined ||
+        initialItem.morphingInfo != undefined ||
+        initialItem.text.trim() === ""
+      ) {
+        return false;
+      }
+
+      const desiredCount = appendOne
+        ? Math.min(IRODORI_MAX_AUTO_RETAKE_COUNT, group.takes.length + 1)
+        : Math.min(
+            IRODORI_MAX_AUTO_RETAKE_COUNT,
+            clampAutoRetakeCount(targetCount ?? state.irodoriAutoRetakeCount),
+          );
+      if (group.takes.length >= desiredCount) {
+        return false;
+      }
+
+      // 直前行コンテキストがグループ作成時から変わっていれば古い条件に混ぜず中断する
+      const currentContext = previousLineContext(state, audioKey);
+      if (group.contextId !== currentContext?.id) {
+        return false;
+      }
+
+      const expectedConditionKey = group.conditionKey;
+      const baseSeed =
+        group.takes[0]?.seed ?? resolveEffectiveSeed(initialItem);
+
+      setGeneratingRetakes(audioKey, true, desiredCount);
+      let addedAny = false;
+      try {
+        while (!isCanceled()) {
+          const liveGroup = audioTakeGroups[audioKey];
+          const liveItem = state.audioItems[audioKey];
+          if (
+            liveGroup == undefined ||
+            liveItem == undefined ||
+            liveGroup.conditionKey !== expectedConditionKey ||
+            liveGroup.takes.length >= desiredCount
+          ) {
+            break;
+          }
+          const liveContext = previousLineContext(state, audioKey);
+          if (liveGroup.contextId !== liveContext?.id) {
+            break;
+          }
+
+          const existingSeeds = new Set(liveGroup.takes.map((t) => t.seed));
+          const nextSeed = pickNextRetakeSeed(baseSeed, existingSeeds);
+          const clonedItem: AudioItem = cloneWithUnwrapProxy(liveItem);
+          const instance = await actions.INSTANTIATE_ENGINE_CONNECTOR({
+            engineId: clonedItem.voice.engineId,
+          });
+          if (isCanceled()) break;
+
+          const result = await fetchAudioFromAudioItem(state, instance, {
+            audioItem: clonedItem,
+            audioKey,
+            context: liveContext,
+            seedOverride: nextSeed,
+            rememberAsActive: false,
+          });
+          if (isCanceled()) break;
+
+          if (result.takeMeta != undefined) {
+            const take: AudioTake = {
+              id: result.takeMeta.cacheId,
+              seed: result.takeMeta.seed,
+              blob: result.blob,
+              cacheId: result.takeMeta.cacheId,
+              contextId: result.takeMeta.contextId,
+            };
+            const inserted = recordRetake(
+              audioKey,
+              result.takeMeta.conditionKey,
+              take,
+            );
+            if (inserted) {
+              addedAny = true;
+              void readWavDurationSec(result.blob).then((durationSec) => {
+                if (durationSec != undefined) {
+                  take.durationSec = durationSec;
+                }
+              });
+            } else {
+              break;
+            }
+          } else {
+            break;
+          }
+        }
+      } finally {
+        setGeneratingRetakes(audioKey, false);
+      }
+      return addedAny;
+    },
+  },
+
+  /** 指定テイクを試聴再生する（UI ロックなし・採用テイクや続き生成ベースは変えない）。 */
+  PLAY_AUDIO_TAKE: {
+    async action(
+      { mutations, actions },
+      { audioKey, takeId }: { audioKey: AudioKey; takeId: string },
+    ): Promise<boolean> {
+      const group = audioTakeGroups[audioKey];
+      const take = group?.takes.find((t) => t.id === takeId);
+      if (take == undefined) return false;
+
+      // 同じテイクを試聴中ならクリックで停止トグル
+      if (
+        playingTakeState.value?.audioKey === audioKey &&
+        playingTakeState.value.takeId === takeId
+      ) {
+        await actions.STOP_AUDIO();
+        playingTakeState.value = undefined;
+        return false;
+      }
+
+      await actions.STOP_AUDIO();
+      playingTakeState.value = { audioKey, takeId };
+      mutations.SET_AUDIO_SOURCE({ audioBlob: take.blob });
+      try {
+        return await actions.PLAY_AUDIO_PLAYER({ audioKey });
+      } finally {
+        if (
+          playingTakeState.value?.audioKey === audioKey &&
+          playingTakeState.value.takeId === takeId
+        ) {
+          playingTakeState.value = undefined;
+        }
+      }
+    },
+  },
+
+  /** 指定テイクをその行の採用テイク（★）に切り替え、続き生成のベースと保存シードを揃える。 */
+  SELECT_AUDIO_TAKE: {
+    async action(
+      { state, mutations },
+      { audioKey, takeId }: { audioKey: AudioKey; takeId: string },
+    ): Promise<void> {
+      const take = selectTake(audioKey, takeId);
+      const audioItem = state.audioItems[audioKey];
+      if (take == undefined || audioItem == undefined) return;
+      rememberLineAudio(audioKey, take.cacheId, take.blob);
+      mutations.SET_IRODORI_SETTINGS({
+        audioKey,
+        irodori: {
+          ...(audioItem.irodori ?? {}),
+          seed: take.seed,
+        },
+      });
+    },
   },
 
   CONNECT_AUDIO: {
@@ -1566,6 +1856,7 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
           filePath?: string;
         },
       ): Promise<SaveResultObject> => {
+        cancelBackgroundRetakes();
         const defaultAudioFileName = getters.DEFAULT_AUDIO_FILE_NAME(audioKey);
         if (state.savingSetting.fixedExportEnabled) {
           filePath = path.join(
@@ -1672,6 +1963,7 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
           callback?: (finishedCount: number) => void;
         },
       ) => {
+        cancelBackgroundRetakes();
         if (state.savingSetting.fixedExportEnabled) {
           dirPath = state.savingSetting.fixedExportDir;
         } else {
@@ -1715,6 +2007,7 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
           callback?: (finishedCount: number, totalCount: number) => void;
         },
       ): Promise<SaveResultObject> => {
+        cancelBackgroundRetakes();
         const defaultFileName = `${getters.DEFAULT_PROJECT_FILE_BASE_NAME}.wav`;
 
         if (state.savingSetting.fixedExportEnabled) {
@@ -1933,7 +2226,11 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
 
   PLAY_AUDIO: {
     action: createUILockAction(
-      async ({ mutations, actions }, { audioKey }: { audioKey: AudioKey }) => {
+      async (
+        { state, mutations, actions },
+        { audioKey }: { audioKey: AudioKey },
+      ) => {
+        cancelBackgroundRetakes();
         await actions.STOP_AUDIO();
 
         // ストリーミング再生（設定でオン）: 生成の完了を待たずに鳴らし始める。
@@ -1962,6 +2259,18 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
         }
 
         const { blob } = fetchAudioResult;
+        // メイン音声の再生中に裏で自動リテイク（T2〜Tn）を生成しておく
+        const autoRetakeCount = clampAutoRetakeCount(
+          state.irodoriAutoRetakeCount,
+        );
+        if (autoRetakeCount >= 2) {
+          scheduleBackgroundRetakes([audioKey], async (key) => {
+            await actions.GENERATE_AUDIO_RETAKE({
+              audioKey: key,
+              targetCount: autoRetakeCount,
+            });
+          });
+        }
         return actions.PLAY_AUDIO_BLOB({
           audioBlob: blob,
           audioKey,
@@ -2018,6 +2327,24 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
         }).then(
           (value) => {
             if (value?.streamed) player.finish();
+            if (
+              value != undefined &&
+              !abort.signal.aborted &&
+              audioItem.text.trim() !== ""
+            ) {
+              recordPrimaryAudioTake(audioKey, value.blob, value.takeMeta);
+              const autoRetakeCount = clampAutoRetakeCount(
+                state.irodoriAutoRetakeCount,
+              );
+              if (autoRetakeCount >= 2) {
+                scheduleBackgroundRetakes([audioKey], async (key) => {
+                  await actions.GENERATE_AUDIO_RETAKE({
+                    audioKey: key,
+                    targetCount: autoRetakeCount,
+                  });
+                });
+              }
+            }
             return value;
           },
           (error: unknown) => {
@@ -2110,6 +2437,7 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
   PLAY_CONTINUOUSLY_AUDIO: {
     action: createUILockAction(
       async ({ state, getters, mutations, actions }) => {
+        cancelBackgroundRetakes();
         const currentAudioKey = state._activeAudioKey;
         const currentAudioPlayStartPoint = getters.AUDIO_PLAY_START_POINT;
 
@@ -2122,6 +2450,7 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
           state.audioKeys.slice(index),
           state.audioItems,
         );
+        const generatedAudioKeys: AudioKey[] = [];
         // 行どうしを WebAudio の時刻予約で隙間なくつなぐ（audio 要素の鳴らし直しだと
         // 切り替えごとに約 60ms 途切れる）。表示の切り替えは実際に鳴り始めたときに行う。
         const output = new GaplessPlayer(state.savingSetting.audioOutputDevice);
@@ -2157,7 +2486,10 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
         };
         const player = new ContinuousPlayer(generationQueue, {
           generateAudio: ({ audioKey }) =>
-            actions.FETCH_AUDIO({ audioKey }).then((result) => result.blob),
+            actions.FETCH_AUDIO({ audioKey }).then((result) => {
+              generatedAudioKeys.push(audioKey);
+              return result.blob;
+            }),
           playAudioBlob: async ({ audioBlob, audioKey }) => {
             // 途中のアクセント句からの再生は、最初の行だけ
             let offset = 0;
@@ -2227,6 +2559,19 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
           startPoint: currentAudioPlayStartPoint,
         });
         mutations.SET_NOW_PLAYING_CONTINUOUSLY({ nowPlaying: false });
+
+        // 連続再生が終わったあと、生成済みの行に対して設定回数ぶんの自動リテイクを裏で順番に生成する
+        const autoRetakeCount = clampAutoRetakeCount(
+          state.irodoriAutoRetakeCount,
+        );
+        if (autoRetakeCount >= 2 && generatedAudioKeys.length > 0) {
+          scheduleBackgroundRetakes(generatedAudioKeys, async (key) => {
+            await actions.GENERATE_AUDIO_RETAKE({
+              audioKey: key,
+              targetCount: autoRetakeCount,
+            });
+          });
+        }
       },
     ),
   },

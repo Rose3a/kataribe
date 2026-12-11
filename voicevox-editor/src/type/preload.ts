@@ -274,6 +274,12 @@ export type MetasJson = {
   speakerUuid: SpeakerId;
   /** Irodori-specific path below the configured speakers directory. */
   irodoriFolder?: string;
+  /** Irodori speaker embedding generation ("v5" | "v4" | "voice" | null). */
+  irodoriSpeakerGeneration?: "v5" | "v4" | "voice" | null;
+  /** Compatibility against the active model ("exact" | "fallback" | "universal" | null). */
+  irodoriGenerationMatch?: "exact" | "fallback" | "universal" | null;
+  /** Speaker embedding token count (e.g. 64 or 16), or null for voice designs / no-speaker. */
+  irodoriSpeakerTokens?: number | null;
   styles: Pick<StyleInfo, "styleName" | "styleId">[];
 };
 
@@ -285,6 +291,12 @@ export type CharacterInfo = {
     speakerName: string;
     /** Irodori-specific path below the configured speakers directory. */
     irodoriFolder?: string;
+    /** Irodori speaker embedding generation ("v5" | "v4" | "voice" | null). */
+    irodoriSpeakerGeneration?: "v5" | "v4" | "voice" | null;
+    /** Compatibility against the active model ("exact" | "fallback" | "universal" | null). */
+    irodoriGenerationMatch?: "exact" | "fallback" | "universal" | null;
+    /** Speaker embedding token count (e.g. 64 or 16), or null for voice designs / no-speaker. */
+    irodoriSpeakerTokens?: number | null;
     styles: StyleInfo[];
     policy: string;
   };
@@ -547,6 +559,8 @@ export const rootMiscSettingSchema = z.object({
   irodoriEthicsNoticeVersion: z.string().default(""),
   // 話者IDごとに、確認済みの利用条件本文を識別する値
   reviewedIrodoriSpeakerPolicies: z.record(z.string(), z.string()).default({}),
+  // セリフ生成後に裏で別シードのテイクを自動生成する合計テイク数（1 でオフ、既定 2、最大 5）
+  irodoriAutoRetakeCount: z.number().int().min(1).max(5).default(2),
 });
 export type RootMiscSettingType = z.infer<typeof rootMiscSettingSchema>;
 

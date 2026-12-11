@@ -85,6 +85,7 @@ export const settingStoreState: SettingStoreState = {
   lipSyncTimeline: "mora",
   irodoriEthicsNoticeVersion: "",
   reviewedIrodoriSpeakerPolicies: {},
+  irodoriAutoRetakeCount: 2,
 };
 
 export const settingStore = createPartialStore<SettingStoreTypes>({
@@ -174,6 +175,7 @@ export const settingStore = createPartialStore<SettingStoreTypes>({
         "lipSyncTimeline",
         "irodoriEthicsNoticeVersion",
         "reviewedIrodoriSpeakerPolicies",
+        "irodoriAutoRetakeCount",
       ] as const;
 
       // rootMiscSettingKeysに値を足し忘れていたときに型エラーを出す検出用コード

@@ -91,6 +91,12 @@
               <!-- Irodori runtime card -->
               <div class="setting-card">
                 <h5 class="headline">kataribe の動作設定</h5>
+                <ButtonToggleCell
+                  v-model="irodoriAutoRetakeCountComputed"
+                  title="自動リテイク回数"
+                  description="セリフを生成したあと、シードをずらした別テイクを裏で自動生成してセリフの下に並べます。1 でオフ、最大 5 テイクまで（既定 2）。連続再生中は次の行の先読みを優先し、再生後に順番に生成します。"
+                  :options="irodoriAutoRetakeCountOptions"
+                />
                 <IrodoriGlobalSettings
                   v-for="engineId in store.state.engineIds"
                   :key="engineId"
@@ -569,7 +575,10 @@ import {
   switchToPython,
   switchToRust,
 } from "@/components/Dialog/EngineFlow/flows";
-import { irodoriBackendInfo } from "@/domain/irodori";
+import {
+  clampAutoRetakeCount,
+  irodoriBackendInfo,
+} from "@/domain/irodori";
 import { useRootMiscSetting } from "@/composables/useRootMiscSetting";
 import { isElectron, isProduction } from "@/helpers/platform";
 import { ExhaustiveError } from "@/type/utility";
@@ -855,6 +864,23 @@ const [lipSyncTimeline, setLipSyncTimeline] = useRootMiscSetting(
   store,
   "lipSyncTimeline",
 );
+const [irodoriAutoRetakeCount, setIrodoriAutoRetakeCount] = useRootMiscSetting(
+  store,
+  "irodoriAutoRetakeCount",
+);
+const irodoriAutoRetakeCountOptions = [
+  { label: "1（オフ）", value: "1" },
+  { label: "2", value: "2" },
+  { label: "3", value: "3" },
+  { label: "4", value: "4" },
+  { label: "5", value: "5" },
+];
+const irodoriAutoRetakeCountComputed = computed({
+  get: () => String(clampAutoRetakeCount(irodoriAutoRetakeCount.value)),
+  set: (value: string) => {
+    setIrodoriAutoRetakeCount(clampAutoRetakeCount(Number(value)));
+  },
+});
 const timelineAvailable = computed(
   () => irodoriBackendInfo.value.features.timeline,
 );

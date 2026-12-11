@@ -55,73 +55,158 @@
         }
       "
     />
-    <!--
-      input.valueをスクリプトから変更した場合は@changeが発火しないため、
-      @blurと@keydown.prevent.enter.exactに分けている
-    -->
-    <QInput
-      ref="textField"
-      filled
-      dense
-      autogrow
-      type="textarea"
-      rows="1"
-      hideBottomSpace
-      class="full-width"
-      :class="{ 'km-following': followChars.length > 0 }"
-      color="primary"
-      :disable="uiLocked"
-      :error="audioTextBuffer.length >= 80"
-      :modelValue="audioTextBuffer"
-      :aria-label="`${textLineNumberIndex}行目`"
-      @update:modelValue="setAudioTextBuffer"
-      @focus="
-        clearInputSelection();
-        selectAndSetActiveAudioKey();
-      "
-      @blur="pushAudioTextIfNeeded()"
-      @paste="pasteOnAudioCell"
-      @keydown.prevent.enter.exact="pushAudioTextIfNeeded"
-    >
-      <template #error>
-        文章が長いと正常に動作しない可能性があります。
-        句読点の位置で文章を分割してください。
-      </template>
-      <template #after>
-        <span v-if="showDone" class="km-done q-mr-sm" aria-hidden="true">
-          <span class="km-done__circle"></span>
-          <i class="km-done__star"></i><i class="km-done__star"></i
-          ><i class="km-done__star"></i><i class="km-done__star"></i>
-          <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-        </span>
-        <div
-          v-if="showAudioLength && audioDuration != undefined"
-          class="q-mr-sm audio-length"
-        >
-          {{ audioDuration.toFixed(2) }}s
-        </div>
-        <QBtn
-          v-if="enableDeleteButton"
-          round
-          flat
-          icon="delete_outline"
-          size="0.8rem"
-          :disable="uiLocked"
-          :aria-label="`${textLineNumberIndex}行目を削除`"
-          @click="removeCell"
-        />
-      </template>
-      <ContextMenu
-        ref="contextMenu"
-        :header="contextMenuHeader"
-        :menudata="contextMenudata"
-        @beforeShow="
-          startContextMenuOperation();
-          readyForContextMenu();
+    <div class="audio-cell-body">
+      <!--
+        input.valueをスクリプトから変更した場合は@changeが発火しないため、
+        @blurと@keydown.prevent.enter.exactに分けている
+      -->
+      <QInput
+        ref="textField"
+        filled
+        dense
+        autogrow
+        type="textarea"
+        rows="1"
+        hideBottomSpace
+        class="full-width"
+        :class="{ 'km-following': followChars.length > 0 }"
+        color="primary"
+        :disable="uiLocked"
+        :error="audioTextBuffer.length >= (irodoriV5 ? 500 : 80)"
+        :modelValue="audioTextBuffer"
+        :aria-label="`${textLineNumberIndex}行目`"
+        @update:modelValue="setAudioTextBuffer"
+        @focus="
+          clearInputSelection();
+          selectAndSetActiveAudioKey();
         "
-        @beforeHide="endContextMenuOperation()"
-      />
-    </QInput>
+        @blur="pushAudioTextIfNeeded()"
+        @paste="pasteOnAudioCell"
+        @keydown.prevent.enter.exact="pushAudioTextIfNeeded"
+      >
+        <template #error>
+          文章が長いと正常に動作しない可能性があります。
+          句読点の位置で文章を分割してください。
+        </template>
+        <template #after>
+          <span v-if="showDone" class="km-done q-mr-sm" aria-hidden="true">
+            <span class="km-done__circle"></span>
+            <i class="km-done__star"></i><i class="km-done__star"></i
+            ><i class="km-done__star"></i><i class="km-done__star"></i>
+            <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
+          </span>
+          <div
+            v-if="showAudioLength && audioDuration != undefined"
+            class="q-mr-sm audio-length"
+          >
+            {{ audioDuration.toFixed(2) }}s
+          </div>
+          <QBtn
+            v-if="enableDeleteButton"
+            round
+            flat
+            icon="delete_outline"
+            size="0.8rem"
+            :disable="uiLocked"
+            :aria-label="`${textLineNumberIndex}行目を削除`"
+            @click="removeCell"
+          />
+        </template>
+        <ContextMenu
+          ref="contextMenu"
+          :header="contextMenuHeader"
+          :menudata="contextMenudata"
+          @beforeShow="
+            startContextMenuOperation();
+            readyForContextMenu();
+          "
+          @beforeHide="endContextMenuOperation()"
+        />
+      </QInput>
+      <!-- 自動リテイク・複数シードテイクバー（入力欄の直下に 1 行で収める） -->
+      <div
+        v-if="showTakeBar && takeGroup"
+        class="audio-take-bar"
+        data-testid="audio-take-bar"
+        @click.stop
+        @keydown.stop
+      >
+        <div
+          v-for="(take, idx) in takeGroup.takes"
+          :key="take.id"
+          class="audio-take-chip"
+          :class="{
+            'is-selected': take.id === takeGroup.selectedTakeId,
+            'is-playing': isTakePlaying(take.id),
+          }"
+          :data-testid="`audio-take-chip-${idx + 1}`"
+        >
+          <button
+            type="button"
+            class="audio-take-play"
+            :aria-label="`テイク ${idx + 1} を${isTakePlaying(take.id) ? '停止' : '試聴'}`"
+            :title="`テイク ${idx + 1}（シード ${take.seed}）を試聴（採用は変わりません）`"
+            @click="playTake(take.id)"
+          >
+            <QIcon
+              :name="isTakePlaying(take.id) ? 'stop' : 'play_arrow'"
+              size="14px"
+            />
+            <span class="audio-take-index">{{ idx + 1 }}</span>
+            <span v-if="take.durationSec != undefined" class="audio-take-sec">
+              {{ take.durationSec.toFixed(1) }}s
+            </span>
+          </button>
+          <button
+            type="button"
+            class="audio-take-adopt"
+            :class="{ 'is-selected': take.id === takeGroup.selectedTakeId }"
+            :aria-label="`テイク ${idx + 1} を採用`"
+            :aria-pressed="take.id === takeGroup.selectedTakeId"
+            :title="
+              take.id === takeGroup.selectedTakeId
+                ? `採用中（シード ${take.seed}・続き生成と書き出しに使用）`
+                : `テイク ${idx + 1}（シード ${take.seed}）を採用して続き生成・書き出しに使う`
+            "
+            @click="adoptTake(take.id)"
+          >
+            <QIcon
+              :name="take.id === takeGroup.selectedTakeId ? 'star' : 'star_border'"
+              size="13px"
+            />
+          </button>
+        </div>
+        <span
+          v-if="takeGroup.generatingRetakes"
+          class="audio-take-status"
+          aria-live="polite"
+        >
+          <span class="audio-take-spinner" aria-hidden="true" />
+          生成中 {{ takeGroup.takes.length }}/{{ takeGroup.targetCount }}
+        </span>
+        <button
+          v-else-if="canAppendTake"
+          type="button"
+          class="audio-take-add"
+          data-testid="audio-take-add"
+          :disabled="uiLocked"
+          aria-label="別シードのテイクを1つ追加生成"
+          :title="`別シードで追加生成（最大 ${IRODORI_MAX_AUTO_RETAKE_COUNT} テイク）`"
+          @click="appendTake"
+        >
+          <QIcon name="add" size="14px" />
+        </button>
+        <span
+          v-if="isTakeContextStale"
+          class="audio-take-stale"
+          data-testid="audio-take-stale"
+          title="前のセリフの採用テイクが変更されました。次にこの行を再生すると最新の前の行から作り直します。"
+        >
+          <QIcon name="sync" size="12px" />
+          前の行が変更
+        </span>
+      </div>
+    </div>
     <!-- 再生中のセリフを文字ごとに追う（入力欄の文字の上に重ねる） -->
     <p
       v-if="followChars.length > 0"
@@ -149,9 +234,23 @@ import { QInput } from "quasar";
 import CharacterButton from "@/components/CharacterButton.vue";
 import type { MenuItemData } from "@/components/Menu/type";
 import { emojiAnnotationGroups } from "@/domain/emojiAnnotations";
+import {
+  clampAutoRetakeCount,
+  IRODORI_MAX_AUTO_RETAKE_COUNT,
+  irodoriV5,
+} from "@/domain/irodori";
+import {
+  applyV5BracketTag,
+  applyV5ScopedWrap,
+  splitTextForPaste,
+  type V5BracketTagKind,
+  V5_BRACKET_TAG_GROUPS,
+  V5_SCOPED_PRESETS,
+  V5_SCOPED_TAGS,
+} from "@/domain/v5InlineTags";
 import ContextMenu from "@/components/Menu/ContextMenu/Container.vue";
 import { useStore } from "@/store";
-import type { AudioKey, SplitTextWhenPasteType, Voice } from "@/type/preload";
+import type { AudioKey, Voice } from "@/type/preload";
 import { SelectionHelperForQInput } from "@/helpers/SelectionHelperForQInput";
 import { isOnCommandOrCtrlKeyDown } from "@/store/utility";
 import {
@@ -159,7 +258,15 @@ import {
   useCommandOrControlKey,
 } from "@/composables/useModifierKey";
 import { getDefaultStyle } from "@/domain/talk";
-import { calculateAudioLength } from "@/store/audioGenerate";
+import {
+  calculateAudioLength,
+  currentPreviousLineContextId,
+} from "@/store/audioGenerate";
+import {
+  audioTakeGroups,
+  isTakeGroupStaleForContext,
+  playingTakeState,
+} from "@/store/audioTakes";
 import { getAudioDurationSeconds, getPlaybackBlob } from "@/store/audioPlayer";
 import {
   engineEndpoint,
@@ -535,27 +642,22 @@ const paste = async (options?: { text?: string }) => {
   if (text == undefined) return;
 
   // 複数行貼り付けできるか試す
+  let pasteText = text;
   if (textSplitType.value !== "OFF") {
-    const textSplitter: Record<
-      SplitTextWhenPasteType,
-      (text: string) => string[]
-    > = {
-      PERIOD_AND_NEW_LINE: (text) =>
-        text.replaceAll("。", "。\r\n").split(/[\r\n]/),
-      NEW_LINE: (text) => text.split(/[\r\n]/),
-      OFF: (text) => [text],
-    };
-    const texts = textSplitter[textSplitType.value](text);
+    const texts = splitTextForPaste(text, textSplitType.value);
 
-    if (texts.length >= 2 && texts.some((text) => text !== "")) {
+    if (texts.length >= 2 && texts.some((line) => line !== "")) {
       await putMultilineText(texts);
       return;
+    }
+    if (texts.length === 1 && texts[0] !== text && /[\r\n]/.test(text)) {
+      pasteText = texts[0];
     }
   }
 
   const beforeLength = audioTextBuffer.value.length;
   const end = textFieldSelection.selectionEnd ?? 0;
-  setAudioTextBuffer(textFieldSelection.getReplacedStringTo(text));
+  setAudioTextBuffer(textFieldSelection.getReplacedStringTo(pasteText));
   await nextTick();
   // 自動的に削除される改行などの文字数を念のため考慮している
   textFieldSelection.setCursorPosition(
@@ -563,18 +665,28 @@ const paste = async (options?: { text?: string }) => {
   );
 };
 const putMultilineText = async (texts: string[]) => {
+  const replaceCurrentCell =
+    audioTextBuffer.value === "" ||
+    (textFieldSelection.selectionStart === 0 &&
+      textFieldSelection.selectionEnd === audioTextBuffer.value.length);
+
   // フォーカスを外して編集中のテキスト内容を確定させる
-  if (document.activeElement instanceof HTMLInputElement) {
+  if (
+    document.activeElement instanceof HTMLInputElement ||
+    document.activeElement instanceof HTMLTextAreaElement
+  ) {
     document.activeElement.blur();
   }
 
   const prevAudioKey = props.audioKey;
-  if (audioTextBuffer.value == "") {
+  if (replaceCurrentCell) {
     const text = texts.shift();
     if (text == undefined) throw new Error("予期せぬタイプエラーです。");
     setAudioTextBuffer(text);
     await pushAudioTextIfNeeded();
   }
+
+  if (texts.length === 0) return;
 
   const audioKeys = await store.actions.COMMAND_PUT_TEXTS({
     texts,
@@ -726,6 +838,8 @@ const isRangeSelected = ref(false);
 const contextMenuHeader = ref<string | undefined>("");
 // メニュー操作中のフォーカス移動に影響されないよう、挿入位置を保存する。
 let emojiInsertionPosition = 0;
+let tagSelectionStart = 0;
+let tagSelectionEnd = 0;
 const insertEmojiAnnotation = async (emoji: string) => {
   if (store.getters.UI_LOCKED) return;
   const start = emojiInsertionPosition;
@@ -735,30 +849,43 @@ const insertEmojiAnnotation = async (emoji: string) => {
       audioTextBuffer.value.slice(start),
   );
   emojiInsertionPosition = start + emoji.length;
+  tagSelectionStart = emojiInsertionPosition;
+  tagSelectionEnd = emojiInsertionPosition;
   await nextTick();
   textFieldSelection.setCursorPosition(emojiInsertionPosition);
 };
-const contextMenudata = ref<MenuItemData[]>([
-  {
-    type: "root",
-    label: "感情・話し方の絵文字",
-    disableWhenUiLocked: true,
-    subMenu: emojiAnnotationGroups.map((group) => ({
-      type: "root",
-      label: group.label,
-      disableWhenUiLocked: true,
-      subMenu: group.items.map(({ emoji, label }) => ({
-        type: "button",
-        label: emoji + " " + label,
-        keepOpenOnClick: true,
-        disableWhenUiLocked: true,
-        onClick: () => {
-          void insertEmojiAnnotation(emoji);
-        },
-      })),
-    })),
-  },
-  { type: "separator" },
+const insertV5BracketTag = async (tag: string, kind: V5BracketTagKind) => {
+  if (store.getters.UI_LOCKED) return;
+  const { text, cursor } = applyV5BracketTag(
+    audioTextBuffer.value,
+    emojiInsertionPosition,
+    tag,
+    kind,
+  );
+  setAudioTextBuffer(text);
+  emojiInsertionPosition = cursor;
+  tagSelectionStart = cursor;
+  tagSelectionEnd = cursor;
+  await nextTick();
+  textFieldSelection.setCursorPosition(cursor);
+};
+const insertV5ScopedTag = async (open: string, close: string) => {
+  if (store.getters.UI_LOCKED) return;
+  const { text, cursor } = applyV5ScopedWrap(
+    audioTextBuffer.value,
+    tagSelectionStart,
+    tagSelectionEnd,
+    open,
+    close,
+  );
+  setAudioTextBuffer(text);
+  emojiInsertionPosition = cursor;
+  tagSelectionStart = cursor;
+  tagSelectionEnd = cursor;
+  await nextTick();
+  textFieldSelection.setCursorPosition(cursor);
+};
+const baseContextMenuActions = ref<MenuItemData[]>([
   // NOTE: audioTextBuffer.value の変更が nativeEl.value に反映されるのはnextTick。
   {
     type: "button",
@@ -807,6 +934,82 @@ const contextMenudata = ref<MenuItemData[]>([
     disableWhenUiLocked: true,
   },
 ]);
+const v5TagMenuItems: MenuItemData[] = [
+  {
+    type: "root",
+    label: "演技タグ（[...] 組み合わせ可）",
+    disableWhenUiLocked: true,
+    subMenu: V5_BRACKET_TAG_GROUPS.map((group) => ({
+      type: "root",
+      label: group.label,
+      disableWhenUiLocked: true,
+      subMenu: group.items.map(({ tag, label, kind }) => ({
+        type: "button",
+        label: `${tag} ${label}`,
+        keepOpenOnClick: true,
+        disableWhenUiLocked: true,
+        onClick: () => {
+          void insertV5BracketTag(tag, kind);
+        },
+      })),
+    })),
+  },
+  {
+    type: "root",
+    label: "スコープタグ（範囲を囲む）",
+    disableWhenUiLocked: true,
+    subMenu: [
+      ...V5_SCOPED_TAGS.map(({ name, label }) => ({
+        type: "button" as const,
+        label: `<${name}> ${label}`,
+        disableWhenUiLocked: true,
+        onClick: () => {
+          contextMenu.value?.hide();
+          void insertV5ScopedTag(`<${name}>`, `</${name}>`);
+        },
+      })),
+      { type: "separator" as const },
+      {
+        type: "root" as const,
+        label: "定番セット（スコープ＋演技）",
+        disableWhenUiLocked: true,
+        subMenu: V5_SCOPED_PRESETS.map(({ open, close, label }) => ({
+          type: "button" as const,
+          label,
+          disableWhenUiLocked: true,
+          onClick: () => {
+            contextMenu.value?.hide();
+            void insertV5ScopedTag(open, close);
+          },
+        })),
+      },
+    ],
+  },
+];
+const emojiMenuItem: MenuItemData = {
+  type: "root",
+  label: "感情・話し方の絵文字",
+  disableWhenUiLocked: true,
+  subMenu: emojiAnnotationGroups.map((group) => ({
+    type: "root",
+    label: group.label,
+    disableWhenUiLocked: true,
+    subMenu: group.items.map(({ emoji, label }) => ({
+      type: "button",
+      label: emoji + " " + label,
+      keepOpenOnClick: true,
+      disableWhenUiLocked: true,
+      onClick: () => {
+        void insertEmojiAnnotation(emoji);
+      },
+    })),
+  })),
+};
+const contextMenudata = computed<MenuItemData[]>(() => [
+  ...(irodoriV5.value ? v5TagMenuItems : [emojiMenuItem]),
+  { type: "separator" },
+  ...baseContextMenuActions.value,
+]);
 /**
  * コンテキストメニューの開閉によりFocusやBlurが発生する可能性のある間は`true`。
  */
@@ -818,8 +1021,14 @@ const startContextMenuOperation = () => {
 const readyForContextMenu = () => {
   emojiInsertionPosition =
     textFieldSelection.selectionStart ?? audioTextBuffer.value.length;
+  tagSelectionStart =
+    textFieldSelection.selectionStart ?? audioTextBuffer.value.length;
+  tagSelectionEnd =
+    textFieldSelection.selectionEnd ?? tagSelectionStart;
   const getMenuItemButton = (label: string) => {
-    const item = contextMenudata.value.find((item) => item.label === label);
+    const item = baseContextMenuActions.value.find(
+      (item) => item.label === label,
+    );
     if (item?.type !== "button")
       throw new Error("コンテキストメニューアイテムの取得に失敗しました。");
     return item;
@@ -868,6 +1077,51 @@ const textFieldSelection = new SelectionHelperForQInput(textField);
 
 // 複数エンジン
 const isMultipleEngine = computed(() => store.state.engineIds.length > 1);
+
+// ---- 自動リテイク（複数シードテイクバー） ----
+const autoRetakeCount = computed(() =>
+  clampAutoRetakeCount(store.state.irodoriAutoRetakeCount),
+);
+const takeGroup = computed(() => audioTakeGroups[props.audioKey]);
+const showTakeBar = computed(() => {
+  const group = takeGroup.value;
+  if (group == undefined) return false;
+  return (
+    group.takes.length >= 2 ||
+    group.generatingRetakes ||
+    (group.takes.length >= 1 && autoRetakeCount.value >= 2)
+  );
+});
+const canAppendTake = computed(() => {
+  const group = takeGroup.value;
+  if (group == undefined) return false;
+  return (
+    !group.generatingRetakes &&
+    group.takes.length < IRODORI_MAX_AUTO_RETAKE_COUNT
+  );
+});
+const isTakeContextStale = computed(() =>
+  isTakeGroupStaleForContext(
+    takeGroup.value,
+    currentPreviousLineContextId(store.state, props.audioKey),
+  ),
+);
+const isTakePlaying = (takeId: string) =>
+  playingTakeState.value?.audioKey === props.audioKey &&
+  playingTakeState.value.takeId === takeId;
+
+const playTake = (takeId: string) => {
+  void store.actions.PLAY_AUDIO_TAKE({ audioKey: props.audioKey, takeId });
+};
+const adoptTake = (takeId: string) => {
+  void store.actions.SELECT_AUDIO_TAKE({ audioKey: props.audioKey, takeId });
+};
+const appendTake = () => {
+  void store.actions.GENERATE_AUDIO_RETAKE({
+    audioKey: props.audioKey,
+    appendOne: true,
+  });
+};
 </script>
 
 <style scoped lang="scss">
@@ -876,6 +1130,7 @@ const isMultipleEngine = computed(() => store.state.engineIds.length > 1);
 
 .audio-cell {
   display: flex;
+  align-items: flex-start;
   position: relative;
   padding: 0.4rem 0.5rem;
   margin: 0.2rem 0.5rem;
@@ -951,8 +1206,155 @@ const isMultipleEngine = computed(() => store.state.engineIds.length > 1);
     }
   }
 
-  &:not(:hover) > .q-input > .q-field__after > .q-btn:not(:focus):not(:active) {
+  .audio-cell-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  &:not(:hover) .audio-cell-body > .q-input > .q-field__after > .q-btn:not(:focus):not(:active) {
     @include visually-hidden.visually-hidden;
+  }
+
+  .audio-take-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    margin-top: 5px;
+    min-height: 24px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .audio-take-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 24px;
+    border-radius: 999px;
+    border: 1px solid rgba(colors.$display-rgb, 0.2);
+    background-color: rgba(colors.$display-rgb, 0.04);
+    overflow: hidden;
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease;
+
+    &.is-selected {
+      border-color: colors.$primary;
+      background-color: rgba(colors.$primary-rgb, 0.14);
+    }
+
+    &.is-playing {
+      border-color: colors.$primary;
+      box-shadow: 0 0 0 1px rgba(colors.$primary-rgb, 0.35);
+    }
+  }
+
+  .audio-take-play,
+  .audio-take-adopt,
+  .audio-take-add {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    border: none;
+    background: transparent;
+    color: colors.$display;
+    cursor: pointer;
+    height: 100%;
+    padding: 0 6px;
+    font-size: 0.75rem;
+    line-height: 1;
+    user-select: none;
+
+    &:hover:not(:disabled) {
+      background-color: rgba(colors.$display-rgb, 0.08);
+    }
+
+    &:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+  }
+
+  .audio-take-play {
+    padding-left: 6px;
+    padding-right: 5px;
+  }
+
+  .audio-take-index {
+    font-weight: 600;
+  }
+
+  .audio-take-sec {
+    opacity: 0.65;
+    font-size: 0.7rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .audio-take-adopt {
+    border-left: 1px solid rgba(colors.$display-rgb, 0.12);
+    padding: 0 6px 0 5px;
+    opacity: 0.65;
+
+    &.is-selected {
+      opacity: 1;
+      color: colors.$primary;
+    }
+  }
+
+  .audio-take-add {
+    height: 24px;
+    width: 24px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px dashed rgba(colors.$display-rgb, 0.28);
+    opacity: 0.75;
+
+    &:hover:not(:disabled) {
+      opacity: 1;
+      border-color: colors.$primary;
+      color: colors.$primary;
+    }
+  }
+
+  .audio-take-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.72rem;
+    opacity: 0.7;
+    color: colors.$display;
+    padding: 0 4px;
+  }
+
+  .audio-take-spinner {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 1.5px solid rgba(colors.$display-rgb, 0.25);
+    border-top-color: colors.$primary;
+    animation: audio-take-spin 0.75s linear infinite;
+  }
+
+  .audio-take-stale {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 0.7rem;
+    padding: 1px 6px;
+    border-radius: 999px;
+    color: colors.$warning;
+    background-color: rgba(colors.$display-rgb, 0.05);
+    border: 1px solid rgba(colors.$display-rgb, 0.15);
+    user-select: none;
+  }
+
+  @keyframes audio-take-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   :deep(input) {
