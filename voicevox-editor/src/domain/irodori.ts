@@ -1,8 +1,8 @@
 import { ref } from "vue";
 
 export const IRODORI_DEFAULT_SEED = 4763674;
-/** 自動リテイクの既定・最小・最大回数（1 で自動リテイク無効、最大 5 テイクまで）。 */
-export const IRODORI_DEFAULT_AUTO_RETAKE_COUNT = 2;
+/** 自動リテイクの既定・最小・最大回数（1 で自動リテイク無効＝既定、最大 5 テイクまで）。 */
+export const IRODORI_DEFAULT_AUTO_RETAKE_COUNT = 1;
 export const IRODORI_MIN_AUTO_RETAKE_COUNT = 1;
 export const IRODORI_MAX_AUTO_RETAKE_COUNT = 5;
 

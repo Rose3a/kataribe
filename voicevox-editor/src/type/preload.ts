@@ -560,7 +560,7 @@ export const rootMiscSettingSchema = z.object({
   // 話者IDごとに、確認済みの利用条件本文を識別する値
   reviewedIrodoriSpeakerPolicies: z.record(z.string(), z.string()).default({}),
   // セリフ生成後に裏で別シードのテイクを自動生成する合計テイク数（1 でオフ、既定 2、最大 5）
-  irodoriAutoRetakeCount: z.number().int().min(1).max(5).default(2),
+  irodoriAutoRetakeCount: z.number().int().min(1).max(5).default(1),
 });
 export type RootMiscSettingType = z.infer<typeof rootMiscSettingSchema>;
 

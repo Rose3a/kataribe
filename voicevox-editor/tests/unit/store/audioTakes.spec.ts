@@ -64,7 +64,7 @@ describe("audioTakes", () => {
     clearAudioTakes();
   });
 
-  test("clampAutoRetakeCount は 1〜5 に収め、未指定時は既定値 2 を返す", () => {
+  test("clampAutoRetakeCount は 1〜5 に収め、未指定時は既定値（1＝オフ）を返す", () => {
     expect(clampAutoRetakeCount(undefined)).toBe(
       IRODORI_DEFAULT_AUTO_RETAKE_COUNT,
     );

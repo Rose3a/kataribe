@@ -85,7 +85,7 @@ export const settingStoreState: SettingStoreState = {
   lipSyncTimeline: "mora",
   irodoriEthicsNoticeVersion: "",
   reviewedIrodoriSpeakerPolicies: {},
-  irodoriAutoRetakeCount: 2,
+  irodoriAutoRetakeCount: 1,
 };
 
 export const settingStore = createPartialStore<SettingStoreTypes>({

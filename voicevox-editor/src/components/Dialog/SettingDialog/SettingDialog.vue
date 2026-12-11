@@ -94,7 +94,7 @@
                 <ButtonToggleCell
                   v-model="irodoriAutoRetakeCountComputed"
                   title="自動リテイク回数"
-                  description="セリフを生成したあと、シードをずらした別テイクを裏で自動生成してセリフの下に並べます。1 でオフ、最大 5 テイクまで（既定 2）。連続再生中は次の行の先読みを優先し、再生後に順番に生成します。"
+                  description="セリフを生成したあと、シードをずらした別テイクを裏で自動生成してセリフの下に並べます。1 でオフ（既定）、最大 5 テイクまで。連続再生中は次の行の先読みを優先し、再生後に順番に生成します。"
                   :options="irodoriAutoRetakeCountOptions"
                 />
                 <IrodoriGlobalSettings
