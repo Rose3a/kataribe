@@ -48,7 +48,7 @@ from process_job import tie_children_to_this_process  # noqa: E402
 from synthesis_queue import ClientGone, QueueFull, SynthesisQueue, connection_closed  # noqa: E402
 from length_check import LENGTH_CHECKS
 from token_split import (DEFAULT_TOKEN_SPLIT_THRESHOLD, TOKEN_SPLITS, active_threshold,
-                         describe_tokens, threshold_value, token_split_applies)
+                         describe_tokens, threshold_value, token_split_applies, v5_list_applies)
 from text_cleanup import clean_pasted_text
 import console_ui  # noqa: E402
 from context_latents import (ContextLatentStore, context_latent, decode_data_url, pcm_digest,  # noqa: E402
@@ -338,7 +338,7 @@ IRODORI_QUERY_FIELDS: dict[str, dict] = {
     },
     "irodori_token_split": {
         "type": "string", "enum": list(TOKEN_SPLITS), "default": "on",
-        "description": "語彙分割（セリフごと）。on なら、4文字以上で出現度が境目以下のまとまりトークン（浦和レッズ など）を使わず、細かいトークンに分けて読ませる。境目は全体の設定（token_split_threshold、既定 -13。none ならどのセリフにも当たらない）。v4 Small 系（modernbert-ja のトークナイザ）のモデルにだけ当たる。v5 には既定で当たらない（分けなくても言える語が多く、分けると読みが変わる語があるため。環境変数 IRODORI_V5_TOKEN_SPLIT=1 で当てる）",
+        "description": "語彙分割（セリフごと）。on なら、4文字以上で出現度が境目以下のまとまりトークン（浦和レッズ など）を使わず、細かいトークンに分けて読ませる。境目は全体の設定（token_split_threshold、既定 -13。none ならどのセリフにも当たらない）。v4 Small 系（modernbert-ja のトークナイザ）のモデルにだけ当たる。v5 には境目を当てず（分けなくても言える語が多く、分けると読みが変わる語があるため。環境変数 IRODORI_V5_TOKEN_SPLIT=1 で当てる）、1 トークンのままでは言えないと確かめた語（v5 の分け方辞書 data/v5_token_splits.tsv）だけを割る",
     },
     "irodori_length_check": {
         "type": "string", "enum": list(LENGTH_CHECKS), "default": "on",
@@ -960,6 +960,12 @@ class VoicevoxAdapter:
             return None
         return threshold_value(getattr(self, "token_split_threshold", DEFAULT_TOKEN_SPLIT_THRESHOLD))
 
+    def split_listed(self) -> bool:
+        """いまのモデルに v5 の分け方辞書を当てるか（v5 で、全体の境目が none でないとき）。"""
+        return (v5_list_applies(getattr(self, "text_tokenizer_repo", None),
+                                getattr(self, "model_generation", None))
+                and threshold_value(getattr(self, "token_split_threshold", DEFAULT_TOKEN_SPLIT_THRESHOLD)) is not None)
+
     def split_bunsetsu(self) -> bool:
         """いまのモデルに文節の区切りを当てるか（語彙分割と同じく modernbert-ja のモデルだけ）。"""
         return (bool(getattr(self, "token_split_bunsetsu", False))
@@ -985,7 +991,8 @@ class VoicevoxAdapter:
         options, token_split = _reading_options(query)
         # 語彙分割はエンコード時に当てる（文字列は書き換えない）
         with active_threshold(self.split_threshold() if token_split else None,
-                              bunsetsu=token_split and self.split_bunsetsu()):
+                              bunsetsu=token_split and self.split_bunsetsu(),
+                              listed=token_split and self.split_listed()):
             return self._synthesize(query, speaker_id, options)
 
     def _synthesize(self, query: dict, speaker_id: int, options: dict) -> bytes:

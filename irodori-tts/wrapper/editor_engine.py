@@ -46,7 +46,7 @@ from speaker_train_job import SpeakerTrainJob
 from process_job import open_folder, tie_children_to_this_process
 from model_storage import ModelStorage
 from token_split import (DEFAULT_TOKEN_SPLIT_THRESHOLD, TOKEN_SPLIT_THRESHOLDS,
-                         token_split_applies)
+                         token_split_applies, v5_list_applies, v5_splits)
 
 # 初回のASRモデル取得でリクエストを待たせる上限（秒）。待ち切れなくても
 # ダウンロードは続くので、次の要求で揃っていれば使える。
@@ -757,8 +757,11 @@ class EditorAdapter:
         generation = (getattr(delegate, "model_generation", None) if delegate is not None
                       else model_info.get("generation"))
         import bunsetsu
+        listed = v5_list_applies(repo, generation) and threshold != "none"
         return {"threshold": threshold,
                 "applies": token_split_applies(repo, model_generation=generation),
+                "listed": listed,
+                "listedWords": len(v5_splits()) if listed else 0,
                 "modelTokenizer": repo,
                 "bunsetsu": bool(settings.get("token_split_bunsetsu", False)),
                 "bunsetsuAvailable": bunsetsu.available()}

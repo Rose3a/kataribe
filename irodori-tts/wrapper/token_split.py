@@ -11,7 +11,8 @@
 よく出る語なので、境目を上げる（-10 に近づける）ほど分ける語が増える。-13 なら4文字以上の
 日本語の語句の約2割（よく出る側）はそのまま残る。スコアの尺度は modernbert-ja のものなので、
 このトークナイザを使うモデル（v4 Small 系）に当てる。v5 Small 系は同じトークナイザだが、分けなくても
-言える語が多いので既定では当てない（IRODORI_V5_TOKEN_SPLIT=1 で当てる）。
+言える語が多いので境目は当てない（IRODORI_V5_TOKEN_SPLIT=1 で当てる）。v5 では、1 トークンのままでは
+言えないと確かめた語だけを v5 の分け方辞書（data/v5_token_splits.tsv）に書き、その語だけを割る。
 
 検証（work/len_split/）: ふつうの文ではトークン +8%・音声の長さ +3%、文の読み誤りは増えない。
 読めない語を含む文の OK率は 0.41 → 0.75。生成時間はほとんど変わらない（長さ予測がトークン数を
@@ -282,6 +283,117 @@ def _encode_low(low, text: str) -> list[tuple[int, int, int]]:
     return out
 
 
+# ---------------------------------------------------------------- v5 の分け方辞書
+# v5 には出現度の境目を当てない（v4 で言えなかった語の多くを分けずに言える。-13 で分ける語を 1 万文で
+# 確かめると、分けないと言えなかったのは約 0.5%。2026-12-12、work/v5_broad・v5_review）。
+# 1 トークンのままでは言えず、分けると言えると確かめた語だけを data/v5_token_splits.tsv に割り方と一緒に
+# 書き、その語のトークンだけを片に割る（前後の区切りは変えない）。辞書は確かめながら少しずつ足す。
+V5_SPLITS_PATH = Path(__file__).resolve().parent / "data" / "v5_token_splits.tsv"
+_V5_SPLITS: dict[str, tuple[str, ...]] | None = None
+_V5_PATTERN: re.Pattern | None = None
+# id(元のトークナイザ) -> (元のトークナイザ, 区切りを付けない写し, {語のトークンの id: ((片の id, 文字数), ...)})
+_LISTED_CACHE: dict[int, tuple[object, object, dict[int, tuple[tuple[int, int], ...]]]] = {}
+
+
+def load_v5_splits(path: Path = V5_SPLITS_PATH) -> dict[str, tuple[str, ...]]:
+    """v5 の分け方辞書（語 → 片）。# の行と空行は飛ばす。片をつなげて語にならない行は誤り。"""
+    splits: dict[str, tuple[str, ...]] = {}
+    if not path.exists():
+        return splits
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        columns = line.split("\t")
+        word, pieces = columns[0].strip(), tuple(p for p in columns[1].strip().split("|") if p) if len(columns) > 1 else ()
+        if len(pieces) < 2 or "".join(pieces) != word:
+            raise ValueError(f"{path.name} の {number} 行目: 片をつなげると「{word}」になる 2 つ以上の片を | で区切って書いてください")
+        splits[word] = pieces
+    return splits
+
+
+def v5_splits() -> dict[str, tuple[str, ...]]:
+    global _V5_SPLITS
+    if _V5_SPLITS is None:
+        _V5_SPLITS = load_v5_splits()
+    return _V5_SPLITS
+
+
+def _mentions_v5_split(text: str) -> bool:
+    """文に辞書の語が出てくるか（出てこなければ元の処理のままエンコードする）。"""
+    global _V5_PATTERN
+    splits = v5_splits()
+    if not splits:
+        return False
+    if _V5_PATTERN is None:
+        _V5_PATTERN = re.compile("|".join(re.escape(w) for w in sorted(splits, key=len, reverse=True)))
+    return bool(_V5_PATTERN.search(text))
+
+
+def v5_list_applies(model_tokenizer_repo: str | None, model_generation: str | None) -> bool:
+    """このモデルに v5 の分け方辞書を当てるか（v5 で、境目を当てないとき）。"""
+    return (model_generation == "v5" and os.environ.get("IRODORI_V5_TOKEN_SPLIT") != "1"
+            and (not model_tokenizer_repo or str(model_tokenizer_repo) == DEFAULT_TOKENIZER_REPO))
+
+
+def _listed_for(tokenizer):
+    """(区切りを付けない写し, {語のトークンの id: 片}) 。Unigram でなく語彙に辞書の語が無ければ片は空。"""
+    key = id(tokenizer)
+    with _LOW_LOCK:
+        entry = _LISTED_CACHE.get(key)
+        if entry is not None and entry[0] is tokenizer:
+            return entry[1], entry[2]
+        from tokenizers import Tokenizer
+        plain = Tokenizer.from_str(tokenizer.to_str())
+        # 読み込んだモデルのトークナイザは固定長にパディングすることがあるので、写しは本文だけにする
+        plain.no_padding()
+        plain.no_truncation()
+        pieces: dict[int, tuple[tuple[int, int], ...]] = {}
+        for word, parts in v5_splits().items():
+            word_id = plain.token_to_id(word)
+            if word_id is None:
+                continue
+            out: list[tuple[int, int]] = []
+            for part in parts:
+                part_id = plain.token_to_id(part)  # 語彙にある片はそのトークン
+                if part_id is not None:
+                    out.append((part_id, len(part)))
+                    continue
+                encoding = plain.encode(part, add_special_tokens=False)
+                out.extend((i, b - a) for i, (a, b) in zip(encoding.ids, encoding.offsets) if a != b)
+            if sum(n for _, n in out) == len(word):
+                pieces[word_id] = tuple(out)
+        _LISTED_CACHE[key] = (tokenizer, plain, pieces)
+        return plain, pieces
+
+
+def _active_listed(hf_tokenizer):
+    """いまの指定で v5 の分け方辞書を当てるなら (写し, 片)。当てないなら None。"""
+    backend = getattr(hf_tokenizer, "backend_tokenizer", None)
+    if not _LISTED.get() or backend is None or not v5_splits():
+        return None
+    return _listed_for(backend)
+
+
+def _encode_listed(listed, text: str) -> list[tuple[int, int, int, int | None]]:
+    """辞書の語のトークンだけを片に割ってエンコードする。返り値は (id, 開始, 終わり, 割った元のトークンの番号 or None)。
+
+    [...] / <...> のタグの中は割らない。
+    """
+    plain, pieces = listed
+    in_tag = _tag_char_mask(text)
+    out: list[tuple[int, int, int, int | None]] = []
+    encoding = plain.encode(text, add_special_tokens=False)
+    for index, (token_id, (start, end)) in enumerate(zip(encoding.ids, encoding.offsets)):
+        parts = pieces.get(token_id)
+        if not parts or sum(n for _, n in parts) != end - start or (in_tag and any(in_tag[start:end])):
+            out.append((token_id, start, end, None))
+            continue
+        for part_id, length in parts:
+            out.append((part_id, start, start + length, index))
+            start += length
+    return out
+
+
 # ---------------------------------------------------------------- 合成ごとの指定
 # いま合成中のセリフに当てる境目（None なら分けない）。合成はリクエストのスレッドで
 # 同期的に進むので、contextvar でエンコードまで届く。
@@ -289,19 +401,24 @@ _ACTIVE: contextvars.ContextVar[float | None] = contextvars.ContextVar("token_sp
                                                                       default=None)
 # いま合成中のセリフを、文節の頭でも分けるか（全体の設定 token_split_bunsetsu）。
 _BUNSETSU: contextvars.ContextVar[bool] = contextvars.ContextVar("token_split_bunsetsu", default=False)
+# いま合成中のセリフに、v5 の分け方辞書を当てるか（境目を当てないときだけ効く）。
+_LISTED: contextvars.ContextVar[bool] = contextvars.ContextVar("token_split_listed", default=False)
 
 
 @contextlib.contextmanager
-def active_threshold(threshold: float | None, bunsetsu: bool = False):
+def active_threshold(threshold: float | None, bunsetsu: bool = False, listed: bool = False):
     """この中でエンコードする文に、境目 threshold の語彙分割を当てる（None なら当てない）。
 
     bunsetsu なら、文節の頭でも分ける（境目とは別に効く）。
+    listed なら、v5 の分け方辞書の語だけを割る（threshold が None のときだけ効く）。
     """
     token = _ACTIVE.set(threshold)
     token_b = _BUNSETSU.set(bool(bunsetsu))
+    token_l = _LISTED.set(bool(listed))
     try:
         yield
     finally:
+        _LISTED.reset(token_l)
         _BUNSETSU.reset(token_b)
         _ACTIVE.reset(token)
 
@@ -376,12 +493,15 @@ def _encode_low_preserving_tags(hf_tokenizer, low, text: str) -> list[int]:
 
 def _encode_parts(hf_tokenizer, text: str) -> list[int]:
     low = _active_low(hf_tokenizer)
+    listed = _active_listed(hf_tokenizer) if low is None else None
     ids: list[int] = []
     for part in text.split(SPLIT_MARK):
         if not part:
             continue
         if low is not None:
             ids.extend(_encode_low_preserving_tags(hf_tokenizer, low, part))
+        elif listed is not None:
+            ids.extend(token_id for token_id, _, _, _ in _encode_listed(listed, part))
         else:
             ids.extend(hf_tokenizer.encode(part, add_special_tokens=False))
     return ids
@@ -394,7 +514,19 @@ def split_token_groups(hf_tokenizer, text: str) -> list[int | None]:
     text = _with_bunsetsu(text)
     low = _active_low(hf_tokenizer)
     if low is None:
-        return [None] * len(_encode_parts(hf_tokenizer, text))
+        listed = _active_listed(hf_tokenizer)
+        if listed is None:
+            return [None] * len(_encode_parts(hf_tokenizer, text))
+        groups, count = [], 0
+        for part in text.split(SPLIT_MARK):
+            if not part:
+                continue
+            spans = _encode_listed(listed, part)
+            origins = sorted({origin for _, _, _, origin in spans if origin is not None})
+            number = {origin: count + k for k, origin in enumerate(origins)}
+            count += len(origins)
+            groups.extend(None if origin is None else number[origin] for _, _, _, origin in spans)
+        return groups
     backend = hf_tokenizer.backend_tokenizer
     scores = _scores(backend)
     groups: list[int | None] = []
@@ -433,7 +565,8 @@ def install_split_encoding(text_tokenizer) -> None:
 
     def plain(text):
         return (SPLIT_MARK not in text and not _BUNSETSU.get()
-                and _active_low(text_tokenizer.tokenizer) is None)
+                and _active_low(text_tokenizer.tokenizer) is None
+                and not (_LISTED.get() and _mentions_v5_split(text)))
 
     def encode(text, add_bos=None):
         if plain(text):
@@ -506,6 +639,8 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
     既定のトークナイザで代わりに分ける。results の各要素は
       original: 語彙分割なしのトークン（low は語彙分割で避けるトークン）
       tokens  : 境目 threshold で語彙分割したトークン（分けないなら original と同じ）
+    v5（境目を当てないモデル）では、threshold が None でなければ v5 の分け方辞書の語だけを割る
+    （original の low は辞書の語、listed が true）。
     bunsetsu なら tokens は文節の頭でも分ける（その位置には split の印を入れない）。
     | と [ZW] の表記はそのまま区切りとして扱う。
     """
@@ -522,7 +657,7 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
         model_tokenizer_repo = DEFAULT_TOKENIZER_REPO
     if tokenizer is None:
         return {"available": False, "source": source, "threshold": threshold, "applies": False,
-                "bunsetsu": False, "results": []}
+                "listed": False, "bunsetsu": False, "results": []}
     normalize_text = None
     if model_generation == "v5":
         try:
@@ -551,6 +686,9 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
     applies = token_split_applies(model_tokenizer_repo, model_generation=model_generation)
     if threshold is not None and applies:
         low = low_score_tokenizer(tokenizer, threshold)
+    listed = None
+    if low is None and threshold is not None and v5_list_applies(model_tokenizer_repo, model_generation) and v5_splits():
+        listed = _listed_for(tokenizer)
     if bunsetsu:
         import bunsetsu as bunsetsu_module
         bunsetsu = applies and bunsetsu_module.available()
@@ -565,8 +703,10 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
                 if not sub:
                     continue
                 in_tag = _tag_char_mask(sub)
-                if encoder is low:
+                if encoder is low and low is not None:
                     spans = _encode_low_spans_preserving_tags(tokenizer, low, sub)
+                elif encoder == "listed":
+                    spans = [(i, a, b) for i, a, b, _ in _encode_listed(listed, sub)]
                 else:
                     encoding = encoder.encode(sub, add_special_tokens=False)
                     spans = [(i, a, b) for i, (a, b) in zip(encoding.ids, encoding.offsets)]
@@ -576,16 +716,21 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
                     piece = sub[start:end]
                     score = scores.get(token_id, 0.0)
                     is_tagged = bool(in_tag and any(in_tag[start:end]))
-                    tokens.append({"text": piece, "id": token_id, "score": round(score, 2),
-                                   "low": low is not None and not is_tagged and _splits(piece, score, threshold)})
+                    if listed is not None:
+                        is_low = not is_tagged and token_id in listed[1]
+                    else:
+                        is_low = low is not None and not is_tagged and _splits(piece, score, threshold)
+                    tokens.append({"text": piece, "id": token_id, "score": round(score, 2), "low": is_low})
         return tokens
 
     results = []
     for text in texts:
         text = normalize_text(decode_notation(str(text))).strip()
         original = pieces(text, tokenizer)
-        split = low is not None or bunsetsu
+        split = low is not None or listed is not None or bunsetsu
+        encoder = low if low is not None else "listed" if listed is not None else tokenizer
         results.append({"text": text, "original": original,
-                        "tokens": pieces(text, low if low is not None else tokenizer, bunsetsu) if split else original})
-    return {"available": True, "source": source, "threshold": threshold, "applies": low is not None,
+                        "tokens": pieces(text, encoder, bunsetsu) if split else original})
+    return {"available": True, "source": source, "threshold": threshold,
+            "applies": low is not None or listed is not None, "listed": listed is not None,
             "bunsetsu": bool(bunsetsu), "results": results}

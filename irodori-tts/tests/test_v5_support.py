@@ -253,7 +253,12 @@ class TagProtectionAndTokenSplitTests(unittest.TestCase):
         )
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("IRODORI_V5_TOKEN_SPLIT", None)
-            self.assertFalse(describe()["applies"])  # v5 は既定で分けない
+            default = describe()
+        # v5 は既定で境目を当てない（v5 の分け方辞書の語だけを割る。v4 の FORCE_SPLITS の語は割らない）
+        self.assertTrue(default["listed"])
+        default_texts = [t["text"] for t in default["results"][0]["tokens"]]
+        self.assertIn("フィンペシア", default_texts)
+        self.assertIn("ランナー", default_texts)
         with patch.dict(os.environ, {"IRODORI_V5_TOKEN_SPLIT": "1"}):
             view = describe()
         self.assertTrue(view["applies"])
@@ -514,6 +519,9 @@ class V5SynthesizeAndApiTests(unittest.TestCase):
                 os.environ.pop("IRODORI_V5_TOKEN_SPLIT", None)
                 ts = adapter.token_split_state(adapter.settings, info)
             self.assertFalse(ts["applies"])
+            # 境目の代わりに v5 の分け方辞書を当てる
+            self.assertTrue(ts["listed"])
+            self.assertEqual(ts["listedWords"], len(token_split.v5_splits()))
 
             # Default model is now v5 Small
             self.assertEqual(editor_engine.EditorAdapter.DEFAULT_SETTINGS["model"], "Aratako/Irodori-TTS-v5-Small")

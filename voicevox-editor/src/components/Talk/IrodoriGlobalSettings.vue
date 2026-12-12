@@ -665,6 +665,9 @@ const tokenSplitNote = computed(() => {
   if (!state) return "";
   if (tokenSplitThreshold.value === "none") return "";
   if (modelInfo.value?.v5 && !state.applies) {
+    if (state.listed) {
+      return `v5 モデルでは境目を使わず、1 トークンのままでは言えないと確かめた語（v5 の分け方辞書、${state.listedWords ?? 0} 語）だけを分けます（セリフごとの語彙分割が「使う」のとき）。`;
+    }
     return "v5 モデルでは使いません（分けなくても読める語が多く、分けると読みが変わる語があるため）。";
   }
   return state.applies

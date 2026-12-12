@@ -1,0 +1,193 @@
+"""v5 の分け方辞書（data/v5_token_splits.tsv）の契約テスト。
+
+v5 には出現度の境目を当てず、辞書の語のトークンだけを片に割る（前後の区切りは変えない）。
+modernbert-ja の tokenizer.json がキャッシュにあれば実物で確かめる。モデルは読まない。
+"""
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "wrapper"))
+import token_split  # noqa: E402
+from token_split import (SPLIT_MARK, active_threshold, describe_tokens, find_tokenizer_json,  # noqa: E402
+                         load_v5_splits, split_token_groups, split_token_ids, v5_list_applies, v5_splits)
+
+REPO = token_split.DEFAULT_TOKENIZER_REPO
+
+
+class DictionaryFileTests(unittest.TestCase):
+    def test_bundled_dictionary_is_valid(self):
+        splits = load_v5_splits()
+        self.assertGreater(len(splits), 0)
+        for word, pieces in splits.items():
+            self.assertEqual("".join(pieces), word)
+            self.assertGreaterEqual(len(pieces), 2)
+        self.assertEqual(splits["対応致します"], ("対応", "致します"))
+        # v4 の FORCE_SPLITS は v5 には当てない（楽天市場は v5 では分けないほうが言える）
+        self.assertNotIn("楽天市場", splits)
+
+    def test_comment_blank_and_bad_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "splits.tsv"
+            path.write_text("# メモ\n\nキン肉マン\tキン|肉|マン\t確かめた日\n", encoding="utf-8")
+            self.assertEqual(load_v5_splits(path), {"キン肉マン": ("キン", "肉", "マン")})
+            for bad in ("キン肉マン\tキン|肉\n", "キン肉マン\tキン肉マン\n", "キン肉マン\n"):
+                path.write_text(bad, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "1 行目"):
+                    load_v5_splits(path)
+            self.assertEqual(load_v5_splits(Path(tmp) / "none.tsv"), {})
+
+    def test_applies_only_to_v5_without_the_threshold_override(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("IRODORI_V5_TOKEN_SPLIT", None)
+            self.assertTrue(v5_list_applies(REPO, "v5"))
+            self.assertTrue(v5_list_applies(None, "v5"))
+            self.assertFalse(v5_list_applies(REPO, "v4"))
+            self.assertFalse(v5_list_applies(REPO, None))
+            self.assertFalse(v5_list_applies("google/t5gemma-2-1b-1b", "v5"))
+        with patch.dict(os.environ, {"IRODORI_V5_TOKEN_SPLIT": "1"}):
+            self.assertFalse(v5_list_applies(REPO, "v5"))  # 試験用に境目を当てるときは辞書は使わない
+
+
+@unittest.skipUnless(find_tokenizer_json(REPO), "modernbert-ja の tokenizer.json がキャッシュに無い")
+class RealTokenizerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from tokenizers import Tokenizer
+        cls.tok = Tokenizer.from_file(str(find_tokenizer_json(REPO)))
+        tok = cls.tok
+        cls.hf = types.SimpleNamespace(
+            backend_tokenizer=tok,
+            encode=lambda text, add_special_tokens=False: tok.encode(text, add_special_tokens=False).ids)
+
+    def ids(self, text, **kwargs):
+        with active_threshold(None, **kwargs):
+            return split_token_ids(self.hf, text)
+
+    def tokens(self, ids):
+        return [self.tok.id_to_token(i) for i in ids]
+
+    def test_only_listed_tokens_are_split_and_neighbours_stay(self):
+        text = "今日は対応致します。キン肉マンが来た"
+        plain = self.ids(text)
+        self.assertEqual(self.tokens(plain), ["今日は", "対応致します", "。", "キン肉マン", "が来た"])
+        listed = self.ids(text, listed=True)
+        self.assertEqual(self.tokens(listed), ["今日は", "対応", "致します", "。", "キン", "肉", "マン", "が来た"])
+        # 辞書の語が無い文は元のまま（-13 なら分けられる 楽天市場・浦和レッズ も分けない）
+        for other in ("楽天市場で浦和レッズの服を買う", "フィンペシアとランナー"):
+            self.assertEqual(self.ids(other, listed=True), self.ids(other))
+        # 境目を当てているときは辞書ではなく境目で分ける
+        with active_threshold(-13.0, listed=True):
+            self.assertIn(self.tok.token_to_id("楽天"), split_token_ids(self.hf, "楽天市場"))
+
+    def test_every_dictionary_word_splits_into_its_pieces(self):
+        for word, pieces in v5_splits().items():
+            ids = self.ids(word, listed=True)
+            self.assertEqual("".join(self.tokens(ids)), word, word)
+            self.assertEqual(self.tokens(ids), list(pieces), word)
+
+    def test_tags_and_split_mark(self):
+        text = "[laughing] 対応致します<whisper>キン肉マン</whisper>"
+        listed = self.tokens(self.ids(text, listed=True))
+        self.assertIn("対応", listed)
+        self.assertIn("キン", listed)
+        joined = "".join(listed)
+        self.assertIn("[laughing]", joined)
+        self.assertIn("<whisper>", joined)
+        self.assertIn("</whisper>", joined)
+        # 見えない区切りとも一緒に使える
+        marked = self.tokens(self.ids(f"対応致します{SPLIT_MARK}キン肉マン", listed=True))
+        self.assertEqual(marked, ["対応", "致します", "キン", "肉", "マン"])
+
+    def test_groups_follow_the_split_tokens(self):
+        text = "対応致します。キン肉マン"
+        with active_threshold(None, listed=True):
+            ids = split_token_ids(self.hf, text)
+            groups = split_token_groups(self.hf, text)
+        self.assertEqual(len(groups), len(ids))
+        self.assertEqual(groups, [0, 0, None, 1, 1, 1])
+        with active_threshold(None):
+            self.assertEqual(split_token_groups(self.hf, text), [None] * 3)
+
+    def test_describe_tokens_on_v5(self):
+        text_tokenizer = types.SimpleNamespace(tokenizer=self.hf)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("IRODORI_V5_TOKEN_SPLIT", None)
+            view = describe_tokens(["楽天市場で対応致します"], text_tokenizer, -13.0, REPO, model_generation="v5")
+            off = describe_tokens(["対応致します"], text_tokenizer, None, REPO, model_generation="v5")
+        self.assertTrue(view["applies"])
+        self.assertTrue(view["listed"])
+        res = view["results"][0]
+        self.assertEqual([t["text"] for t in res["original"]], ["楽天市場", "で", "対応致します"])
+        self.assertEqual([t["low"] for t in res["original"]], [False, False, True])
+        self.assertEqual([t["text"] for t in res["tokens"]], ["楽天市場", "で", "対応", "致します"])
+        # 全体の境目が none なら辞書も当てない
+        self.assertFalse(off["applies"])
+        self.assertEqual([t["text"] for t in off["results"][0]["tokens"]], ["対応致します"])
+
+    def test_install_split_encoding_keeps_the_original_path_without_listed_words(self):
+        import torch
+
+        class Fake:
+            add_bos = True
+            bos_token_id = 1
+            pad_token_id = 0
+
+            def __init__(self, hf):
+                self.tokenizer = hf
+                self.calls = 0
+
+            def encode(self, text, add_bos=None):
+                self.calls += 1
+                return torch.tensor([9])
+
+        fake = Fake(self.hf)
+        token_split.install_split_encoding(fake)
+        with active_threshold(None, listed=True):
+            self.assertEqual(fake.encode("こんにちは").tolist(), [9])
+            self.assertEqual(fake.calls, 1)
+            ids = fake.encode("対応致します").tolist()
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(self.tokens(ids[1:]), ["対応", "致します"])
+        self.assertEqual(ids[0], 1)
+
+
+class EngineTests(unittest.TestCase):
+    def adapter(self, generation, threshold="-13"):
+        import voicevox_engine
+        adapter = voicevox_engine.VoicevoxAdapter.__new__(voicevox_engine.VoicevoxAdapter)
+        adapter.model_generation = generation
+        adapter.text_tokenizer_repo = REPO
+        adapter.token_split_threshold = threshold
+        adapter.lock = threading.Lock()
+        return adapter
+
+    def test_split_listed_follows_the_model_and_the_global_setting(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("IRODORI_V5_TOKEN_SPLIT", None)
+            self.assertTrue(self.adapter("v5").split_listed())
+            self.assertIsNone(self.adapter("v5").split_threshold())
+            self.assertFalse(self.adapter("v5", "none").split_listed())
+            self.assertFalse(self.adapter("v4").split_listed())
+            self.assertEqual(self.adapter("v4").split_threshold(), -13.0)
+        with patch.dict(os.environ, {"IRODORI_V5_TOKEN_SPLIT": "1"}):
+            self.assertFalse(self.adapter("v5").split_listed())
+
+    def test_synthesize_turns_the_dictionary_on_for_v5_lines(self):
+        seen = []
+        adapter = self.adapter("v5")
+        adapter._synthesize = lambda query, speaker_id, options: seen.append(token_split._LISTED.get()) or b""
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("IRODORI_V5_TOKEN_SPLIT", None)
+            adapter.synthesize({"irodori_text": "対応致します"}, 1)
+            adapter.synthesize({"irodori_text": "対応致します", "irodori_token_split": "off"}, 1)
+        self.assertEqual(seen, [True, False])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -33,9 +33,17 @@ Irodori のテキストトークナイザ（`sbintuitions/modernbert-ja-310m`、
   文節の頭（助詞・助動詞のあとに自立語が来る位置）でも分ける（irodori-tts/wrapper/bunsetsu.py、MeCab）。
   検証は work/mecab_split/（300文で対象語の NG 率 0.074 → 0.067。全形態素で切ると悪化する）。
 - 出現度の尺度は modernbert-ja のものなので、このトークナイザのモデル（v4 Small 系）にだけ当てる。
-- v5 Small 系も同じトークナイザだが、既定では当てない。v5 はテキストエンコーダの学習が進み、v4 で言えなかった語の多くを
+- v5 Small 系も同じトークナイザだが、出現度の境目は当てない。v5 はテキストエンコーダの学習が進み、v4 で言えなかった語の多くを
   分けずに言える（浦和レッズ など）。分けると読みが変わる語もある（楽天|市場 → らくてんしじょう）。
-  試すときは環境変数 `IRODORI_V5_TOKEN_SPLIT=1`。検証は work/v5_split。
+  境目で分けるのを試すときは環境変数 `IRODORI_V5_TOKEN_SPLIT=1`。検証は work/v5_split・work/v5_broad。
+- v5 では代わりに、v5 の分け方辞書（irodori-tts/wrapper/data/v5_token_splits.tsv）の語だけを割る。
+  1 トークンのままでは言えず、分けると言えると確かめた語を、割り方と一緒に書く（`語<TAB>片|片<TAB>確かめ方`）。
+  その語のトークンだけを片に置き換え、前後の区切りは変えない。v4 の FORCE_SPLITS は v5 には当てない。
+  セリフごとの `irodori_token_split` が `on` で、全体の境目が `none` でないときに効く。
+  最初の 19 語は 1 万文の調べ（work/v5_broad）で分けないと崩れた語を、この割り方で seed 11・22 に読ませ、
+  ASR（kana-whisper・Haas）と Gemini 4 Hydrogen（伏せて聞き比べ）で「分けないと崩れる seed がある・分けると崩れない」とした語
+  （work/v5_review/dict_check.py・dict_asr.py）。Hydrogen だけが崩れとした語は入れない。
+  人が聞いて決めるページは work/v5_review の /dict。辞書は同じ確かめ方で少しずつ足す。
   Large（T5Gemma 2）や 500M v3（llm-jp-3）など、別のトークナイザのモデルには当てない。
 - 3文字以下のトークンは分けない（3文字以下のカタカナ語は分けると悪化しやすい）。
 - 境目より上でも、文の中で言えない語は `FORCE_SPLITS`（`token_split.py`）に割り方を書いて

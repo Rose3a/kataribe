@@ -311,6 +311,10 @@ export type IrodoriTokenSplitState = {
   threshold: IrodoriTokenSplitThreshold;
   /** true なら、v4 Small 系（modernbert-ja）のモデルで、境目が none でなければ当てる。 */
   applies: boolean;
+  /** true なら、v5 のモデルで、境目の代わりに v5 の分け方辞書の語だけを分ける。古いエンジンは返さない。 */
+  listed?: boolean;
+  /** v5 の分け方辞書の語数（listed のとき）。古いエンジンは返さない。 */
+  listedWords?: number;
   modelTokenizer: string | null;
   /** 文節の頭でも分ける設定か。古いエンジンは返さない。 */
   bunsetsu?: boolean;

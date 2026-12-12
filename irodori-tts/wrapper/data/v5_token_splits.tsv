@@ -1,0 +1,30 @@
+# v5 で分けて読ませる語（v5 の分け方辞書。token_split.load_v5_splits が読む）。
+# v5 には出現度の境目（-13 など）を当てない。1 トークンのままでは言えず、分けると言えると確かめた語だけを書き、
+# モデルに渡すときにその語のトークンだけを片に割る（前後の区切りは変えない）。確かめながら少しずつ足す。
+# 列: 語<TAB>分け方（片を | で区切る。つなげると語になること）<TAB>確かめ方
+# 確かめ方（2026-12-12、kataribe/work/v5_broad・v5_review の dict_check.py・dict_asr.py）: 1 万文で分けないと崩れた語を、
+# この割り方（その語だけを割る）で seed 11・22 に読ませ、ASR 2 つ（kana-whisper は崩れ・字の読み・抜けだけ数え、音訓の選び違いは数えない／Haas）と
+# Gemini 4 Hydrogen（分けない・分けるを伏せて聞き比べ）にかけた。ASR が崩れを見つけず Hydrogen だけが崩れとした語は入れない
+# （英字の語は classify が数えないので、kana-whisper の書き起こしを見て決めた）。
+労働基準監督署	労働|基準|監督|署	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 kana-whisper・Haas・Hydrogen。分けると 3 つとも崩れなし
+慶應義塾大学	慶應|義塾|大学	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 kana-whisper・Haas・Hydrogen。分けると 3 つとも崩れなし
+本サービスの利用	本サービス|の利用	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 kana-whisper・Haas・Hydrogen。分けると 3 つとも崩れなし
+する方が	する|方が	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 kana-whisper・Haas・Hydrogen。分けると seed 11 で Haas だけ 方 の「オ」抜け（kana-whisper・Hydrogen は崩れなし）
+キン肉マン	キン|肉|マン	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 kana-whisper・Haas・Hydrogen。分けると 3 つとも崩れなし
+サラダ油	サラダ|油	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Hydrogen／seed 22 kana-whisper・Hydrogen。分けると 3 つとも崩れなし
+対応致します	対応|致します	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 kana-whisper・Haas・Hydrogen。分けると 3 つとも崩れなし
+椎間板ヘルニア	椎|間|板|ヘル|ニア	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 kana-whisper・Haas・Hydrogen。分けると 3 つとも崩れなし
+被相続人	被|相続人	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 kana-whisper・Haas・Hydrogen。分けると 3 つとも崩れなし
+アクセス解析	アクセス|解析	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 なし。分けると 3 つとも崩れなし
+オンライン授業	オンライン|授業	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 なし。分けると 3 つとも崩れなし
+一人当たり	一人|当たり	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 なし。分けると 3 つとも崩れなし
+何卒ご了承	何卒|ご了承	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 Hydrogen。分けると 3 つとも崩れなし
+温室効果ガス	温室|効果|ガス	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Hydrogen／seed 22 なし。分けると 3 つとも崩れなし
+表現の自由	表現|の自由	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Haas・Hydrogen／seed 22 なし。分けると 3 つとも崩れなし
+DirectX	Direct|X	2026-12-12 分けないと崩れ: seed 11 Hydrogen／seed 22 Hydrogen。kana-whisper の書き起こしも分けないと ダラクテ ックス（英字は自動では数えない）。分けると 3 つとも崩れなし
+Gbps	G|bps	2026-12-12 分けないと崩れ: seed 11 Hydrogen／seed 22 Hydrogen。kana-whisper の書き起こしも分けないと ギアイベス・ビエビス（英字は自動では数えない）。分けると 3 つとも崩れなし
+ご利用のお客様	ご利用|のお客様	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Hydrogen／seed 22 なし。分けると 3 つとも崩れなし
+努めてまいります	努め|て|まいります	2026-12-12 分けないと崩れ: seed 11 kana-whisper・Hydrogen／seed 22 なし。分けると 3 つとも崩れなし
+# 外した候補（2026-12-12）: に入ろう（Hydrogen だけが分けないと崩れ・ASR は 2 つとも崩れなし）、
+# できる方（分けないと seed 11 で 3 つとも 方→コト だが、分けても seed 11 で kana-whisper が 方→ハタ と崩れ）、
+# ゴーレム（kana-whisper だけ seed 11 で ゴコレム）、エスカレーター（Hydrogen だけ seed 22 で語尾の ー 抜け）。

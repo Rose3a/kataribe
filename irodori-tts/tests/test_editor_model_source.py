@@ -252,7 +252,7 @@ class ModelInfoTests(unittest.TestCase):
         small = {"textTokenizerRepo": "sbintuitions/modernbert-ja-310m"}
         large = {"textTokenizerRepo": "google/t5gemma-2-1b-1b"}
         self.assertEqual(adapter.token_split_state({"token_split_threshold": "-12"}, small),
-                         {"threshold": "-12", "applies": True,
+                         {"threshold": "-12", "applies": True, "listed": False, "listedWords": 0,
                           "modelTokenizer": "sbintuitions/modernbert-ja-310m",
                           "bunsetsu": False, "bunsetsuAvailable": bunsetsu.available()})
         self.assertTrue(adapter.token_split_state({"token_split_bunsetsu": True}, small)["bunsetsu"])
