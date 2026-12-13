@@ -121,6 +121,9 @@ class SamplingRequest:
     speaker_uncond_mode: str = "mask"
     t_schedule_mode: str = "linear"
     sway_coeff: float = -1.0
+    use_cfg_zero_star: bool = True
+    cfg_zero_init_steps: int = 1
+    rf_solver: str | None = None
 
     # --- decoding
     # "sequential" decodes one candidate at a time, "batch" all at once.
@@ -279,6 +282,9 @@ def batch_compatibility_key(
         req.speaker_uncond_mode,
         req.t_schedule_mode,
         req.sway_coeff,
+        req.use_cfg_zero_star,
+        req.cfg_zero_init_steps,
+        req.rf_solver,
         req.max_text_len,
         req.speaker_kind,
         req.voice_caption is not None and req.voice_caption.strip() != "",
@@ -343,6 +349,8 @@ class RequestPlan:
     # True when encoded_conditions.text already matches condition_batch["text_ids"]
     # (False for continuations where Duration Predictor saw only the new text).
     encoded_text_matches_conditioning: bool = False
+    # Pre-encoded untagged transcript (state, mask) aligned with encoded_conditions.text.
+    encoded_untagged_text: tuple[torch.Tensor, torch.Tensor] | None = None
     # (frames, latent_dim) on the CPU: the most recent audio before the target; no frames
     # without a continuation.
     history_latent: torch.Tensor | None = None

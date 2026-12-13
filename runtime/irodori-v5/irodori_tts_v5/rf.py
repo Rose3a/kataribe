@@ -8,6 +8,7 @@ model predicts the velocity ``noise - x0``.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable
 from dataclasses import replace
 from typing import NamedTuple
@@ -21,6 +22,7 @@ from .speaker_inversion import SPEAKER_INVERSION_UNCOND_MODES
 
 # Sampling starts just below t=1.
 _INITIAL_T = 0.999
+RF_SOLVERS = frozenset({"euler", "heun", "ab2", "tail_reuse"})
 
 
 def _make_rng(seed: int, device: torch.device) -> tuple[torch.Generator, torch.device]:
@@ -80,6 +82,50 @@ def sample_stratified_logit_normal_t(
 def rf_interpolate(x0: torch.Tensor, noise: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     """Straight line interpolation x_t = (1-t) x0 + t z for x0, z (B, S, D) and t (B,)."""
     return (1.0 - t[:, None, None]) * x0 + t[:, None, None] * noise
+
+
+CFG_ZERO_INIT_MAX_DT: float = 0.05
+
+
+def cfg_zero_skip_steps(
+    t_schedule: torch.Tensor,
+    use_cfg_zero_star: bool = True,
+    cfg_zero_init_steps: int = 1,
+    max_dt: float = CFG_ZERO_INIT_MAX_DT,
+) -> int:
+    """Number of leading Zero-Init steps to skip for CFG-Zero*.
+
+    Skips up to ``cfg_zero_init_steps`` initial steps only while each skipped
+    step covers less than ``max_dt`` (default 5%) of the schedule and at least
+    one step remains, so linear or very-low-step (e.g. 4-step) schedules safely
+    fall back to s* scaling without skipping a large initial jump.
+    """
+    if not use_cfg_zero_star:
+        return 0
+    num_steps = int(t_schedule.numel()) - 1
+    want = max(0, int(cfg_zero_init_steps))
+    if want <= 0 or num_steps <= want:
+        return 0
+    skip = 0
+    for i in range(want):
+        dt = float((t_schedule[i] - t_schedule[i + 1]).item())
+        if dt < max_dt:
+            skip += 1
+        else:
+            break
+    return skip
+
+
+def _cfg_zero_scale(
+    v_cond: torch.Tensor,
+    v_uncond: torch.Tensor,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    vc = v_cond.float().reshape(v_cond.shape[0], -1)
+    vu = v_uncond.float().reshape(v_uncond.shape[0], -1)
+    dot = (vc * vu).sum(dim=-1, keepdim=True)
+    denom = (vu * vu).sum(dim=-1, keepdim=True).clamp_min(eps)
+    return (dot / denom).view(-1, 1, 1).to(v_cond.dtype)
 
 
 def rf_velocity_target(x0: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
@@ -230,6 +276,9 @@ def sample_euler_rf_cfg(
     speaker_kv_min_t: float | None = None,
     t_schedule_mode: str = "linear",
     sway_coeff: float = -1.0,
+    use_cfg_zero_star: bool = True,
+    cfg_zero_init_steps: int = 1,
+    rf_solver: str | None = None,
     step_callback: Callable[[int, int], None] | None = None,
 ) -> torch.Tensor:
     """
@@ -298,6 +347,13 @@ def sample_euler_rf_cfg(
             "Expected one of: independent, alternating."
         )
     independent = cfg_guidance_mode == "independent"
+    solver = (
+        os.environ.get("IRODORI_RF_SOLVER", "euler") if rf_solver is None else str(rf_solver)
+    ).strip().lower()
+    if solver not in RF_SOLVERS:
+        raise ValueError(
+            f"Unsupported rf_solver={rf_solver!r}. Expected one of: {sorted(RF_SOLVERS)}."
+        )
 
     t_schedule = _time_schedule(num_steps, t_schedule_mode, sway_coeff, device)
     times = t_schedule[:-1].tolist()
@@ -426,14 +482,25 @@ def sample_euler_rf_cfg(
             tt.repeat(mult) if pack.rows is None else tt[pack.rows],
             pack.latent_mask,
         ).split(pack.sizes, dim=0)
-        v = velocities[0]
+        v_cond = velocities[0]
+        v = v_cond
         for name, dropped_velocity in zip(active, velocities[1:], strict=True):
             scale = tag_coefs[i] if name == "tag" else scales[name]
             if name == "tag" and tag_rows is not None:
-                correction = scale * (velocities[0][tag_rows] - dropped_velocity)
+                # NOTE: `dropped_velocity` on the tag branch is `v_untagged` (which still carries
+                # the full spoken transcript), NOT an unconditional null branch. Applying s* here
+                # would break the `text*(untagged-null) + tag*(full-untagged)` cancellation and
+                # subtract spoken-word energy whenever tags add vocal events.
+                correction = scale * (v_cond[tag_rows] - dropped_velocity)
                 v = v.index_add(0, tag_rows, correction)
+            elif name == "tag":
+                v = v + scale * (v_cond - dropped_velocity)
             else:
-                v = v + scale * (velocities[0] - dropped_velocity)
+                if use_cfg_zero_star:
+                    s_star = _cfg_zero_scale(v_cond, dropped_velocity)
+                    v = v + scale * (v_cond - s_star * dropped_velocity)
+                else:
+                    v = v + scale * (v_cond - dropped_velocity)
         return v
 
     def alternating_velocity(i, active, x_t, tt):
@@ -448,38 +515,90 @@ def sample_euler_rf_cfg(
         ]
         name = turns[i % len(turns)]
         if name in active:
-            v = v + scales[name] * (full - evaluate(name, x_t, tt, latent_mask))
+            uncond = evaluate(name, x_t, tt, latent_mask)
+            if use_cfg_zero_star:
+                s_star = _cfg_zero_scale(full, uncond)
+                v = v + scales[name] * (full - s_star * uncond)
+            else:
+                v = v + scales[name] * (full - uncond)
         if name == "text" and "tag" in active:
             if tag_rows is None:
-                v = v + tag_coefs[i] * (full - evaluate("tag", x_t, tt, latent_mask))
+                plain = evaluate("tag", x_t, tt, latent_mask)
+                v = v + tag_coefs[i] * (full - plain)
             else:
                 plain = evaluate("tag", x_t[tag_rows], tt[tag_rows], latent_mask[tag_rows])
                 v = v.index_add(0, tag_rows, tag_coefs[i] * (full[tag_rows] - plain))
         return v
+
+    def step_velocity(i_step, active_names, x_in, t_val):
+        tt_in = torch.full((batch_size,), t_val, device=device, dtype=dtype)
+        if not active_names:
+            v_out = evaluate("cond", x_in, tt_in, latent_mask)
+        elif independent:
+            v_out = independent_velocity(i_step, active_names, x_in, tt_in)
+        else:
+            v_out = alternating_velocity(i_step, active_names, x_in, tt_in)
+        if rescale_k is not None and rescale_sigma is not None:
+            v_out = temporal_score_rescale(
+                v_pred=v_out,
+                x_t=x_in,
+                t=t_val,
+                rescale_k=float(rescale_k),
+                rescale_sigma=float(rescale_sigma),
+            )
+        return v_out
+
+    skip_steps = cfg_zero_skip_steps(
+        t_schedule,
+        use_cfg_zero_star=use_cfg_zero_star,
+        cfg_zero_init_steps=cfg_zero_init_steps,
+    )
+    prev_v: torch.Tensor | None = None
+    prev_dt: float | None = None
+    prev_active: tuple[str, ...] | None = None
+    unguided_tail_count = 0
 
     for i in range(num_steps):
         if step_callback is not None:
             step_callback(i, num_steps)
         t = t_schedule[i]
         t_next = t_schedule[i + 1]
-        tt = torch.full((batch_size,), t, device=device, dtype=dtype)
+        if i < skip_steps:
+            # CFG-Zero* Zero-Init: v = 0 leaves x_t unchanged, skipping the DiT call.
+            if (
+                speaker_kv_active
+                and speaker_kv_min_t is not None
+                and (t_next < speaker_kv_min_t)
+                and (t >= speaker_kv_min_t)
+            ):
+                for kv in context_kv.values():
+                    scale_speaker_kv(kv, 1.0 / float(speaker_kv_scale), speaker_kv_max_layers)
+                speaker_kv_active = False
+            continue
 
+        dt = t_next - t
+        dt_f = float(dt.item())
         active = active_per_step[i]
-        if not active:
-            v = evaluate("cond", x_t, tt, latent_mask)
-        elif independent:
-            v = independent_velocity(i, active, x_t, tt)
-        else:
-            v = alternating_velocity(i, active, x_t, tt)
 
-        if rescale_k is not None and rescale_sigma is not None:
-            v = temporal_score_rescale(
-                v_pred=v,
-                x_t=x_t,
-                t=t,
-                rescale_k=float(rescale_k),
-                rescale_sigma=float(rescale_sigma),
-            )
+        if solver == "tail_reuse" and not active:
+            unguided_tail_count += 1
+            if unguided_tail_count >= 2 and (unguided_tail_count % 2 == 0) and prev_v is not None:
+                x_t = x_t + prev_v * dt
+                continue
+        else:
+            unguided_tail_count = 0
+
+        v = step_velocity(i, active, x_t, t)
+
+        if solver == "heun" and float(t_next.item()) > 1e-4:
+            x_pred = x_t + v * dt
+            v_next = step_velocity(i, active, x_pred, t_next)
+            v_eff = 0.5 * (v + v_next)
+        elif solver == "ab2" and prev_v is not None and prev_dt is not None and active == prev_active:
+            ratio = min(max(dt_f / prev_dt, 0.0), 1.5)
+            v_eff = (1.0 + 0.5 * ratio) * v - (0.5 * ratio) * prev_v
+        else:
+            v_eff = v
 
         if (
             speaker_kv_active
@@ -491,7 +610,10 @@ def sample_euler_rf_cfg(
                 scale_speaker_kv(kv, 1.0 / float(speaker_kv_scale), speaker_kv_max_layers)
             speaker_kv_active = False
 
-        x_t = x_t + v * (t_next - t)
+        x_t = x_t + v_eff * dt
+        prev_v = v
+        prev_dt = dt_f
+        prev_active = active
 
     if step_callback is not None:
         step_callback(num_steps, num_steps)

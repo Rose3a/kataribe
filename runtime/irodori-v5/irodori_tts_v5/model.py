@@ -9,6 +9,7 @@ second. Flow time runs from 1 (noise) to 0 (data).
 from __future__ import annotations
 
 import copy
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import replace
 
@@ -36,6 +37,16 @@ from .speaker_inversion import SpeakerInversionEmbedding
 # Projected keys and values of the condition contexts, one tuple per diffusion block
 # (see JointAttention.project_context).
 ContextKV = list[tuple[torch.Tensor, ...]]
+_TEXT_BUCKETS = (32, 64, 128, 256, 512, 1024)
+_CAPTION_BUCKETS = (16, 32, 64, 128, 256)
+_CAPTION_CACHE_MAX = 64
+
+
+def _bucket_len(seq_len: int, buckets: tuple[int, ...] = _TEXT_BUCKETS) -> int:
+    for b in buckets:
+        if seq_len <= b:
+            return b
+    return seq_len
 
 
 class JointAttention(nn.Module):
@@ -78,7 +89,11 @@ class JointAttention(nn.Module):
         self.wk_latent = nn.Linear(cfg.prefix_dim, dim, bias=False)
         self.wv_latent = nn.Linear(cfg.prefix_dim, dim, bias=False)
 
-    def project_context(self, conditions: Conditions) -> tuple[torch.Tensor, ...]:
+    def project_context(
+        self,
+        conditions: Conditions,
+        present: tuple[bool, ...] | None = None,
+    ) -> tuple[torch.Tensor, ...]:
         """Projected keys/values of every context, in the order (text, speaker, voice,
         style, preceding audio). Samplers rely on entries 2 and 3 being the speaker's.
 
@@ -87,10 +102,14 @@ class JointAttention(nn.Module):
         head_shape = (self.heads, self.head_dim)
         projected = []
         skip_empty = not self.training
-        for name in CONDITION_NAMES:
+        for idx, name in enumerate(CONDITION_NAMES):
             state = getattr(conditions, name)
-            mask = getattr(conditions, name + "_mask")
-            if skip_empty and not bool(mask.any()):
+            has_any = (
+                present[idx]
+                if (skip_empty and present is not None)
+                else (bool(getattr(conditions, name + "_mask").any()) if skip_empty else True)
+            )
+            if skip_empty and not has_any:
                 zeros = state.new_zeros((*state.shape[:2], self.heads, self.head_dim))
                 projected.append(zeros)
                 projected.append(zeros)
@@ -98,7 +117,12 @@ class JointAttention(nn.Module):
             wk, wv = getattr(self, "wk_" + name), getattr(self, "wv_" + name)
             projected.append(self.k_norm(wk(state).unflatten(-1, head_shape)))
             projected.append(wv(state).unflatten(-1, head_shape))
-        if skip_empty and not bool(conditions.prefix_mask.any()):
+        has_prefix = (
+            present[4]
+            if (skip_empty and present is not None and len(present) > 4)
+            else (bool(conditions.prefix_mask.any()) if skip_empty else True)
+        )
+        if skip_empty and not has_prefix:
             p_zeros = conditions.prefix.new_zeros(
                 (*conditions.prefix.shape[:2], self.heads, self.head_dim)
             )
@@ -472,7 +496,11 @@ class TextToLatentRFDiT(nn.Module):
         """Outside plain RF training (see :meth:`set_train_mode`), keep the child modules
         without trainable parameters in eval mode: dropout must not perturb frozen parts."""
         super().train(mode)
-        if mode and self._train_mode != "rf":
+        if mode:
+            cache = self.__dict__.get("_caption_cache")
+            if cache is not None:
+                cache.clear()
+        if mode and getattr(self, "_train_mode", "rf") != "rf":
             for module in self.children():
                 if not any(p.requires_grad for p in module.parameters()):
                     module.eval()
@@ -494,11 +522,58 @@ class TextToLatentRFDiT(nn.Module):
         state = projector(backbone, ids, safe_mask)
         return state * mask[:, :, None]
 
-    def encode_text(self, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        """Transcript states (B, S, text_dim) for token IDs and their mask, both (B, S)."""
+    def _encode_text_bucketed(self, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         return self.text_norm(
             self._encode_tokens(self.text_encoder, self.pretrained_text_backbone, ids, mask)
         )
+
+    def encode_text(self, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Transcript states (B, S, text_dim) for token IDs and their mask, both (B, S)."""
+        if not self.training and ids.is_cuda and getattr(self, "peft_config", None) is None:
+            seq_len = int(ids.shape[1])
+            bucket = _bucket_len(seq_len, _TEXT_BUCKETS)
+            if bucket > seq_len:
+                pad = bucket - seq_len
+                ids_b = F.pad(ids, (0, pad), value=0)
+                mask_b = F.pad(mask, (0, pad), value=False)
+                return self._encode_text_bucketed(ids_b, mask_b)[:, :seq_len]
+        return self._encode_text_bucketed(ids, mask)
+
+    def _encode_caption_cached(
+        self,
+        kind: str,
+        projector: PretrainedConditionProjector,
+        norm: RMSNorm,
+        ids: torch.Tensor,
+        mask: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if self.training or getattr(self, "peft_config", None) is not None:
+            return norm(self._encode_tokens(projector, self.pretrained_caption_backbone, ids, mask))
+        bsz, seq_len = int(ids.shape[0]), int(ids.shape[1])
+        single_unique = bsz == 1 or bool(
+            (ids[1:] == ids[:1]).all() and (mask[1:] == mask[:1]).all()
+        )
+        if not single_unique:
+            return norm(self._encode_tokens(projector, self.pretrained_caption_backbone, ids, mask))
+        key = (kind, tuple(ids[0].tolist()), tuple(mask[0].tolist()), dtype)
+        cache: OrderedDict | None = self.__dict__.get("_caption_cache")
+        if cache is None:
+            cache = OrderedDict()
+            self.__dict__["_caption_cache"] = cache
+        cached = cache.get(key)
+        if cached is not None:
+            cache.move_to_end(key)
+            out = cached.to(device=ids.device, dtype=dtype)
+            return out if bsz == 1 else out.expand(bsz, -1, -1).contiguous()
+        one_ids, one_mask = ids[:1], mask[:1]
+        out_1 = norm(
+            self._encode_tokens(projector, self.pretrained_caption_backbone, one_ids, one_mask)
+        ).to(dtype=dtype)
+        cache[key] = out_1.detach().cpu()
+        if len(cache) > _CAPTION_CACHE_MAX:
+            cache.popitem(last=False)
+        return out_1 if bsz == 1 else out_1.expand(bsz, -1, -1).contiguous()
 
     def encode_untagged_text(
         self,
@@ -583,7 +658,11 @@ class TextToLatentRFDiT(nn.Module):
         return state, patch_mask, positions, target_start
 
     def encode_conditions(
-        self, batch: Mapping[str, torch.Tensor], *, include_prefix: bool = True
+        self,
+        batch: Mapping[str, torch.Tensor],
+        *,
+        include_prefix: bool = True,
+        preencoded_text: torch.Tensor | None = None,
     ) -> Conditions:
         """Encode a collated batch.
 
@@ -596,32 +675,36 @@ class TextToLatentRFDiT(nn.Module):
         placeholder patch) and the target start is the batch's ``target_start``: the
         Duration Predictor does not use it, and the sampler encodes it separately.
         """
-        text = self.encode_text(batch["text_ids"], batch["text_mask"])
+        text = (
+            preencoded_text
+            if preencoded_text is not None
+            else self.encode_text(batch["text_ids"], batch["text_mask"])
+        )
         if not self.training and not bool(batch["voice_mask"].any()):
             voice = text.new_zeros(
                 batch["voice_ids"].shape[0], batch["voice_ids"].shape[1], self.cfg.caption_dim
             )
         else:
-            voice = self.caption_norm(
-                self._encode_tokens(
-                    self.caption_encoder,
-                    self.pretrained_caption_backbone,
-                    batch["voice_ids"],
-                    batch["voice_mask"],
-                )
+            voice = self._encode_caption_cached(
+                "voice",
+                self.caption_encoder,
+                self.caption_norm,
+                batch["voice_ids"],
+                batch["voice_mask"],
+                text.dtype,
             )
         if not self.training and not bool(batch["style_mask"].any()):
             style = text.new_zeros(
                 batch["style_ids"].shape[0], batch["style_ids"].shape[1], self.cfg.caption_dim
             )
         else:
-            style = self.style_norm(
-                self._encode_tokens(
-                    self.style_encoder,
-                    self.pretrained_caption_backbone,
-                    batch["style_ids"],
-                    batch["style_mask"],
-                )
+            style = self._encode_caption_cached(
+                "style",
+                self.style_encoder,
+                self.style_norm,
+                batch["style_ids"],
+                batch["style_mask"],
+                text.dtype,
             )
         speaker, speaker_mask = self._encode_speaker(batch, text)
         if include_prefix:
@@ -648,10 +731,111 @@ class TextToLatentRFDiT(nn.Module):
             target_start,
         )
 
+    def _project_context_static(
+        self,
+        text: torch.Tensor,
+        speaker: torch.Tensor,
+        voice: torch.Tensor,
+        style: torch.Tensor,
+        present4: tuple[bool, bool, bool, bool],
+    ) -> list[tuple[torch.Tensor, ...]]:
+        states = (text, speaker, voice, style)
+        out: list[tuple[torch.Tensor, ...]] = []
+        for block in self.blocks:
+            attn = block.attention
+            head_shape = (attn.heads, attn.head_dim)
+            projected = []
+            for state, name, has_any in zip(states, CONDITION_NAMES, present4):
+                if not has_any:
+                    zeros = state.new_zeros((*state.shape[:2], attn.heads, attn.head_dim))
+                    projected.append(zeros)
+                    projected.append(zeros)
+                else:
+                    wk, wv = getattr(attn, "wk_" + name), getattr(attn, "wv_" + name)
+                    projected.append(attn.k_norm(wk(state).unflatten(-1, head_shape)))
+                    projected.append(wv(state).unflatten(-1, head_shape))
+            out.append(tuple(projected))
+        return out
+
     def project_context(self, conditions: Conditions) -> ContextKV:
         """Every block's projected condition keys/values, to pass to :meth:`velocity` as
         ``context_kv`` when the same conditions are evaluated repeatedly."""
-        return [block.attention.project_context(conditions) for block in self.blocks]
+        if self.training:
+            return [block.attention.project_context(conditions) for block in self.blocks]
+        flags = torch.stack(
+            (
+                conditions.text_mask.any(),
+                conditions.speaker_mask.any(),
+                conditions.voice_mask.any(),
+                conditions.style_mask.any(),
+                conditions.prefix_mask.any(),
+            )
+        )
+        present = tuple(bool(v) for v in flags.tolist())
+        if (
+            conditions.text.is_cuda
+            and not present[4]
+            and getattr(self, "peft_config", None) is None
+            and len(self.blocks) > 0
+        ):
+            t_len = int(conditions.text.shape[1])
+            v_len = int(conditions.voice.shape[1])
+            s_len = int(conditions.style.shape[1])
+            t_b = _bucket_len(t_len, _TEXT_BUCKETS)
+            v_b = _bucket_len(v_len, _CAPTION_BUCKETS) if present[2] else 1
+            s_b = _bucket_len(s_len, _CAPTION_BUCKETS) if present[3] else 1
+            text_in = (
+                F.pad(conditions.text, (0, 0, 0, t_b - t_len)) if t_b > t_len else conditions.text
+            )
+            spk_in = conditions.speaker if present[1] else conditions.speaker[:, :1]
+            voice_in = (
+                (F.pad(conditions.voice, (0, 0, 0, v_b - v_len)) if v_b > v_len else conditions.voice)
+                if present[2]
+                else conditions.voice[:, :1]
+            )
+            style_in = (
+                (F.pad(conditions.style, (0, 0, 0, s_b - s_len)) if s_b > s_len else conditions.style)
+                if present[3]
+                else conditions.style[:, :1]
+            )
+            static_layers = self._project_context_static(
+                text_in, spk_in, voice_in, style_in, present[:4]
+            )
+            attn0 = self.blocks[0].attention
+            head_shape = (attn0.heads, attn0.head_dim)
+            spk_zeros = (
+                conditions.speaker.new_zeros((*conditions.speaker.shape[:2], *head_shape))
+                if not present[1]
+                else None
+            )
+            voice_zeros = (
+                conditions.voice.new_zeros((*conditions.voice.shape[:2], *head_shape))
+                if not present[2]
+                else None
+            )
+            style_zeros = (
+                conditions.style.new_zeros((*conditions.style.shape[:2], *head_shape))
+                if not present[3]
+                else None
+            )
+            p_zeros = conditions.prefix.new_zeros((*conditions.prefix.shape[:2], *head_shape))
+            result: ContextKV = []
+            for layer in static_layers:
+                kt, vt = layer[0][:, :t_len], layer[1][:, :t_len]
+                ks, vs = (layer[2], layer[3]) if present[1] else (spk_zeros, spk_zeros)
+                kv_c, vv_c = (
+                    (layer[4][:, :v_len], layer[5][:, :v_len])
+                    if present[2]
+                    else (voice_zeros, voice_zeros)
+                )
+                kst, vst = (
+                    (layer[6][:, :s_len], layer[7][:, :s_len])
+                    if present[3]
+                    else (style_zeros, style_zeros)
+                )
+                result.append((kt, vt, ks, vs, kv_c, vv_c, kst, vst, p_zeros, p_zeros))
+            return result
+        return [block.attention.project_context(conditions, present=present) for block in self.blocks]
 
     # ------------------------------------------------------------------ predictions
 

@@ -55,6 +55,7 @@ def generate_latents(
     rf_options: Mapping[str, Any] | None = None,
     step_callback: Callable[[int, int], None] | None = None,
     encoded_conditions: Any = None,
+    preencoded_untagged: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Generate every row in one pass with the ordinary RF/MF sampler.
 
@@ -91,27 +92,85 @@ def generate_latents(
     meanflow = model.cfg.flow_parameterization == "meanflow"
     guidance = CfgGuidance() if guidance is None else guidance
     with torch.inference_mode():
-        if encoded_conditions is not None:
-            conditions = encoded_conditions.drop_rows(batch)
-        else:
-            conditions = model.encode_conditions(batch, include_prefix=False).drop_rows(batch)
-        # Re-encode only the changed transcripts. Align text widths for packed CFG
-        # even if retokenization grows a sequence.
         untagged_mask = batch.get("untagged_mask")
-        tag_rows = untagged_mask.any(1) if untagged_mask is not None else None
+        tag_rows = (
+            untagged_mask.any(1)
+            if (untagged_mask is not None and untagged_mask.shape[1] > 0)
+            else None
+        )
         if tag_rows is not None and batch.get("text_drop") is not None:
             # A row without text has no tags to guide either.
             tag_rows = tag_rows & ~batch["text_drop"].to(tag_rows.device)
+        need_tag_branch = bool(
+            tag_rows is not None and tag_rows.any() and not meanflow and guidance.needs_tag_branch
+        )
+
         untagged = None
-        if tag_rows is not None and tag_rows.any() and not meanflow and guidance.needs_tag_branch:
-            conditions, state, mask = model.encode_untagged_text(
-                conditions, batch["untagged_ids"], untagged_mask, tag_rows
-            )
-            # Empty masks identify rows that need no tag-drop velocity.
-            text = torch.zeros_like(conditions.text)
-            text_mask = torch.zeros_like(conditions.text_mask)
-            text[tag_rows], text_mask[tag_rows] = state, mask
-            untagged = (text, text_mask)
+        if encoded_conditions is not None:
+            conditions = encoded_conditions.drop_rows(batch)
+            if need_tag_branch:
+                if (
+                    preencoded_untagged is not None
+                    and preencoded_untagged[0].shape[:2] == conditions.text.shape[:2]
+                ):
+                    text_u, mask_u = preencoded_untagged
+                    if batch.get("text_drop") is not None:
+                        keep = tag_rows[:, None]
+                        text_u = torch.where(keep[:, :, None], text_u, torch.zeros_like(text_u))
+                        mask_u = mask_u & keep
+                    untagged = (text_u, mask_u)
+                else:
+                    conditions, state, mask = model.encode_untagged_text(
+                        conditions, batch["untagged_ids"], untagged_mask, tag_rows
+                    )
+                    text = torch.zeros_like(conditions.text)
+                    text_mask = torch.zeros_like(conditions.text_mask)
+                    text[tag_rows], text_mask[tag_rows] = state, mask
+                    untagged = (text, text_mask)
+        else:
+            if need_tag_branch:
+                # Batch tagged and untagged transcripts into a single ModernBERT pass.
+                t_ids, t_mask = batch["text_ids"], batch["text_mask"]
+                u_ids, u_mask = batch["untagged_ids"][tag_rows], untagged_mask[tag_rows]
+                t_len, u_len = int(t_ids.shape[1]), int(u_ids.shape[1])
+                max_w = max(t_len, u_len)
+                t_ids_p = (
+                    torch.nn.functional.pad(t_ids, (0, max_w - t_len), value=0)
+                    if t_len < max_w
+                    else t_ids
+                )
+                t_mask_p = (
+                    torch.nn.functional.pad(t_mask, (0, max_w - t_len), value=False)
+                    if t_len < max_w
+                    else t_mask
+                )
+                u_ids_p = (
+                    torch.nn.functional.pad(u_ids, (0, max_w - u_len), value=0)
+                    if u_len < max_w
+                    else u_ids
+                )
+                u_mask_p = (
+                    torch.nn.functional.pad(u_mask, (0, max_w - u_len), value=False)
+                    if u_len < max_w
+                    else u_mask
+                )
+                both = model.encode_text(
+                    torch.cat((t_ids_p, u_ids_p), dim=0),
+                    torch.cat((t_mask_p, u_mask_p), dim=0),
+                )
+                pre_text = both[:bsz, :max_w]
+                batch_aligned = (
+                    {**batch, "text_mask": t_mask_p} if t_len < max_w else batch
+                )
+                conditions = model.encode_conditions(
+                    batch_aligned, include_prefix=False, preencoded_text=pre_text
+                ).drop_rows(batch_aligned)
+                text = torch.zeros_like(conditions.text)
+                text_mask = torch.zeros_like(conditions.text_mask)
+                text[tag_rows], text_mask[tag_rows] = both[bsz:, :max_w], u_mask_p
+                untagged = (text, text_mask)
+            else:
+                conditions = model.encode_conditions(batch, include_prefix=False).drop_rows(batch)
 
         histories = _crop_histories(
             batch, lengths, max_prefix_frames=max_prefix_frames, max_clip_frames=max_clip_frames

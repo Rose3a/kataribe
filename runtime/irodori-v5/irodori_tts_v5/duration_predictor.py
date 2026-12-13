@@ -21,6 +21,14 @@ from .layers import RMSNorm, SwiGLU
 
 # Largest |log| rate a duration scope tag can apply to its tokens.
 DURATION_MAX_LOG_RATE = 3.0
+_DURATION_BUCKETS = (32, 64, 128, 256, 512, 1024)
+
+
+def _bucket_seq_len(seq_len: int) -> int:
+    for b in _DURATION_BUCKETS:
+        if seq_len <= b:
+            return b
+    return seq_len
 
 
 def _ensure_nonempty_rows(
@@ -33,12 +41,19 @@ def _ensure_nonempty_rows(
             f"mask must have shape (B, S) matching x, got x={tuple(x.shape)} "
             f"mask={tuple(mask.shape)}"
         )
+    if x.shape[1] <= 0:
+        raise ValueError("Cannot predict a duration for an empty text sequence.")
     mask = mask.to(device=x.device, dtype=torch.bool)
+    if not torch.is_grad_enabled() and x.is_cuda:
+        # Sync-free path on GPU inference (also safe inside CUDA Graph capture).
+        empty = ~mask.any(dim=1)
+        x = x.masked_fill(empty[:, None, None], 0)
+        mask = mask.clone()
+        mask[:, 0] |= empty
+        return x, mask
     has_any = mask.any(dim=1)
     if bool(has_any.all()):
         return x, mask
-    if x.shape[1] <= 0:
-        raise ValueError("Cannot predict a duration for an empty text sequence.")
     x = x.clone()
     mask = mask.clone()
     x[~has_any] = 0
@@ -281,6 +296,18 @@ class DurationPredictor(nn.Module):
         speaker_vec = speaker_state[:, 0].to(device=device, dtype=dtype)
         return torch.where(has_speaker[:, None], speaker_vec, null_vec)
 
+    def _encode_duration_tokens(
+        self,
+        text_state: torch.Tensor,
+        speaker_vec: torch.Tensor,
+        voice_vec: torch.Tensor,
+        style_vec: torch.Tensor,
+    ) -> torch.Tensor:
+        h = self.token_input_proj(text_state)
+        for block in self.token_blocks:
+            h = block(h, speaker_vec, voice_vec, style_vec)
+        return h
+
     def _frames(
         self,
         text_state: torch.Tensor,
@@ -309,10 +336,14 @@ class DurationPredictor(nn.Module):
             speaker_state=speaker_state,
             has_speaker=has_speaker,
         )
-        h = self.token_input_proj(text_state)
-        for block in self.token_blocks:
-            h = block(h, speaker_vec, voice_vec, style_vec)
         batch_size, seq_len = text_mask.shape
+        if not self.training and text_state.is_cuda:
+            bucket = _bucket_seq_len(seq_len)
+            pad = bucket - seq_len
+            padded_state = F.pad(text_state, (0, 0, 0, pad)) if pad > 0 else text_state
+            h = self._encode_duration_tokens(padded_state, speaker_vec, voice_vec, style_vec)[:, :seq_len]
+        else:
+            h = self._encode_duration_tokens(text_state, speaker_vec, voice_vec, style_vec)
         layout = self.token_layout(text_ids, text_mask)
         rows = torch.arange(batch_size, device=h.device)[:, None].expand(batch_size, seq_len)[
             text_mask

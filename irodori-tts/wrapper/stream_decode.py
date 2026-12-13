@@ -85,7 +85,11 @@ class StreamingDecode:
         total = latent.shape[1]
         if sink is None:
             chunk = self.chunk_frames
-            if chunk is None or latent.shape[0] != 1 or total <= chunk + 2 * MARGIN:
+            if chunk is None:
+                return self.inner(latent)
+            if latent.shape[0] > 1:
+                return torch.cat([self(latent[i : i + 1]) for i in range(latent.shape[0])], dim=0)
+            if total <= chunk + 2 * MARGIN:
                 return self.inner(latent)
             return self._decode_windows(latent, windows(total, chunk, (chunk,)))
         if latent.shape[0] != 1 or total <= FIRST_FRAMES + MARGIN:

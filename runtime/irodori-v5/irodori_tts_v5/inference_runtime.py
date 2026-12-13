@@ -488,6 +488,9 @@ class InferenceRuntime:
                 **speaker_kv_options,
                 "t_schedule_mode": str(req.t_schedule_mode),
                 "sway_coeff": float(req.sway_coeff),
+                "use_cfg_zero_star": bool(req.use_cfg_zero_star),
+                "cfg_zero_init_steps": int(req.cfg_zero_init_steps),
+                "rf_solver": req.rf_solver,
             },
             used_seed=used_seed,
         )
@@ -789,23 +792,105 @@ class InferenceRuntime:
         hop_length = self._hop_length
         start = start_timer(self.model_device)
         # Same conditions as for generation, but only the new text.
+        cond_batch = plan.condition_batch
+        rows = int(new_text_ids.shape[0])
         duration_batch = {
-            **plan.condition_batch,
+            **cond_batch,
             "text_ids": new_text_ids,
             "text_mask": new_text_mask,
         }
         same_text = (
-            new_text_ids.shape == plan.condition_batch["text_ids"].shape
-            and bool(torch.equal(new_text_ids, plan.condition_batch["text_ids"]))
-            and bool(torch.equal(new_text_mask, plan.condition_batch["text_mask"]))
+            new_text_ids.shape == cond_batch["text_ids"].shape
+            and bool(torch.equal(new_text_ids, cond_batch["text_ids"]))
+            and bool(torch.equal(new_text_mask, cond_batch["text_mask"]))
+        )
+        untagged_mask = cond_batch.get("untagged_mask")
+        need_untagged = (
+            untagged_mask is not None
+            and untagged_mask.shape[1] > 0
+            and not self.is_meanflow
+            and plan.guidance.needs_tag_branch
+            and bool(untagged_mask[0].any())
         )
         with torch.inference_mode():
-            encoded = self.model.encode_conditions(duration_batch, include_prefix=False).drop_rows(
-                duration_batch
-            )
+            # Batch unique transcript variants (new_text, optional full continuation text,
+            # optional untagged text) into ONE ModernBERT forward pass instead of 2-3 passes,
+            # and broadcast across identical candidate rows.
+            seq_parts_ids = [new_text_ids[:1]]
+            seq_parts_mask = [new_text_mask[:1]]
+            full_idx = 0
+            if not same_text:
+                full_idx = len(seq_parts_ids)
+                seq_parts_ids.append(cond_batch["text_ids"][:1])
+                seq_parts_mask.append(cond_batch["text_mask"][:1])
+            untag_idx = -1
+            if need_untagged:
+                untag_idx = len(seq_parts_ids)
+                seq_parts_ids.append(cond_batch["untagged_ids"][:1])
+                seq_parts_mask.append(untagged_mask[:1])
+
+            if len(seq_parts_ids) == 1:
+                encoded_all = self.model.encode_text(seq_parts_ids[0], seq_parts_mask[0])
+            else:
+                max_w = max(t.shape[1] for t in seq_parts_ids)
+                pad_id = int(self.tokenizer.pad_token_id)
+                cat_ids = torch.cat(
+                    [
+                        torch.nn.functional.pad(t, (0, max_w - t.shape[1]), value=pad_id)
+                        if t.shape[1] < max_w
+                        else t
+                        for t in seq_parts_ids
+                    ],
+                    dim=0,
+                )
+                cat_mask = torch.cat(
+                    [
+                        torch.nn.functional.pad(m, (0, max_w - m.shape[1]), value=False)
+                        if m.shape[1] < max_w
+                        else m
+                        for m in seq_parts_mask
+                    ],
+                    dim=0,
+                )
+                encoded_all = self.model.encode_text(cat_ids, cat_mask)
+
+            def _expand_rows(tensor_1: torch.Tensor, length: int) -> torch.Tensor:
+                sliced = tensor_1[:, :length]
+                return sliced if rows == 1 else sliced.expand(rows, -1, -1).contiguous()
+
+            new_text_state = _expand_rows(encoded_all[0:1], int(new_text_ids.shape[1]))
+            encoded = self.model.encode_conditions(
+                duration_batch, include_prefix=False, preencoded_text=new_text_state
+            ).drop_rows(duration_batch)
             log_frames = self.model.duration_log_frames(encoded, new_text_ids)
+
+            if not same_text:
+                full_text_state = _expand_rows(
+                    encoded_all[full_idx : full_idx + 1], int(cond_batch["text_ids"].shape[1])
+                )
+                encoded = replace(
+                    encoded, text=full_text_state, text_mask=cond_batch["text_mask"]
+                )
+
+            plan.encoded_untagged_text = None
+            if untag_idx >= 0:
+                u_len = int(untagged_mask.shape[1])
+                u_state = _expand_rows(encoded_all[untag_idx : untag_idx + 1], u_len)
+                u_mask = untagged_mask
+                pad_diff = u_len - int(encoded.text.shape[1])
+                if pad_diff > 0:
+                    encoded = replace(
+                        encoded,
+                        text=torch.nn.functional.pad(encoded.text, (0, 0, 0, pad_diff)),
+                        text_mask=torch.nn.functional.pad(encoded.text_mask, (0, pad_diff)),
+                    )
+                elif pad_diff < 0:
+                    u_state = torch.nn.functional.pad(u_state, (0, 0, 0, -pad_diff))
+                    u_mask = torch.nn.functional.pad(u_mask, (0, -pad_diff))
+                plan.encoded_untagged_text = (u_state, u_mask)
+
         plan.encoded_conditions = encoded
-        plan.encoded_text_matches_conditioning = same_text
+        plan.encoded_text_matches_conditioning = True
         predicted_frames = torch.expm1(log_frames).float().mean().item()
         min_frames = max(1, math.ceil(plan.min_seconds * self.codec.sample_rate / hop_length))
         max_frames = math.inf if max_samples is None else max(1, max_samples // hop_length)
@@ -853,11 +938,12 @@ class InferenceRuntime:
             for key in first.condition_batch
         }
         encoded_conditions = None
+        preencoded_untagged = None
         if len(plans) == 1 and first.encoded_conditions is not None:
             encoded_conditions = first.encoded_conditions
+            preencoded_untagged = first.encoded_untagged_text
             if not first.encoded_text_matches_conditioning:
-                # Continuation: speaker/voice/style are already encoded; only re-encode the
-                # combined (original_text + new_text) transcript.
+                # Continuation fallback if encoded_conditions came from an external caller.
                 with torch.inference_mode():
                     full_text = self.model.encode_text(batch["text_ids"], batch["text_mask"])
                 encoded_conditions = replace(
@@ -865,6 +951,7 @@ class InferenceRuntime:
                 )
                 first.encoded_conditions = encoded_conditions
                 first.encoded_text_matches_conditioning = True
+                preencoded_untagged = None
         latents = generate_latents(
             self.model,
             batch,
@@ -883,6 +970,7 @@ class InferenceRuntime:
             rf_options=first.rf_options,
             step_callback=step_callback,
             encoded_conditions=encoded_conditions,
+            preencoded_untagged=preencoded_untagged,
         )
         stage = "sample_meanflow" if self.is_meanflow else "sample_rf"
         _record_stage(plans, stage, elapsed_seconds(start, self.model_device), log_fn)

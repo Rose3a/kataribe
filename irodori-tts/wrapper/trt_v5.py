@@ -86,30 +86,37 @@ def _gpu_supports_fp8() -> bool:
         return False
 
 
+def fp8_mode() -> str:
+    """'auto'（既定: SM 8.9+ の W8A8 モデルで FP8 自動利用）/ '1'（BF16・MeanFlow も FP8 化）/ '0'（無効）。"""
+    return os.environ.get("IRODORI_FP8", "auto").strip().lower()
+
+
 def plan_mode(checkpoint: Path | str, *, allow_adaln: bool = True) -> str:
-    """この v5 チェックポイントに対して使う plan 方式: 'adaln' / 'bf16' / 'fp8' / 'int4' / 'w8a8' / 'w8a8_bf16'。"""
+    """この v5 チェックポイントに対して使う plan 方式:
+    'adaln' / 'bf16' / 'fp8' / 'fp8_bf16' / 'int4' / 'w8a8' / 'w8a8_bf16'。
+    """
     quant = checkpoint_quantization(checkpoint)
     cfg = _read_config_json(checkpoint)
     flow = str(cfg.get("flow_parameterization") or "rf_velocity").strip().lower()
+    use_adaln = bool(
+        allow_adaln and flow != "meanflow" and os.environ.get("IRODORI_ADALN", "1") != "0"
+    )
+    fp8 = fp8_mode()
+    fp8_hw = fp8 != "0" and _gpu_supports_fp8()
     if quant == INT4_QUANTIZATION:
         return "int4"
     if quant == W8A8_QUANTIZATION and _has_trt_activation_scales(checkpoint):
-        if flow == "meanflow" or not allow_adaln or os.environ.get("IRODORI_ADALN", "1") == "0":
-            return "w8a8_bf16"
-        return "w8a8"
+        if fp8_hw:
+            return "fp8" if use_adaln else "fp8_bf16"
+        return "w8a8" if use_adaln else "w8a8_bf16"
     if quant is not None:
         raise RuntimeError(
             f"v5 の量子化形式 {quant!r} は TensorRT に対応していません（BF16・活性スケール付き W8A8・INT4 のみ対応）。"
             "NVIDIA (CUDA) を選んでください"
         )
-    if flow == "meanflow":
-        return "bf16"
-    if not allow_adaln or os.environ.get("IRODORI_ADALN", "1") == "0":
-        return "bf16"
-    fp8 = os.environ.get("IRODORI_FP8", "auto").strip().lower()
-    if fp8 == "1" and _gpu_supports_fp8():
-        return "fp8"
-    return "adaln"
+    if fp8_hw and fp8 == "1":
+        return "fp8" if use_adaln else "fp8_bf16"
+    return "adaln" if use_adaln else "bf16"
 
 
 def v5_sources(mode: str | None = None) -> dict[str, str]:
@@ -125,7 +132,7 @@ def v5_sources(mode: str | None = None) -> dict[str, str]:
     elif mode in ("w8a8", "w8a8_bf16"):
         files.append(BUILDER_DIR / "v5_int8_builder.py")
         files.append(BUILDER_DIR / "int8_builder.py")
-    elif mode == "fp8":
+    elif mode in ("fp8", "fp8_bf16"):
         files.append(BUILDER_DIR / "fp8_builder.py")
         files.append(BUILDER_DIR / "int8_builder.py")
     return {str(p.relative_to(BOX)): digest(p) for p in files if p.exists()}
@@ -210,6 +217,7 @@ def _ensure_plan_mode(checkpoint: Path | str, mode: str, progress, log) -> Path:
     stage_export = {
         "adaln": "v5 adaLN 事前計算の ONNX 変換",
         "fp8": "v5 adaLN 事前計算の FP8 ONNX 変換",
+        "fp8_bf16": "v5 FP8 ONNX 変換",
         "int4": "v5 INT4 ONNX 変換",
         "w8a8": "v5 adaLN 事前計算の W8A8 INT8 ONNX 変換",
         "w8a8_bf16": "v5 W8A8 INT8 ONNX 変換",
@@ -266,13 +274,30 @@ def _ensure_plan_mode(checkpoint: Path | str, mode: str, progress, log) -> Path:
 
 
 def ensure_plan(checkpoint: Path | str, progress, log) -> Path:
-    """v5 用の TensorRT plan を返す（無ければ構築）。adaLN 失敗時は素の BF16 にフォールバック。"""
+    """v5 用の TensorRT plan を返す（無ければ構築）。FP8 / adaLN 失敗時は下位方式へ段階的にフォールバック。"""
     mode = plan_mode(checkpoint, allow_adaln=True)
+    is_w8a8 = (
+        checkpoint_quantization(checkpoint) == W8A8_QUANTIZATION
+        and _has_trt_activation_scales(checkpoint)
+    )
     try:
         return _ensure_plan_mode(checkpoint, mode, progress, log)
     except Exception as exc:  # noqa: BLE001
-        if mode in ("adaln", "fp8"):
-            log(f"v5 {mode} plan の構築に失敗したため BF16 plan で再試行します: {exc}")
+        if mode == "fp8":
+            next_mode = "w8a8" if is_w8a8 else "adaln"
+            log(f"v5 fp8 plan の構築に失敗したため {next_mode} plan で再試行します: {exc}")
+            try:
+                return _ensure_plan_mode(checkpoint, next_mode, progress, log)
+            except Exception as exc2:  # noqa: BLE001
+                last_mode = "w8a8_bf16" if is_w8a8 else "bf16"
+                log(f"v5 {next_mode} plan の構築にも失敗したため {last_mode} plan で再試行します: {exc2}")
+                return _ensure_plan_mode(checkpoint, last_mode, progress, log)
+        if mode == "fp8_bf16":
+            next_mode = "w8a8_bf16" if is_w8a8 else "bf16"
+            log(f"v5 fp8_bf16 plan の構築に失敗したため {next_mode} plan で再試行します: {exc}")
+            return _ensure_plan_mode(checkpoint, next_mode, progress, log)
+        if mode == "adaln":
+            log(f"v5 adaln plan の構築に失敗したため BF16 plan で再試行します: {exc}")
             return _ensure_plan_mode(checkpoint, "bf16", progress, log)
         if mode == "w8a8":
             log(f"v5 w8a8 (adaLN) plan の構築に失敗したため adaLN なし W8A8 plan で再試行します: {exc}")
@@ -388,6 +413,31 @@ def v5_t_schedule(num_steps: int, mode: str, sway_coeff: float, device, init_sca
     return (1.0 - u) * init_scale
 
 
+def v5_cfg_zero_skip_steps(
+    num_steps: int,
+    mode: str = "linear",
+    sway_coeff: float = -1.0,
+    use_cfg_zero_star: bool = True,
+    cfg_zero_init_steps: int = 1,
+    max_dt: float = 0.05,
+) -> int:
+    """irodori_tts_v5.rf.cfg_zero_skip_steps と同じ条件で先頭の Zero-Init スキップ段数を返す。"""
+    if not use_cfg_zero_star:
+        return 0
+    n = int(num_steps)
+    want = max(0, int(cfg_zero_init_steps))
+    if want <= 0 or n <= want:
+        return 0
+    schedule = v5_t_schedule(n, mode, sway_coeff, "cpu")
+    skip = 0
+    for i in range(want):
+        if float((schedule[i] - schedule[i + 1]).item()) < max_dt:
+            skip += 1
+        else:
+            break
+    return skip
+
+
 def stack_v5_adaln_weights(model):
     import torch
 
@@ -469,8 +519,17 @@ class V5AdalnPrecompute:
         finally:
             del cond, weights
 
-    def begin(self, num_steps: int, mode: str = "linear", sway_coeff: float = -1.0, independent: bool = True):
-        steps = v5_t_schedule(int(num_steps), mode, sway_coeff, self.device)[:-1].to(self.dtype)
+    def begin(
+        self,
+        num_steps: int,
+        mode: str = "linear",
+        sway_coeff: float = -1.0,
+        independent: bool = True,
+        skip_steps: int = 0,
+    ):
+        steps = v5_t_schedule(int(num_steps), mode, sway_coeff, self.device)[int(skip_steps) : -1].to(
+            self.dtype
+        )
         table = self.table(steps)
         self.state = {
             "table": table,
@@ -545,7 +604,24 @@ def install_v5_sample_hook(model, precompute: V5AdalnPrecompute) -> None:
         mode = kwargs.get("t_schedule_mode", "linear")
         sway = kwargs.get("sway_coeff", -1.0)
         cfg_mode = str(kwargs.get("cfg_guidance_mode", "independent")).strip().lower()
-        pre.begin(num_steps, mode=mode, sway_coeff=sway, independent=(cfg_mode == "independent"))
+        raw_solver = kwargs.get("rf_solver")
+        solver = (
+            os.environ.get("IRODORI_RF_SOLVER", "euler") if raw_solver is None else str(raw_solver)
+        ).strip().lower()
+        skip_steps = v5_cfg_zero_skip_steps(
+            num_steps,
+            mode=mode,
+            sway_coeff=sway,
+            use_cfg_zero_star=bool(kwargs.get("use_cfg_zero_star", True)),
+            cfg_zero_init_steps=int(kwargs.get("cfg_zero_init_steps", 1)),
+        )
+        pre.begin(
+            num_steps,
+            mode=mode,
+            sway_coeff=sway,
+            independent=(cfg_mode == "independent" and solver in ("euler", "ab2")),
+            skip_steps=skip_steps,
+        )
         try:
             return original(m, *args, **kwargs)
         finally:

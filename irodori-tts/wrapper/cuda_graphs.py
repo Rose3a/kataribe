@@ -48,12 +48,25 @@ def _rebuild(template, tensors):
     return template
 
 
+def _non_tensor_key(value):
+    if isinstance(value, (bool, int, float, str, bytes, type(None))):
+        return ('val', type(value), value)
+    if isinstance(value, tuple):
+        try:
+            hash(value)
+            return ('tuple', tuple(_non_tensor_key(item) for item in value))
+        except TypeError:
+            pass
+    return ('obj', id(value))
+
+
 class GraphedCall:
     """Replay ``fn(*args)`` from a CUDA graph keyed on the tensor signature.
 
-    Non-tensor arguments are part of the key (by identity), tensors are copied
-    into static inputs.  Returned tensors are clones, so results of earlier
-    calls stay valid while the graph is replayed again.
+    Non-tensor arguments are part of the key (by value when hashable, else by
+    identity), tensors are copied into static inputs.  Returned tensors are
+    clones, so results of earlier calls stay valid while the graph is replayed
+    again.
     """
 
     def __init__(self, fn, name, max_graphs=4, log=None):
@@ -66,7 +79,7 @@ class GraphedCall:
     @staticmethod
     def _key(names, values):
         return names, tuple((tuple(v.shape), v.dtype, v.device) if isinstance(v, torch.Tensor)
-                            else ('obj', id(v)) for v in values)
+                            else _non_tensor_key(v) for v in values)
 
     def __call__(self, *args, **kwargs):
         names = tuple(sorted(kwargs))
@@ -192,6 +205,23 @@ def install(model, log=None):
     Returns the installed wrappers (for statistics and tests).
     """
     wrappers = {}
+    if hasattr(model, 'project_context'):
+        # Irodori-TTS v5: bucketed text encoder, duration SwiGLU blocks, and 12-layer static KV projections.
+        if hasattr(model, '_encode_text_bucketed'):
+            text_wrap = GraphedCall(model._encode_text_bucketed, 'v5_text_encoder', max_graphs=12, log=log)
+            model._encode_text_bucketed = text_wrap
+            wrappers['text_encoder'] = text_wrap
+        predictor = getattr(model, 'duration_predictor', None)
+        if predictor is not None and hasattr(predictor, '_encode_duration_tokens'):
+            dp_wrap = GraphedCall(predictor._encode_duration_tokens, 'v5_duration_tokens', max_graphs=12, log=log)
+            predictor._encode_duration_tokens = dp_wrap
+            wrappers['duration_predictor'] = dp_wrap
+        if hasattr(model, '_project_context_static'):
+            kv_wrap = GraphedCall(model._project_context_static, 'v5_context_kv', max_graphs=12, log=log)
+            model._project_context_static = kv_wrap
+            wrappers['context_kv'] = kv_wrap
+        return wrappers
+
     predictor = getattr(model, 'duration_predictor', None)
     if predictor is not None:
         _make_mask_helper_capturable(predictor)

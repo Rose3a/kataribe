@@ -674,6 +674,15 @@ class TorchBackend:
             torch.cuda.empty_cache()
             print(f"[torch] low VRAM: moved {moved / 2**20:.0f} MB of reference-only weights to CPU RAM",
                   file=sys.stderr, flush=True)
+        elif (
+            getattr(self, "generation", "v4") == "v5"
+            and os.environ.get("IRODORI_CAPTION_ON_GPU", "0") != "1"
+        ):
+            moved = vram_trim.park_caption_backbone_swapped(self.runtime.model, "cuda")
+            if moved:
+                torch.cuda.empty_cache()
+                print(f"[torch] v5: parked {moved / 2**20:.0f} MB caption backbone on pinned CPU RAM",
+                      file=sys.stderr, flush=True)
         self.idle_release = vram_trim.IdleRelease(self.busy, delay=1.0 if low_vram else 5.0)
 
     def synthesize(self, request, speaker_tensor: torch.Tensor, out_wav, log_fn=None,
@@ -818,14 +827,24 @@ class TrtBackend:
         # Both accelerations below keep or improve numerics and can be turned
         # off for comparison: IRODORI_CUDA_GRAPHS=0, IRODORI_TRT_CODEC=0.
         # CUDA graphs are off by default when torchao-quantized weights run in PyTorch (v4-Large
-        # INT4) or on v5 (compact variable-length tokenization would re-capture per text length).
+        # INT4) or when low-VRAM on-demand module swapping is enabled. v5 buckets token lengths
+        # to (32, 64, 128, 256, 512, 1024) so ModernBERT, DurationPredictor and 12-layer KV
+        # projections replay from a small fixed set of captured graphs.
         import vram_trim
         graphs = os.environ.get("IRODORI_CUDA_GRAPHS")
         if graphs is None:
-            graphs = ("0" if self.generation == "v5" or low_vram
-                      or vram_trim.has_quantized_weights_outside_plan(self.runtime.model) else "1")
+            graphs = (
+                "0"
+                if (
+                    low_vram
+                    or vram_trim.text_on_cpu_enabled(low_vram)
+                    or vram_trim.low_vram_flag("IRODORI_KV_ON_DEMAND", low_vram)
+                    or vram_trim.has_quantized_weights_outside_plan(self.runtime.model)
+                )
+                else "1"
+            )
         self.graphs = {}
-        if graphs != "0" and self.generation != "v5":
+        if graphs != "0":
             import cuda_graphs
             self.graphs = cuda_graphs.install(self.runtime.model)
         self.codec = None
@@ -842,10 +861,12 @@ class TrtBackend:
         # Windowed decoding for streaming playback; a pass-through until a sink is set.
         self.stream_decoder = StreamingDecode.install(self.runtime)
         if self.codec is not None:
-            # 省VRAM では長い音声も 6 秒の窓でデコードする（TensorRT の codec では一度にデコードした
-            # 結果とビット単位で同じ）。codec は作業領域を長さぴったりで確保するので、長文ほど VRAM を
-            # 食う（18秒で約670MB）。窓にすると長文で +約25ms。
-            chunk = os.environ.get("IRODORI_CODEC_CHUNK_FRAMES", "150" if low_vram else "0")
+            # TensorRT の codec では前後に余白（MARGIN=10）を付けた窓デコードが一度にデコードした結果と
+            # ビット単位で一致する。さらに codec plan の上限は 750 フレーム（30秒）なのに対し v5 は最大
+            # 1500 フレーム（60秒）まで生成するため、通常時も 300 フレーム（12秒、省VRAM 時は 150 = 6秒）の
+            # 窓に分けることで、30秒超の PyTorch フォールバックを防ぎつつ長文のピーク VRAM を約 2GB 抑える。
+            default_chunk = "150" if low_vram else ("300" if self.generation == "v5" else "0")
+            chunk = os.environ.get("IRODORI_CODEC_CHUNK_FRAMES", default_chunk)
             self.stream_decoder.chunk_frames = int(chunk) or None
         # Weights only the plans use go to CPU RAM, and idle cache goes back
         # to the driver (IRODORI_TRT_LOW_VRAM=0 keeps everything resident).

@@ -254,11 +254,11 @@ class TagProtectionAndTokenSplitTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("IRODORI_V5_TOKEN_SPLIT", None)
             default = describe()
-        # v5 は既定で境目を当てない（v5 の分け方辞書の語だけを割る。v4 の FORCE_SPLITS の語は割らない）
+        # v5 は既定で境目を当てない（v5 の分け方辞書の語だけを割る。v4 の FORCE_SPLITS だけの語は割らない）
         self.assertTrue(default["listed"])
         default_texts = [t["text"] for t in default["results"][0]["tokens"]]
-        self.assertIn("フィンペシア", default_texts)
         self.assertIn("ランナー", default_texts)
+        self.assertIn("使用可能", default_texts)
         with patch.dict(os.environ, {"IRODORI_V5_TOKEN_SPLIT": "1"}):
             view = describe()
         self.assertTrue(view["applies"])
@@ -638,26 +638,46 @@ class V5TensorRTTests(unittest.TestCase):
                 "prefix_dim": 768, "flow_parameterization": "meanflow",
             })
             self.assertTrue(trt_v5.is_v5_checkpoint(v5_rf))
-            with patch.dict(os.environ, {"IRODORI_ADALN": "1", "IRODORI_FP8": "0"}):
-                self.assertEqual(trt_v5.plan_mode(v5_rf), "adaln")
-                self.assertEqual(trt_v5.plan_mode(v5_mf), "bf16")
-            with patch.dict(os.environ, {"IRODORI_ADALN": "0"}):
-                self.assertEqual(trt_v5.plan_mode(v5_rf), "bf16")
-            with patch.object(trt_v5, "checkpoint_quantization", return_value="int4_weight_only"):
-                self.assertEqual(trt_v5.plan_mode(v5_rf), "int4")
-            with patch.object(trt_v5, "checkpoint_quantization", return_value="int8_dynamic_activation_int8_weight"):
-                with patch.object(trt_v5, "_has_trt_activation_scales", return_value=True):
-                    with patch.dict(os.environ, {"IRODORI_ADALN": "1"}):
-                        self.assertEqual(trt_v5.plan_mode(v5_rf), "w8a8")
-                        self.assertEqual(trt_v5.plan_mode(v5_mf), "w8a8_bf16")
-                    with patch.dict(os.environ, {"IRODORI_ADALN": "0"}):
-                        self.assertEqual(trt_v5.plan_mode(v5_rf), "w8a8_bf16")
-                with patch.object(trt_v5, "_has_trt_activation_scales", return_value=False):
+            with patch.object(trt_v5, "_gpu_supports_fp8", return_value=False):
+                with patch.dict(os.environ, {"IRODORI_ADALN": "1", "IRODORI_FP8": "auto"}):
+                    self.assertEqual(trt_v5.plan_mode(v5_rf), "adaln")
+                    self.assertEqual(trt_v5.plan_mode(v5_mf), "bf16")
+                with patch.dict(os.environ, {"IRODORI_ADALN": "0"}):
+                    self.assertEqual(trt_v5.plan_mode(v5_rf), "bf16")
+                with patch.object(trt_v5, "checkpoint_quantization", return_value="int4_weight_only"):
+                    self.assertEqual(trt_v5.plan_mode(v5_rf), "int4")
+                with patch.object(trt_v5, "checkpoint_quantization", return_value="int8_dynamic_activation_int8_weight"):
+                    with patch.object(trt_v5, "_has_trt_activation_scales", return_value=True):
+                        with patch.dict(os.environ, {"IRODORI_ADALN": "1", "IRODORI_FP8": "auto"}):
+                            self.assertEqual(trt_v5.plan_mode(v5_rf), "w8a8")
+                            self.assertEqual(trt_v5.plan_mode(v5_mf), "w8a8_bf16")
+                        with patch.dict(os.environ, {"IRODORI_ADALN": "0", "IRODORI_FP8": "auto"}):
+                            self.assertEqual(trt_v5.plan_mode(v5_rf), "w8a8_bf16")
+                    with patch.object(trt_v5, "_has_trt_activation_scales", return_value=False):
+                        with self.assertRaisesRegex(RuntimeError, "TensorRT"):
+                            trt_v5.plan_mode(v5_rf)
+                with patch.object(trt_v5, "checkpoint_quantization", return_value="int8_weight_only"):
                     with self.assertRaisesRegex(RuntimeError, "TensorRT"):
                         trt_v5.plan_mode(v5_rf)
-            with patch.object(trt_v5, "checkpoint_quantization", return_value="int8_weight_only"):
-                with self.assertRaisesRegex(RuntimeError, "TensorRT"):
-                    trt_v5.plan_mode(v5_rf)
+
+            # SM 8.9+ (Ada/Blackwell): W8A8 auto-promotes to FP8, BF16/MeanFlow promote on IRODORI_FP8=1
+            with patch.object(trt_v5, "_gpu_supports_fp8", return_value=True):
+                with patch.dict(os.environ, {"IRODORI_ADALN": "1", "IRODORI_FP8": "auto"}):
+                    self.assertEqual(trt_v5.plan_mode(v5_rf), "adaln")
+                    self.assertEqual(trt_v5.plan_mode(v5_mf), "bf16")
+                with patch.dict(os.environ, {"IRODORI_ADALN": "1", "IRODORI_FP8": "1"}):
+                    self.assertEqual(trt_v5.plan_mode(v5_rf), "fp8")
+                    self.assertEqual(trt_v5.plan_mode(v5_mf), "fp8_bf16")
+                with patch.object(trt_v5, "checkpoint_quantization", return_value="int8_dynamic_activation_int8_weight"), \
+                     patch.object(trt_v5, "_has_trt_activation_scales", return_value=True):
+                    with patch.dict(os.environ, {"IRODORI_ADALN": "1", "IRODORI_FP8": "auto"}):
+                        self.assertEqual(trt_v5.plan_mode(v5_rf), "fp8")
+                        self.assertEqual(trt_v5.plan_mode(v5_mf), "fp8_bf16")
+                    with patch.dict(os.environ, {"IRODORI_ADALN": "0", "IRODORI_FP8": "auto"}):
+                        self.assertEqual(trt_v5.plan_mode(v5_rf), "fp8_bf16")
+                    with patch.dict(os.environ, {"IRODORI_ADALN": "1", "IRODORI_FP8": "0"}):
+                        self.assertEqual(trt_v5.plan_mode(v5_rf), "w8a8")
+                        self.assertEqual(trt_v5.plan_mode(v5_mf), "w8a8_bf16")
             # v5_sources("adaln") must not include v5_int8_builder so BF16 plans stay valid
             self.assertNotIn("irodori-tts\\bf16-fallback\\v5_int8_builder.py", trt_v5.v5_sources("adaln"))
             self.assertIn("irodori-tts\\bf16-fallback\\v5_int8_builder.py", trt_v5.v5_sources("w8a8"))
@@ -990,6 +1010,177 @@ class V5TensorRTTests(unittest.TestCase):
             plan3, torch.ones((1, 40, 32)), started=0.0, tag_scale=None, log_fn=lambda _: None
         )
         self.assertEqual(calls, [])
+
+    def test_v5_cfg_zero_star_solvers_caption_cache_and_cuda_graphs(self):
+        import cuda_graphs
+        import trt_v5
+        from stream_decode import StreamingDecode
+        from irodori_tts_v5.conditions import Conditions
+        from irodori_tts_v5.config import ModelConfig
+        from irodori_tts_v5.duration_units import build_duration_token_layout
+        from irodori_tts_v5.guidance import CfgGuidance
+        from irodori_tts_v5.model import TextToLatentRFDiT
+        from irodori_tts_v5.rf import _time_schedule, cfg_zero_skip_steps, sample_euler_rf_cfg
+
+        # 1. CFG-Zero* Zero-Init skips step 0 on Sway 8/16 steps, keeps 4-step / linear intact
+        s8 = _time_schedule(8, "sway", -1.0, torch.device("cpu"))
+        self.assertEqual(cfg_zero_skip_steps(s8, True, 1), 1)
+        self.assertEqual(cfg_zero_skip_steps(s8, False, 1), 0)
+        self.assertEqual(trt_v5.v5_cfg_zero_skip_steps(8, "sway", -1.0), 1)
+        self.assertEqual(trt_v5.v5_cfg_zero_skip_steps(4, "sway", -1.0), 0)
+        self.assertEqual(trt_v5.v5_cfg_zero_skip_steps(8, "linear", -1.0), 0)
+
+        cfg = ModelConfig(
+            model_dim=16, num_layers=1, num_heads=2,
+            text_dim=8, caption_dim=8, speaker_dim=8, prefix_dim=8,
+            speaker_layers=1, speaker_heads=2, prefix_layers=1, prefix_heads=2,
+            latent_dim=4, timestep_embed_dim=8, adaln_rank=4,
+            use_duration_predictor=False,
+        )
+        m = TextToLatentRFDiT.__new__(TextToLatentRFDiT)
+        torch.nn.Module.__init__(m)
+        m.cfg = cfg
+        m.in_proj = torch.nn.Linear(cfg.latent_dim, cfg.model_dim)
+        m.blocks = torch.nn.ModuleList()
+        m.eval()
+
+        cond = Conditions(
+            text=torch.ones(1, 3, cfg.text_dim),
+            text_mask=torch.ones(1, 3, dtype=torch.bool),
+            speaker=torch.ones(1, 2, cfg.speaker_dim),
+            speaker_mask=torch.ones(1, 2, dtype=torch.bool),
+            voice=torch.zeros(1, 1, cfg.caption_dim),
+            voice_mask=torch.zeros(1, 1, dtype=torch.bool),
+            style=torch.zeros(1, 1, cfg.caption_dim),
+            style_mask=torch.zeros(1, 1, dtype=torch.bool),
+            prefix=torch.zeros(1, 1, cfg.prefix_dim),
+            prefix_mask=torch.zeros(1, 1, dtype=torch.bool),
+            prefix_positions=torch.zeros(1, 1, dtype=torch.long),
+            target_start=torch.zeros(1, dtype=torch.long),
+        )
+        m.project_context = lambda c: []
+        eval_calls = []
+        m.velocity = lambda x_t, t, conditions, latent_mask, delta_t=None, context_kv=None: (
+            eval_calls.append(float(t[0].item())) or (x_t * 0.1 + 0.05)
+        )
+        g_cfg = CfgGuidance(scale_text=3.0, scale_speaker=5.0, min_t=0.5)
+
+        eval_calls.clear()
+        sample_euler_rf_cfg(
+            m, cond, torch.ones(1, 4, dtype=torch.bool),
+            guidance=g_cfg, num_steps=8, t_schedule_mode="sway", sway_coeff=-1.0,
+            use_cfg_zero_star=True, rf_solver="euler",
+        )
+        self.assertEqual(len(eval_calls), 7)  # step 0 skipped by Zero-Init
+
+        eval_calls.clear()
+        sample_euler_rf_cfg(
+            m, cond, torch.ones(1, 4, dtype=torch.bool),
+            guidance=g_cfg, num_steps=8, t_schedule_mode="sway", sway_coeff=-1.0,
+            use_cfg_zero_star=True, rf_solver="tail_reuse",
+        )
+        self.assertEqual(len(eval_calls), 6)  # step 0 + 1 redundant unguided tail step skipped
+
+        # Verify tag branch (v_untagged) is NOT scaled by s* (preserving text*(untagged-null) + tag*(full-untagged))
+        def branch_velocity(x_t, t, conditions, latent_mask, delta_t=None, context_kv=None):
+            # Distinguish full (text=1, spk=1), text-drop (text_mask=False), spk-drop, and tag-drop (text=2)
+            out = torch.zeros_like(x_t)
+            for r in range(x_t.shape[0]):
+                has_txt = bool(conditions.text_mask[r].any())
+                has_spk = bool(conditions.speaker_mask[r].any())
+                is_untag = has_txt and float(conditions.text[r, 0, 0].item()) == 2.0
+                if not has_txt:
+                    out[r] = 0.0  # null text
+                elif not has_spk:
+                    out[r] = 1.0
+                elif is_untag:
+                    out[r] = 1.0  # pure spoken words
+                else:
+                    out[r] = 3.0  # full = spoken words (1.0) + loud vocal tag event (+2.0)
+            return out
+
+        m.velocity = branch_velocity
+        untag_pair = (torch.full_like(cond.text, 2.0), cond.text_mask.clone())
+        g_tag = CfgGuidance(scale_text=3.0, scale_speaker=0.0, scale_tag=5.0, min_t=0.0, min_t_tag=0.0)
+        x_zero = torch.zeros(1, 4, cfg.latent_dim)
+        out_tag = sample_euler_rf_cfg(
+            m, cond, torch.ones(1, 4, dtype=torch.bool),
+            guidance=g_tag, num_steps=1, t_schedule_mode="linear",
+            initial_noise=x_zero, untagged_text=untag_pair,
+            use_cfg_zero_star=True, cfg_zero_init_steps=0,
+        )
+        # v = full(3) + 3*(full(3) - 0) + (5-3)*(full(3) - untag(1)) = 3 + 9 + 4 = 16; x_T = 0 + 16 * (-0.999)
+        torch.testing.assert_close(out_tag, torch.full_like(x_zero, -16.0 * 0.999), atol=1e-4, rtol=1e-4)
+        m.velocity = lambda x_t, t, conditions, latent_mask, delta_t=None, context_kv=None: (
+            eval_calls.append(float(t[0].item())) or (x_t * 0.1 + 0.05)
+        )
+
+        for solver_name in ("ab2", "heun"):
+            out_s = sample_euler_rf_cfg(
+                m, cond, torch.ones(1, 4, dtype=torch.bool),
+                guidance=g_cfg, num_steps=6, t_schedule_mode="sway", sway_coeff=-1.0,
+                rf_solver=solver_name,
+            )
+            self.assertEqual(tuple(out_s.shape), (1, 4, cfg.latent_dim))
+            self.assertTrue(bool(torch.isfinite(out_s).all()))
+
+        # 2. Caption LRU cache deduplicates candidate rows & repeated utterances, clears on train()
+        backbone_calls = []
+
+        class FakeBackbone(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Linear(8, 8)
+
+            def forward(self, ids, mask):
+                backbone_calls.append(tuple(ids.shape))
+                return ids.float().unsqueeze(-1).expand(-1, -1, 8)
+
+        m.pretrained_caption_backbone = FakeBackbone()
+        m.caption_encoder = lambda bb, ids, mask: bb(ids, mask)
+        m.caption_norm = lambda x: x
+        m.style_encoder = lambda bb, ids, mask: bb(ids, mask) * 2.0
+        m.style_norm = lambda x: x
+
+        c_ids = torch.tensor([[1, 10, 20], [1, 10, 20]])
+        c_mask = torch.tensor([[True, True, True], [True, True, True]])
+        y1 = m._encode_caption_cached("style", m.style_encoder, m.style_norm, c_ids, c_mask, torch.float32)
+        y2 = m._encode_caption_cached("style", m.style_encoder, m.style_norm, c_ids, c_mask, torch.float32)
+        self.assertEqual(backbone_calls, [(1, 3)])  # Deduplicated B=2 -> B=1, and 2nd call hit cache!
+        self.assertTrue(torch.equal(y1, y2))
+        self.assertEqual(tuple(y1.shape), (2, 3, 8))
+        m.train(True)
+        self.assertEqual(len(m.__dict__.get("_caption_cache", {})), 0)
+        m.eval()
+
+        # park_caption_backbone_swapped moves pretrained_caption_backbone to end of _modules
+        self.assertGreater(vram_trim.park_caption_backbone_swapped(m, "cpu"), 0)
+        self.assertEqual(list(m._modules.keys())[-1], "pretrained_caption_backbone")
+
+        # 3. Vectorized build_duration_token_layout handles nested scopes identically
+        ids_scope = torch.tensor([[100, 5, 102, 6, 103, 7, 101, 0]])
+        mask_scope = torch.tensor([[True, True, True, True, True, True, True, False]])
+        layout = build_duration_token_layout(
+            ids_scope, mask_scope,
+            bracket_codes=None,
+            scope_open_ids=torch.tensor([100, 102]),
+            scope_close_ids=torch.tensor([101, 103]),
+        )
+        self.assertEqual(layout.silent.tolist(), [True, False, True, False, True, False, True])
+        # Token index 3 (id=6) is enclosed by both scope 0 (flat idx 0) and scope 1 (flat idx 2)
+        self.assertEqual(layout.scope_source[3].tolist(), [0, 2])
+
+        # 4. cuda_graphs.install installs v5 wrappers cleanly, and StreamingDecode chunks B > 1
+        m._encode_text_bucketed = lambda ids, mask: torch.zeros(ids.shape[0], ids.shape[1], 8)
+        m._project_context_static = lambda t, s, v, st, p: []
+        installed = cuda_graphs.install(m)
+        self.assertIn("text_encoder", installed)
+        self.assertIn("context_kv", installed)
+
+        sd = StreamingDecode(lambda lat: torch.ones(lat.shape[0], 1, lat.shape[1] * 4), 4, 48000)
+        sd.chunk_frames = 20
+        batched_audio = sd(torch.zeros(2, 80, 4))
+        self.assertEqual(tuple(batched_audio.shape), (2, 1, 320))
 
 
 if __name__ == "__main__":

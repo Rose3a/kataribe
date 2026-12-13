@@ -80,28 +80,26 @@ def _constant(g, value, dtype):
 
 
 class PrimitiveSDPA(__import__("torch").autograd.Function):
-    """Eager は元の SDPA を呼び、ONNX 変換時だけ明示的な BF16/FP32 境界の注意グラフを出す。"""
+    """Eager は元の SDPA を呼び、ONNX 変換時だけ TensorRT Myelin FMHA が融合できる加算マスク付き注意グラフを出す。"""
 
     @staticmethod
-    def forward(ctx, q, k, v, mask):
-        return _CAPTURED_SDPA(q, k, v, attn_mask=mask, is_causal=False)
+    def forward(ctx, q, k, v, attn_bias):
+        return _CAPTURED_SDPA(q, k, v, attn_mask=attn_bias, is_causal=False)
 
     @staticmethod
-    def symbolic(g, q, k, v, mask):
+    def symbolic(g, q, k, v, attn_bias):
         import torch
 
         q_bf16 = g.op("Cast", q, to_i=16)
         k_bf16 = g.op("Cast", k, to_i=16)
         v_bf16 = g.op("Cast", v, to_i=16)
+        bias_bf16 = g.op("Cast", attn_bias, to_i=16)
+        scale = _constant(g, 1.0 / (float(_ACTIVE_HEAD_DIM) ** 0.5), torch.bfloat16)
+        q_scaled = g.op("Mul", q_bf16, scale)
         kt = g.op("Transpose", k_bf16, perm_i=[0, 1, 3, 2])
-        qk_bf16 = g.op("MatMul", q_bf16, kt)
-        qk_f32 = g.op("Cast", qk_bf16, to_i=1)
-        scale = _constant(g, 1.0 / (float(_ACTIVE_HEAD_DIM) ** 0.5), torch.float32)
-        scores = g.op("Mul", qk_f32, scale)
-        neg_inf = _constant(g, float("-inf"), torch.float32)
-        masked = g.op("Where", mask, scores, neg_inf)
-        probs_f32 = g.op("Softmax", masked, axis_i=-1)
-        probs_bf16 = g.op("Cast", probs_f32, to_i=16)
+        qk_bf16 = g.op("MatMul", q_scaled, kt)
+        masked = g.op("Add", qk_bf16, bias_bf16)
+        probs_bf16 = g.op("Softmax", masked, axis_i=-1)
         pv_bf16 = g.op("MatMul", probs_bf16, v_bf16)
         return pv_bf16.setType(q.type())
 
@@ -186,14 +184,14 @@ def v5_inputs_from(model, x_t, t, conditions, latent_mask, context_kv, delta_t=N
     return tuple(xs)
 
 
-def apply_precomputed_half_rope(x, cos, sin):
-    """前半のヘッドだけに事前計算済み (cos, sin) を適用する（v5 half_rotary と一致）。"""
+def apply_precomputed_half_rope(x, cos2, sin2):
+    """前半のヘッドだけに事前展開済み (cos2, sin2): (B, S, 1, head_dim) を適用する（v5 half_rotary と一致）。"""
     import torch
 
     a, b_part = x.chunk(2, dim=-2)
-    pairs = a.float().reshape(*a.shape[:3], -1, 2)
-    p0, p1 = pairs[..., 0], pairs[..., 1]
-    rot = torch.stack((p0 * cos - p1 * sin, p0 * sin + p1 * cos), dim=-1).reshape_as(a).to(a.dtype)
+    a_f = a.float()
+    a_sw = a_f.reshape(*a_f.shape[:3], -1, 2).flip(-1).reshape_as(a_f)
+    rot = (a_f * cos2 + a_sw * sin2).to(a.dtype)
     return torch.cat((rot, b_part), dim=-2)
 
 
@@ -253,18 +251,22 @@ class V5CachedDiT(__import__("torch").nn.Module):
         h = self.in_proj(x)
         d = h.shape[-1]
         allowed = torch.cat((latent_mask, ctx_mask), dim=1)[:, None, None, :]
-        cos = rope_cos[:, :, None, :]
-        sin = rope_sin[:, :, None, :]
+        zero_bias = torch.zeros((), device=x.device, dtype=x.dtype)
+        neg_bias = torch.full((), -1.0e9, device=x.device, dtype=x.dtype)
+        attn_bias = torch.where(allowed, zero_bias, neg_bias)
+        # 12 層すべてで共通の RoPE 係数をループ外で 1 回だけ (B, S, 1, head_dim) に展開する
+        cos2 = torch.stack((rope_cos, rope_cos), dim=-1).flatten(-2)[:, :, None, :]
+        sin2 = torch.stack((-rope_sin, rope_sin), dim=-1).flatten(-2)[:, :, None, :]
 
         for i, block in enumerate(self.blocks):
             c_i = t[:, i] if self.use_adaln else cond
             h_in, attn_gate = block.attention_adaln(h, c_i)
             attn = block.attention
             q = apply_precomputed_half_rope(
-                attn.q_norm(attn.wq(h_in).reshape(b, s, attn.heads, attn.head_dim)), cos, sin
+                attn.q_norm(attn.wq(h_in).reshape(b, s, attn.heads, attn.head_dim)), cos2, sin2
             )
             k = apply_precomputed_half_rope(
-                attn.k_norm(attn.wk(h_in).reshape(b, s, attn.heads, attn.head_dim)), cos, sin
+                attn.k_norm(attn.wk(h_in).reshape(b, s, attn.heads, attn.head_dim)), cos2, sin2
             )
             v = attn.wv(h_in).reshape(b, s, attn.heads, attn.head_dim)
             k_all = torch.cat((k, ctx_k[i]), dim=1)
@@ -273,7 +275,7 @@ class V5CachedDiT(__import__("torch").nn.Module):
                 q.transpose(1, 2),
                 k_all.transpose(1, 2),
                 v_all.transpose(1, 2),
-                attn_mask=allowed,
+                attn_mask=attn_bias,
             )
             y = y.transpose(1, 2).reshape(b, s, d) * torch.sigmoid(attn.gate(h_in))
             h = h + attn_gate * attn.wo(y)
@@ -379,13 +381,31 @@ def inspect_export(path: Path, expected_layers: int, allow_int4: bool = False) -
     }
 
 
+def _load_v5_runtime_maybe_dequant_w8a8(allow_w8a8_dequant: bool = False):
+    """v5 ランタイムを読み込む。W8A8 チェックポイントから FP8 ONNX を書き出す場合は DiT 層を BF16 に展開し amax を返す。"""
+    _ensure_paths()
+    import torch
+
+    if allow_w8a8_dequant:
+        import int8_builder as i8
+
+        payload = i8._checkpoint_payload()
+        if payload.get("quantization_type") == i8.QUANTIZATION_TYPE and payload.get("trt_activation_amax"):
+            with torch.inference_mode(False):
+                rt = _load_v5_runtime()
+                amax, bf16_act = i8.trt_settings(payload)
+                i8.dequantize_blocks(rt.model, amax, bf16_act)
+            return rt, amax
+    return _load_v5_runtime(), None
+
+
 def capture(use_adaln: bool = False) -> None:
     _ensure_paths()
     import torch
     from irodori_tts_v5.request import SamplingRequest
     from trt_v5 import V5AdalnPrecompute
 
-    rt = _load_v5_runtime()
+    rt, _ = _load_v5_runtime_maybe_dequant_w8a8(allow_w8a8_dequant=True)
     has_delta_t = rt.model.delta_cond_module is not None
     if use_adaln and has_delta_t:
         raise RuntimeError("MeanFlow v5 モデルでは adaLN 事前計算を使えません")
@@ -638,7 +658,9 @@ def export(label: str, mode: str) -> Path:
         raise FileNotFoundError("capture 済みの入力が見つかりません")
 
     torch.zeros(1, device="cuda")
-    rt = _load_v5_runtime()
+    rt, w8a8_amax = _load_v5_runtime_maybe_dequant_w8a8(
+        allow_w8a8_dequant=(mode in ("fp8", "fp8_bf16"))
+    )
     has_delta_t = rt.model.delta_cond_module is not None
     head_dim = int(rt.model.blocks[0].attention.head_dim)
 
@@ -648,13 +670,16 @@ def export(label: str, mode: str) -> Path:
     if mode == "int4":
         xs_cpu = torch.load(inputs[-1], weights_only=True, map_location="cpu")
         record = _export_int4(rt, xs_cpu, out, has_delta_t, head_dim)
-    elif mode == "fp8":
+    elif mode in ("fp8", "fp8_bf16"):
         import fp8_builder as fp8b
 
         xs = torch.load(inputs[-1], weights_only=True, map_location="cuda")
-        wrapper = V5CachedDiT(rt.model, use_adaln=True).eval()
-        inputs_list = [torch.load(p, weights_only=True, map_location="cuda") for p in inputs]
-        amax = fp8b.calibrate_amax(wrapper, inputs_list, rt.model)
+        wrapper = V5CachedDiT(rt.model, use_adaln=use_adaln).eval()
+        if w8a8_amax is not None:
+            amax = w8a8_amax
+        else:
+            inputs_list = [torch.load(p, weights_only=True, map_location="cuda") for p in inputs]
+            amax = fp8b.calibrate_amax(wrapper, inputs_list, rt.model)
         fp8_layers = fp8b.collect_layers_from_blocks(rt.model, amax)
         tmp_onnx = out.with_name(out.stem + "_bf16.onnx")
         _export_onnx_raw(wrapper, xs, tmp_onnx, has_delta_t, head_dim, opset=18)
@@ -705,6 +730,15 @@ def build(label: str) -> Path:
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     config.builder_optimization_level = 3
     config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    timing_cache_path = BOX / ".cache" / "trt" / "v5_timing.cache"
+    timing_cache = None
+    try:
+        timing_bytes = timing_cache_path.read_bytes() if timing_cache_path.is_file() else b""
+        timing_cache = config.create_timing_cache(timing_bytes)
+        if timing_cache is not None:
+            config.set_timing_cache(timing_cache, ignore_mismatch=True)
+    except Exception:  # noqa: BLE001
+        timing_cache = None
 
     opt_batch = 1 if has_delta_t else 3
     max_batch = 2 if has_delta_t else 5
@@ -736,6 +770,14 @@ def build(label: str) -> Path:
         raise RuntimeError("TensorRT returned no serialized network")
     elapsed = time.perf_counter() - t0
     out.write_bytes(bytes(serialized))
+    if timing_cache is not None:
+        try:
+            timing_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_tc = timing_cache_path.with_suffix(f".{os.getpid()}.tmp")
+            tmp_tc.write_bytes(bytes(timing_cache.serialize()))
+            tmp_tc.replace(timing_cache_path)
+        except Exception:  # noqa: BLE001
+            pass
     record = {
         "plan": str(out),
         "bytes": out.stat().st_size,
@@ -753,7 +795,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("capture", "export", "build"))
     parser.add_argument("--label", default="v5_adaln")
-    parser.add_argument("--mode", choices=("bf16", "adaln", "fp8", "int4"), default="adaln")
+    parser.add_argument("--mode", choices=("bf16", "adaln", "fp8", "fp8_bf16", "int4"), default="adaln")
     parser.add_argument("--adaln", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

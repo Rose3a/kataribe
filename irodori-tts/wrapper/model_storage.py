@@ -260,6 +260,7 @@ class ModelStorage:
                     "w8a8": "（v5・adaLN事前計算・W8A8）",
                     "w8a8_bf16": "（v5・W8A8）",
                     "fp8": "（v5・adaLN事前計算・FP8）",
+                    "fp8_bf16": "（v5・FP8）",
                     "int4": "（v5・INT4）",
                     "bf16": "（v5・BF16）",
                 }

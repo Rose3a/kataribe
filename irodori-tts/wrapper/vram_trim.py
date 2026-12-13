@@ -264,6 +264,30 @@ def park_caption_backbone(model, device):
     return _park_pretrained_backbone(model, "pretrained_caption_backbone", device)
 
 
+def park_caption_backbone_swapped(model, device):
+    """v5 のキャプション専用 ModernBERT（bf16 で約 0.6GB）を pinned CPU メモリに退避し、
+    未キャッシュのキャプションを符号化する瞬間だけ GPU BF16 に載せる（出力はビット一致）。
+
+    キャプション無しの合成やキャッシュヒット時は転送すら走らず、常駐 VRAM を約 620MB 削減する。
+    """
+    wrapper = getattr(model, "pretrained_caption_backbone", None)
+    if wrapper is None:
+        return 0
+    if "pretrained_caption_backbone" in model._modules:
+        model._modules["pretrained_caption_backbone"] = model._modules.pop(
+            "pretrained_caption_backbone"
+        )
+    swap = _Swapped([wrapper], device)
+    original = wrapper.forward
+
+    def forward(*args, **kwargs):
+        with swap:
+            return original(*args, **kwargs)
+
+    wrapper.forward = forward
+    return swap.bytes
+
+
 def make_unloadable(eng, plan_path, make_context):
     """TensorRT の Engine / CodecEngine を、unload() で plan ごと解放し、次に使うとき読み直せるようにする。
 
@@ -405,6 +429,11 @@ def install(backend, log=None, text_on_cpu=False, prefix_on_demand=False, kv_on_
         moved += park_text_backbone(model, device)
         if getattr(backend, "generation", "v4") == "v5":
             moved += park_caption_backbone(model, device)
+    elif (
+        getattr(backend, "generation", "v4") == "v5"
+        and os.environ.get("IRODORI_CAPTION_ON_GPU", "0") != "1"
+    ):
+        moved += park_caption_backbone_swapped(model, device)
     if prefix_on_demand:
         moved += park_prefix_encoder(model, device)
     if kv_on_demand:
