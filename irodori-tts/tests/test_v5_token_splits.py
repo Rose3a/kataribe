@@ -79,7 +79,7 @@ class RealTokenizerTests(unittest.TestCase):
         listed = self.ids(text, listed=True)
         self.assertEqual(self.tokens(listed), ["今日は", "対応", "致します", "。", "キン", "肉", "マン", "が来た"])
         # 辞書の語が無い文は元のまま（-13 なら分けられる 楽天市場・浦和レッズ も分けない）
-        for other in ("楽天市場で浦和レッズの服を買う", "フィンペシアとランナー"):
+        for other in ("楽天市場で浦和レッズの服を買う", "ランナーがゴールした"):
             self.assertEqual(self.ids(other, listed=True), self.ids(other))
         # 境目を当てているときは辞書ではなく境目で分ける
         with active_threshold(-13.0, listed=True):
