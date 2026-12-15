@@ -260,7 +260,9 @@ class BuiltinReadingsTests(unittest.TestCase):
 
     def test_shipped_file_loads(self):
         from reading_dictionary import BUILTIN_READINGS
-        self.assertEqual(BUILTIN_READINGS.apply("10kmの一期一会と5G"), "10キロメートルのいちごいちえとファイブジー")
+        self.assertEqual(BUILTIN_READINGS.apply("10kmの英彦山と5G"), "10キロメートルのひこさんとファイブジー")
+        # モデルが漢字のまま読める語は入れない（一期一会）。中に残った見出し（隆盛）が当たる語は keep で漢字のまま
+        self.assertEqual(BUILTIN_READINGS.apply("一期一会の旅で西郷隆盛の像を見た"), "一期一会の旅で西郷隆盛の像を見た")
         # 送り仮名付きの語は漢字のまま（モデルが読める）、読めない語だけ送り仮名付きの見出しで読みにする
         self.assertEqual(BUILTIN_READINGS.apply("棚卸しで胸焼けがして連絡が途絶えた"), "棚卸しで胸焼けがして連絡が途絶えた")
         self.assertEqual(BUILTIN_READINGS.apply("股引きと紙縒り、名家が零落れた"), "ももひきとこより、名家がおちぶれた")
