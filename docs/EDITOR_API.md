@@ -52,7 +52,7 @@ Editor 経由の `/synthesis` では、次のように設定が適用されま�
 | `token_split_bunsetsu` | Editor の共通設定、`/irodori/settings` | 試験中。`true` なら文節の頭（助詞・助動詞のあとに自立語が来る位置）でも分けてエンコードする（`に乗\|ったら` → `に\|乗った\|ら`）。MeCab（fugashi・unidic-lite）を使う。既定 `false`。当たる条件は `token_split_threshold` と同じ（v4 Small 系・セリフの `irodori_token_split` が `on`）で、境目が `none` でも効く。`GET /irodori/settings` の `tokenSplit.bunsetsu` / `bunsetsuAvailable` で状態が分かる |
 | CFG / step / Schedule / 音声長 / caption / 話速など | 音声クエリの `irodori_*` / `speedScale` | その1行だけ |
 | ユーザー辞書 | プロジェクトルートの `user_dictionary.json` | `/audio_query` と合成時のテキスト変換 |
-| 同梱の読み辞書 | `irodori-tts/wrapper/data/builtin_readings.json` | ユーザー辞書に当たらなかった部分に、英語の読みより先に当てる。読みが1通りで、モデルが漢字のままでは読めない語（英字略語・四字熟語・地名・人名・日常の難読語・作品名、約1,700語。漢字のまま読める語はひらがなにすると抑揚が崩れるので入れない）と、数字の直後の単位（`10km` → 10キロメートル）。読みは英字と単位がカタカナ、漢字の語がひらがな。ユーザー辞書に同じ語を登録すればそちらが優先する。ファイルを書き換えると再起動なしで反映 |
+| 同梱の読み辞書 | `irodori-tts/wrapper/data/builtin_readings.json` | ユーザー辞書に当たらなかった部分に、英語の読みより先に当てる。読みが1通りで、モデルが漢字のままでは読めない語（英字略語・四字熟語・地名・人名・日常の難読語・作品名、約1,600語。漢字のまま読める語はひらがなにすると抑揚が崩れるので入れない）と、数字の直後の単位（`10km` → 10キロメートル）。読みは英字と単位がカタカナ、漢字の語がひらがな。ユーザー辞書に同じ語を登録すればそちらが優先する。ファイルを書き換えると再起動なしで反映 |
 
 現在の backend・model・seed・`token_split_threshold` は `GET /irodori/settings` で確認できます。
 同じ応答の `tokenSplit`（`threshold` / `applies` / `modelTokenizer`）で、語彙分割が
