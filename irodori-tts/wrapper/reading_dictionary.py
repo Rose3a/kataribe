@@ -52,6 +52,9 @@ class BuiltinReadings:
 
     data/builtin_readings.json の
       entries: 読みが1通りに決まる語（四字熟語・難読語・地名・英字略語など）。表記 → 読み
+      keep   : 当てずにそのまま残す形。漢字で終わる見出しが送り仮名付きの語の中に当たるのを防ぐ
+               （「棚卸」が「棚卸し」を「たなおろしし」に、「途絶」が「途絶えた」を「とぜつえた」にしない）。
+               長い見出しから当てるので、「棚卸し」は keep に当たって漢字のまま残る
       units  : 数字の直後（空白1つまで）にあるときだけ読む単位（km → キロメートル）
     読みは英字と単位がカタカナ、漢字の語がひらがな（データ側でそうしてある）。
     ユーザー辞書に同じ語があればそちらが優先する（ユーザー辞書が先に当たり、残りにだけ当てる）。
@@ -80,6 +83,9 @@ class BuiltinReadings:
         for entry in data.get("entries", []):
             surface, reading = normalize_width(entry["surface"]), entry["reading"]
             words.setdefault(surface, reading)
+        for surface in data.get("keep", []):
+            surface = normalize_width(surface)
+            words.setdefault(surface, surface)
         units = {normalize_width(e["surface"]): e["reading"] for e in data.get("units", [])}
 
         # 前後の条件は置き換えのときに確かめる（語ごとに先読み・後読みを付けると、

@@ -242,6 +242,25 @@ class BuiltinReadingsTests(unittest.TestCase):
         path.unlink()
         self.assertEqual(self.dictionary.convert("山車"), "山車")
 
+    def test_keep_leaves_okurigana_words(self):
+        # keep の形は当てずに残す（見出し「棚卸」が「棚卸し」を「たなおろしし」にしない）。entries の送り仮名付きの形は keep より先
+        path = self.builtin.path
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["entries"] += [{"surface": "棚卸", "reading": "たなおろし"}, {"surface": "零落", "reading": "れいらく"},
+                            {"surface": "零落れ", "reading": "おちぶれ"}]
+        data["keep"] = ["棚卸し", "零落れ"]
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        import os
+        os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 5))
+        convert = self.dictionary.convert
+        self.assertEqual(convert("月末に棚卸しをする"), "月末に棚卸しをする")
+        self.assertEqual(convert("月末に棚卸をする"), "月末にたなおろしをする")
+        self.assertEqual(convert("名家が零落れた"), "名家がおちぶれた")
+        self.assertEqual(convert("零落の一途"), "れいらくの一途")
+
     def test_shipped_file_loads(self):
         from reading_dictionary import BUILTIN_READINGS
         self.assertEqual(BUILTIN_READINGS.apply("10kmの一期一会と5G"), "10キロメートルのいちごいちえとファイブジー")
+        # 送り仮名付きの語は漢字のまま（モデルが読める）、読めない語だけ送り仮名付きの見出しで読みにする
+        self.assertEqual(BUILTIN_READINGS.apply("棚卸しで胸焼けがして連絡が途絶えた"), "棚卸しで胸焼けがして連絡が途絶えた")
+        self.assertEqual(BUILTIN_READINGS.apply("股引きと紙縒り、名家が零落れた"), "ももひきとこより、名家がおちぶれた")
