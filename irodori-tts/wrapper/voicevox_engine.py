@@ -51,7 +51,7 @@ from token_split import (DEFAULT_TOKEN_SPLIT_THRESHOLD, TOKEN_SPLITS, active_thr
                          describe_tokens, threshold_value, token_split_applies, v5_list_applies)
 from text_cleanup import clean_pasted_text
 import console_ui  # noqa: E402
-from context_latents import (ContextLatentStore, context_latent, decode_data_url, pcm_digest,  # noqa: E402
+from context_latents import (ContextLatentStore, context_latent, decode_data_url, new_pcm_hasher, pcm_digest,  # noqa: E402
                              trailing_silence_seconds)
 from third_party_licenses import dependency_licenses
 from speaker_catalog import blink_thumbnail_for, credit_for, display_name_for, policy_for, mouth_open_thumbnail_for, mouth_parts_for, portrait_for, speaker_catalog, _fallback_icon  # noqa: E402
@@ -1000,7 +1000,7 @@ class VoicevoxAdapter:
         return found[0], found[1], trailing_silence_seconds(raw)
 
     def remember_stream_alias(self, wav: bytes, sent_digest: str) -> None:
-        """ストリーミングで送った PCM（エディタはそれで WAV を組み直す）の SHA-256 でも latent を引けるようにする。"""
+        """ストリーミングで送った PCM（エディタはそれで WAV を組み直す）のハッシュでも latent を引けるようにする。"""
         if self.supports_prefix:
             digest = pcm_digest(wav)
             if digest is not None:
@@ -1660,7 +1660,7 @@ class Handler(BaseHTTPRequestHandler):
 
         state = {"started": False, "samples": 0}
         # 送った PCM。エディタはこれで WAV を組み直すので、前のセリフの latent を引くときの鍵になる。
-        sent = hashlib.sha256()
+        sent = new_pcm_hasher()
 
         def frame(payload: bytes, flag: int = 0) -> bytes:
             return struct.pack("<I", len(payload) | flag) + payload

@@ -5,7 +5,7 @@ blockwise 対応モデル（Irodori-TTS-v4.1-Small-Blockwise など、use_latent
 音声（このエンジンが返した WAV）を ``irodori_context_audio`` で送ってくる。
 
 - このエンジンが作った音声なら、合成時に覚えておいた latent をそのまま使う（音声の PCM の
-  SHA-256 で引く）。デコード→エンコードの往復が無いので、続きの継ぎ目がいちばん自然になる。
+  SHA-1 で引く。暗号の強さは要らず、取り違えない長さがあればよいので、この PC で SHA-256 の約 2.5 倍速い SHA-1 にした）。デコード→エンコードの往復が無いので、続きの継ぎ目がいちばん自然になる。
 - 覚えていない音声（エンジンを再起動した後など）は codec でエンコードし直す。中身を確かめられない
   音声で声を寄せることになるので、参照音声と同じく出力に透かしを入れる。
 """
@@ -15,6 +15,7 @@ import base64
 import binascii
 import hashlib
 import io
+import struct
 import threading
 from collections import OrderedDict
 
@@ -44,8 +45,36 @@ def decode_data_url(value, label: str) -> bytes:
     return raw
 
 
+def new_pcm_hasher():
+    """続きの latent を引く鍵のハッシュ（ストリーミングで送った分もこれで数える）。"""
+    return hashlib.sha1(usedforsecurity=False)
+
+
+def _plain_pcm16_span(wav: bytes):
+    """このエンジンが書く形（44 バイトのヘッダ・PCM 16bit・1ch）の WAV なら (サンプル数, レート)。違えば None。"""
+    if len(wav) < 44 or wav[:4] != b"RIFF" or wav[8:16] != b"WAVEfmt " or wav[36:40] != b"data":
+        return None
+    fmt_size, fmt, channels, rate, _, block, bits = struct.unpack_from("<IHHIIHH", wav, 16)
+    size = struct.unpack_from("<I", wav, 40)[0]
+    if fmt_size != 16 or fmt != 1 or channels != 1 or bits != 16 or block != 2 or 44 + size > len(wav):
+        return None
+    return size // 2, int(rate)
+
+
+def _plain_pcm16(wav: bytes):
+    """_plain_pcm16_span の形なら (int16 のサンプル, レート)。違えば None。"""
+    import numpy as np
+    span = _plain_pcm16_span(wav)
+    if span is None:
+        return None
+    return np.frombuffer(wav, dtype="<i2", count=span[0], offset=44).copy(), span[1]
+
+
 def _read_pcm16(wav: bytes):
     """WAV を (int16 の1ch サンプル, サンプルレート) にする。読めなければ None。"""
+    plain = _plain_pcm16(wav)
+    if plain is not None:
+        return plain
     import soundfile as sf
     try:
         audio, rate = sf.read(io.BytesIO(wav), dtype="int16", always_2d=True)
@@ -54,12 +83,17 @@ def _read_pcm16(wav: bytes):
     return audio[:, 0].copy(), int(rate)
 
 
-def pcm_digest_of_samples(samples: bytes) -> str:
-    return hashlib.sha256(samples).hexdigest()
+def pcm_digest_of_samples(samples) -> str:
+    hasher = new_pcm_hasher()
+    hasher.update(samples)
+    return hasher.hexdigest()
 
 
 def pcm_digest(wav: bytes) -> str | None:
-    """WAV の PCM（1ch の int16）の SHA-256。ヘッダの違い（ストリーミングで組み直した WAV）は無視する。"""
+    """WAV の PCM（1ch の int16）のハッシュ。ヘッダの違い（ストリーミングで組み直した WAV）は無視する。"""
+    span = _plain_pcm16_span(wav)
+    if span is not None:  # little-endian の int16 そのままなので、コピーせずに数える
+        return pcm_digest_of_samples(memoryview(wav)[44:44 + 2 * span[0]])
     pcm = _read_pcm16(wav)
     return None if pcm is None else pcm_digest_of_samples(pcm[0].tobytes())
 
@@ -83,7 +117,7 @@ def trailing_silence_seconds(wav: bytes, floor_db: float = -40.0) -> float:
 
 
 class ContextLatentStore:
-    """このエンジンが返した音声の latent を、PCM の SHA-256 で少しのあいだ覚えておく。"""
+    """このエンジンが返した音声の latent を、PCM のハッシュで少しのあいだ覚えておく。"""
 
     def __init__(self, limit: int = DEFAULT_LIMIT):
         self.limit = limit

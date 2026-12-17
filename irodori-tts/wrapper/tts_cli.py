@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import time
 import threading
@@ -199,10 +200,44 @@ def write_wav(target, audio: torch.Tensor, sample_rate: int) -> None:
     if isinstance(target, (str, os.PathLike)):
         _import_runtime()[4](str(target), audio, sample_rate)
         return
-    import soundfile as sf
     audio_cpu = audio.detach().to(device="cpu", dtype=torch.float32)
+    if audio_cpu.ndim == 2 and audio_cpu.shape[0] in (1, 2):
+        # soundfile と同じバイト列を自前で作る（17 秒の音声で soundfile は約 6ms）。
+        header, samples = _pcm16_wav_parts(audio_cpu, sample_rate)
+        target.write(header)
+        target.write(memoryview(samples))
+        return
+    import soundfile as sf
     audio_np = audio_cpu.squeeze(0).numpy() if audio_cpu.shape[0] == 1 else audio_cpu.T.numpy()
     sf.write(target, audio_np, sample_rate, format="WAV")
+
+
+def float_to_pcm16(audio: torch.Tensor) -> torch.Tensor:
+    """float の波形を、soundfile（libsndfile 1.2）の WAV 書き出しと同じ int16 にする。
+
+    libsndfile は 2^31 倍して最も近い整数に丸め（偶数丸め・範囲外は端に、NaN は最小値）、
+    32bit の上位 16bit を取る（＝ 2^16 で割って切り捨て）。2 の累乗倍・割りなので float32 のままで誤差は出ない。
+    """
+    v = audio.to(torch.float32) * 2147483648.0
+    v.round_().mul_(1.0 / 65536.0).floor_()
+    return v.nan_to_num_(nan=-32768.0).clamp_(-32768.0, 32767.0).to(torch.int16)
+
+
+def _pcm16_wav_parts(audio: torch.Tensor, sample_rate: int):
+    """(channels, samples) の float 波形（1ch か 2ch）を、soundfile と同じ 44 バイトのヘッダと、
+    little-endian の int16 を並べた配列にする。"""
+    channels = int(audio.shape[0])
+    samples = float_to_pcm16(audio).T.contiguous().numpy().astype("<i2", copy=False)
+    size = samples.nbytes
+    header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + size, b"WAVE", b"fmt ", 16, 1, channels,
+                         int(sample_rate), int(sample_rate) * channels * 2, channels * 2, 16, b"data", size)
+    return header, samples
+
+
+def pcm16_wav_bytes(audio: torch.Tensor, sample_rate: int) -> bytes:
+    """(channels, samples) の float 波形（1ch か 2ch）を、soundfile と同じ PCM 16bit WAV のバイト列にする。"""
+    header, samples = _pcm16_wav_parts(audio, sample_rate)
+    return header + samples.tobytes()
 
 
 def _import_engine():
