@@ -398,8 +398,36 @@ impl Codec {
         self.half_out.shrink_to_fit();
     }
 
-    /// Like `decode`, without the finite check (the caller checks the part it keeps).
+    /// The most latent frames one run of the plan takes (its profile; 750 = 30 s for the codec plans of both
+    /// engines). KATARIBE_CODEC_MAX_FRAMES lowers it, to check the windowed decode on short lines.
+    fn max_frames(&self) -> usize {
+        let plan = self.engine.max_dim("latent", 1).map(|m| m as usize).unwrap_or(usize::MAX);
+        let forced = std::env::var("KATARIBE_CODEC_MAX_FRAMES").ok().and_then(|v| v.parse::<usize>().ok());
+        forced.map_or(plan, |f| plan.min(f.max(4 * STREAM_MARGIN + 1)))
+    }
+
+    /// Like `decode`, without the finite check (the caller checks the part it keeps). A latent longer than the
+    /// plan takes (a v5 line runs up to 60 s) is decoded in windows with STREAM_MARGIN frames of context on each
+    /// side, the same samples as one run (see SegmentDecoder); Python decodes those lines with PyTorch instead.
     fn decode_unchecked(&mut self, gpu: &Gpu, latent: &[f32], frames: usize, scratch: &mut Pool) -> Result<Vec<f32>> {
+        let max = self.max_frames();
+        if frames <= max {
+            return self.decode_once(gpu, latent, frames, scratch);
+        }
+        let chunk = max - 2 * STREAM_MARGIN;
+        let mut out = Vec::with_capacity(frames * self.hop);
+        for (start, end) in windows(frames, chunk, &[chunk]) {
+            let lo = start.saturating_sub(STREAM_MARGIN);
+            let hi = frames.min(end + STREAM_MARGIN);
+            let audio = self.decode_once(gpu, &latent[lo * LATENT_DIM..hi * LATENT_DIM], hi - lo, scratch)?;
+            let a = (start - lo) * self.hop;
+            out.extend_from_slice(&audio[a..a + (end - start) * self.hop]);
+        }
+        Ok(out)
+    }
+
+    /// One run of the plan.
+    fn decode_once(&mut self, gpu: &Gpu, latent: &[f32], frames: usize, scratch: &mut Pool) -> Result<Vec<f32>> {
         use half::slice::HalfFloatSliceExt;
         self.half_in.resize(latent.len(), f16::ZERO);
         self.half_in.convert_from_f32_slice(latent);
