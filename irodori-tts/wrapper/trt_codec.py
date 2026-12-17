@@ -188,6 +188,11 @@ class CodecEngine:
         return (latent.ndim == 3
                 and all(lo <= d <= hi for d, lo, hi in zip(latent.shape, self.min_shape, self.max_shape)))
 
+    def close(self):
+        self.context = None
+        self.engine = None
+        self.runtime = None
+
     def __call__(self, latent):
         torch = self.torch
         latent = latent.to(device='cuda', dtype=torch.float16).contiguous()
@@ -227,6 +232,13 @@ class TrtCodecDecoder:
             return self.fallback(latent)
         self.calls += 1
         return audio
+
+    def close(self):
+        engine = self.engine
+        self.engine = None
+        self.fallback = None
+        if engine is not None and hasattr(engine, 'close'):
+            engine.close()
 
 
 def install(runtime, plan, log=None):

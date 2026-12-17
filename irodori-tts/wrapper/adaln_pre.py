@@ -227,5 +227,20 @@ def install_sample_hook(precompute, module=None):
             precompute.end()
 
     sample._adaln_original = original
+    sample._adaln_precompute = precompute
     module.sample_euler_rf_cfg = sample
     return original
+
+
+def uninstall_sample_hook(precompute=None, module=None):
+    """Restore sample_euler_rf_cfg so a closed v4 TrtBackend releases its adaLN weights."""
+    if module is None:
+        module = sys.modules.get("irodori_tts.inference_runtime")
+        if module is None:
+            return
+    current = getattr(module, "sample_euler_rf_cfg", None)
+    original = getattr(current, "_adaln_original", None)
+    if original is None:
+        return
+    if precompute is None or getattr(current, "_adaln_precompute", None) is precompute:
+        module.sample_euler_rf_cfg = original

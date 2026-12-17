@@ -341,18 +341,37 @@ class IdleRelease:
         self.lock, self.delay = lock, delay
         # 待機が unload_after 秒続いたら unload() を呼ぶ（TensorRT の plan の解放など）
         self.unload, self.unload_after, self._unload_timer = unload, unload_after, None
+        self._idle_timer = None
+        self._closed = False
         self.log = log or (lambda message: print(message, file=sys.stderr, flush=True))
         self.last = time.monotonic()
         self.pending = False
         self.releases = 0
         self._guard = threading.Lock()
 
+    def close(self):
+        """Cancel pending timers and release unload callbacks."""
+        with self._guard:
+            self._closed = True
+            self.pending = False
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            if self._unload_timer is not None:
+                self._unload_timer.cancel()
+                self._unload_timer = None
+            self.unload = None
+
     def _unload_now(self):
+        with self._guard:
+            if self._closed or self.unload is None:
+                return
+            unload = self.unload
         if not self.lock.acquire(timeout=0):
             return
         try:
             torch.cuda.synchronize()
-            self.unload()
+            unload()
             import gc
             gc.collect()
             torch.cuda.empty_cache()
@@ -361,31 +380,38 @@ class IdleRelease:
 
     def touch(self):
         """Call after each synthesis; (re)arms the idle timer."""
-        if self.unload is not None and self.unload_after:
-            with self._guard:
+        with self._guard:
+            if self._closed:
+                return
+            if self.unload is not None and self.unload_after:
                 if self._unload_timer is not None:
                     self._unload_timer.cancel()
                 self._unload_timer = threading.Timer(self.unload_after, self._unload_now)
                 self._unload_timer.daemon = True
                 self._unload_timer.start()
-        with self._guard:
             self.last = time.monotonic()
             if self.pending:
                 return
             self.pending = True
-        timer = threading.Timer(self.delay, self._fire)
-        timer.daemon = True
-        timer.start()
+            timer = threading.Timer(self.delay, self._fire)
+            timer.daemon = True
+            self._idle_timer = timer
+            timer.start()
 
     def _fire(self):
-        wait = self.last + self.delay - time.monotonic()
-        if wait > 0.05:  # used again meanwhile: wait for the new idle period
-            timer = threading.Timer(wait, self._fire)
-            timer.daemon = True
-            timer.start()
-            return
         with self._guard:
+            if self._closed:
+                self.pending = False
+                return
+            wait = self.last + self.delay - time.monotonic()
+            if wait > 0.05:  # used again meanwhile: wait for the new idle period
+                timer = threading.Timer(wait, self._fire)
+                timer.daemon = True
+                self._idle_timer = timer
+                timer.start()
+                return
             self.pending = False
+            self._idle_timer = None
         # Never release while a synthesis is running.
         if not self.lock.acquire(timeout=0):
             self.touch()

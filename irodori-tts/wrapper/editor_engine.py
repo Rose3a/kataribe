@@ -1649,11 +1649,15 @@ class EditorAdapter:
             self.delegate = None
             self._active_checkpoint = None
             self._active_plan = None
-        if delegate:
-            delegate.tts.close()
+        if delegate is not None:
+            try:
+                delegate.tts.close()
+            finally:
+                delegate = None
             gc.collect()
             import torch
             if torch.cuda.is_available():
+                torch.cuda.synchronize()
                 torch.cuda.empty_cache()
 
 

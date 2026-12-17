@@ -141,6 +141,19 @@ class GraphedCall:
         self.captures += 1
         return static, graph, template, _flatten(template, [])
 
+    def clear(self) -> None:
+        """Release captured CUDA graphs, static buffers, and target reference."""
+        for entry in self.graphs.values():
+            _, graph, _, _ = entry
+            if hasattr(graph, 'reset'):
+                try:
+                    graph.reset()
+                except Exception:  # noqa: BLE001
+                    pass
+        self.graphs.clear()
+        self.disabled = True
+        self.fn = None
+
 
 def _recover_from_failed_capture(stream):
     """Undo what a failed ``torch.cuda.graph`` leaves behind.

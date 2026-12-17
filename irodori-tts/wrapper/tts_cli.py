@@ -715,6 +715,17 @@ class TorchBackend:
                 "audio_s": result.audio.shape[-1] / result.sample_rate,
                 "latent": result.latents[0] if result.latents else None, **info}
 
+    def close(self) -> None:
+        if self.idle_release is not None:
+            self.idle_release.close()
+            self.idle_release = None
+        worker = getattr(self, "_worker", None)
+        if worker is not None:
+            worker.close()
+            self._worker = None
+        self.stream_decoder = None
+        self.runtime = None
+
 
 class _ResidentWorker:
     """関数を常駐の1スレッドで実行する。呼び出し側の contextvars（ストリーミングの sink など）は引き継ぐ。"""
@@ -723,18 +734,29 @@ class _ResidentWorker:
         import contextvars, queue
         self._contextvars, self._queue = contextvars, queue
         self._jobs = queue.Queue()
-        threading.Thread(target=self._loop, name="irodori-synth", daemon=True).start()
+        self._closed = False
+        self._thread = threading.Thread(target=self._loop, name="irodori-synth", daemon=True)
+        self._thread.start()
 
     def _loop(self):
         while True:
-            ctx, fn, args, box, done = self._jobs.get()
+            job = self._jobs.get()
+            if job is None:
+                return
+            ctx, fn, args, box, done = job
             try:
                 box.append((True, ctx.run(fn, *args)))
             except BaseException as exc:  # noqa: BLE001 - 呼び出し側スレッドへそのまま渡す
                 box.append((False, exc))
-            done.set()
+            finally:
+                # 次のジョブを待つ間に直前のクロージャやテンソルへの参照をスタックフレームに残さない。
+                job = ctx = fn = args = box = None
+                done.set()
+                done = None
 
     def run(self, fn, *args):
+        if self._closed:
+            raise RuntimeError("resident worker is closed")
         box, done = [], threading.Event()
         self._jobs.put((self._contextvars.copy_context(), fn, args, box, done))
         done.wait()
@@ -742,6 +764,14 @@ class _ResidentWorker:
         if not ok:
             raise value
         return value
+
+    def close(self, timeout: float = 5.0) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._jobs.put(None)
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=timeout)
 
 
 class TrtBackend:
@@ -955,6 +985,83 @@ class TrtBackend:
         return {"backend": self.name, "wall_s": result.total_to_decode,
                 "audio_s": result.audio.shape[-1] / result.sample_rate,
                 "latent": result.latents[0] if result.latents else None, **info}
+
+    def close(self) -> None:
+        """TensorRT エンジン・CUDA Graph・常駐ワーカー・adaLN 重みを明示的に解放する。"""
+        if self.idle_release is not None:
+            self.idle_release.close()
+            self.idle_release = None
+        if hasattr(self, "unload_plans"):
+            self.unload_plans = None
+        worker = getattr(self, "_worker", None)
+        if worker is not None:
+            worker.close()
+            self._worker = None
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize()
+            except Exception:  # noqa: BLE001
+                pass
+        for wrap in list(getattr(self, "graphs", {}).values()):
+            if hasattr(wrap, "clear"):
+                wrap.clear()
+        if hasattr(self, "graphs"):
+            self.graphs.clear()
+        self._drop_step_inputs()
+        runtime = getattr(self, "runtime", None)
+        model = getattr(runtime, "model", None) if runtime is not None else None
+        if self.generation == "v5":
+            try:
+                import trt_v5
+                trt_v5.uninstall_v5_sample_hook(model)
+            except Exception:  # noqa: BLE001
+                pass
+        elif self.adaln is not None:
+            try:
+                adaln_pre.uninstall_sample_hook(self.adaln)
+            except Exception:  # noqa: BLE001
+                pass
+        if self.adaln is not None:
+            if hasattr(self.adaln, "close"):
+                self.adaln.close()
+            self.adaln = None
+        if model is not None:
+            for attr in (
+                "velocity",
+                "forward_with_encoded_conditions",
+                "project_context",
+                "_encode_text_bucketed",
+                "_project_context_static",
+                "build_context_kv_cache",
+            ):
+                if attr in getattr(model, "__dict__", {}):
+                    delattr(model, attr)
+            dp = getattr(model, "duration_predictor", None)
+            if dp is not None and "_encode_duration_tokens" in getattr(dp, "__dict__", {}):
+                delattr(dp, "_encode_duration_tokens")
+        if runtime is not None and getattr(runtime, "codec", None) is not None:
+            if "decode_latent" in getattr(runtime.codec, "__dict__", {}):
+                delattr(runtime.codec, "decode_latent")
+        if self.codec is not None:
+            if hasattr(self.codec, "close"):
+                self.codec.close()
+            self.codec = None
+        if self.engine is not None:
+            if hasattr(self.engine, "close"):
+                self.engine.close()
+            else:
+                for attr in ("context", "engine", "runtime", "outputs", "scratch"):
+                    if hasattr(self.engine, attr):
+                        try:
+                            setattr(self.engine, attr, None)
+                        except Exception:  # noqa: BLE001
+                            pass
+            self.engine = None
+        self.adapter = None
+        self.original_forward = None
+        self.stream_decoder = None
+        self.stream = None
+        self.runtime = None
 
 
 class RadeonBackend:
@@ -1643,9 +1750,14 @@ class IrodoriTTS:
         }
 
     def close(self) -> None:
-        close = getattr(self.backend, "close", None)
+        backend = getattr(self, "backend", None)
+        self.backend = None
+        close = getattr(backend, "close", None)
         if close is not None:
             close()
+        cassette = getattr(self, "cassette", None)
+        if cassette is not None and hasattr(cassette, "_cache"):
+            cassette._cache.clear()
 
 
 # ---------------------------------------------------------------- CLI / serve

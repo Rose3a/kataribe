@@ -363,6 +363,12 @@ class V5Engine:
         self.outputs.clear()
         self.scratch = None
 
+    def close(self) -> None:
+        self.drop_buffers()
+        self.context = None
+        self.engine = None
+        self.runtime = None
+
     def __call__(self, xs: tuple) -> "torch.Tensor":
         torch = self.torch
         if len(xs) != len(self.input_names):
@@ -555,6 +561,11 @@ class V5AdalnPrecompute:
     def end(self):
         self.state = None
 
+    def close(self):
+        self.state = None
+        self._cond = None
+        self._weights = None
+
     def mod_for(self, t):
         state, batch = self.state, int(t.shape[0])
         if state is not None and state["independent"] and state["n"] < state["count"]:
@@ -573,6 +584,12 @@ class V5AdalnPrecompute:
 
 
 _V5_PRECOMPUTES: dict[int, V5AdalnPrecompute] = {}
+
+
+def uninstall_v5_sample_hook(model) -> None:
+    """Remove the model's adaLN precompute entry so closing a backend releases GPU weights."""
+    if model is not None:
+        _V5_PRECOMPUTES.pop(id(model), None)
 
 
 def _install_scale_kv_hook() -> None:

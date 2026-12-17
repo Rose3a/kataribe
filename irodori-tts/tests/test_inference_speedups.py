@@ -523,5 +523,75 @@ class EditorCodecSetupTests(unittest.TestCase):
         self.assertIsNone(plan)
 
 
+class BackendCleanupTests(unittest.TestCase):
+    def test_resident_worker_releases_closure_refs_and_stops_on_close(self):
+        import gc
+        import weakref
+        import tts_cli
+
+        class DummyOwner:
+            def work(self):
+                return 42
+
+        worker = tts_cli._ResidentWorker()
+        owner = DummyOwner()
+        ref = weakref.ref(owner)
+        self.assertEqual(worker.run(owner.work), 42)
+        del owner
+        gc.collect()
+        # Even while the worker stays alive waiting for the next job, it must not pin the last owner.
+        self.assertIsNone(ref())
+        worker.close(timeout=2.0)
+        self.assertFalse(worker._thread.is_alive())
+        with self.assertRaises(RuntimeError):
+            worker.run(lambda: 1)
+
+    def test_idle_release_close_cancels_timers_and_drops_unload(self):
+        import weakref
+        busy = threading.Lock()
+
+        class Owner:
+            called = 0
+
+        owner = Owner()
+
+        def unload():
+            owner.called += 1
+
+        release = vram_trim.IdleRelease(busy, delay=10.0, unload=unload, unload_after=10.0)
+        ref = weakref.ref(owner)
+        release.touch()
+        release.close()
+        del unload, owner
+        import gc
+        gc.collect()
+        self.assertIsNone(release.unload)
+        self.assertIsNone(ref())
+
+    def test_graphed_call_clear_resets_and_releases_entries(self):
+        class FakeGraph:
+            def __init__(self):
+                self.reset_called = False
+
+            def reset(self):
+                self.reset_called = True
+
+        g = FakeGraph()
+        wrap = cuda_graphs.GraphedCall(lambda x: x, "fake")
+        wrap.graphs["k"] = ((), g, None, [])
+        wrap.clear()
+        self.assertTrue(g.reset_called)
+        self.assertEqual(len(wrap.graphs), 0)
+        self.assertTrue(wrap.disabled)
+        self.assertIsNone(wrap.fn)
+
+    def test_v5_uninstall_sample_hook_clears_precompute_entry(self):
+        import trt_v5
+        sentinel_model = object()
+        trt_v5._V5_PRECOMPUTES[id(sentinel_model)] = object()
+        trt_v5.uninstall_v5_sample_hook(sentinel_model)
+        self.assertNotIn(id(sentinel_model), trt_v5._V5_PRECOMPUTES)
+
+
 if __name__ == "__main__":
     unittest.main()
