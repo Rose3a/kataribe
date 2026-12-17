@@ -75,5 +75,55 @@ class RealDecoderExportTests(unittest.TestCase):
         self.assertGreater(float(snr), 40.0)
 
 
+@unittest.skipUnless(CUDA, "CUDA is not available")
+class FullCodecExportTests(unittest.TestCase):
+    """フル版（1536ch）の codec も 2 次元で書き出す（trt_codec.FULL_PRECISION）。"""
+
+    def setUp(self):
+        import trt_codec
+
+        self.trt_codec = trt_codec
+        try:
+            self.weights = trt_codec.codec_weights()
+        except Exception as exc:  # noqa: BLE001 - weights not downloaded
+            self.skipTest(f"codec weights unavailable: {exc}")
+
+    def test_2d_decode_path_matches_1d_in_fp32(self):
+        trt_codec = self.trt_codec
+        tf32 = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+        torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+        try:
+            def load():
+                codec = trt_codec._load_codec(self.weights, torch.float32)
+                for module in codec.model.modules():
+                    if hasattr(module, "weight_g"):
+                        torch.nn.utils.remove_weight_norm(module)
+                return codec
+
+            ref = trt_codec._decoder_module(load().model)
+            two_d = trt_codec._decoder_module_2d(load().model)
+            latent = torch.randn(1, 37, 32, device="cuda", generator=torch.Generator("cuda").manual_seed(7))
+            with torch.inference_mode():
+                a = ref(latent).float()
+                b = two_d(latent).float()
+        finally:
+            torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = tf32
+        self.assertEqual(tuple(a.shape), tuple(b.shape))
+        self.assertEqual(tuple(a.shape), (1, 1, 37 * 1920))
+        self.assertGreater(trt_codec._snr(a, b), 100.0)
+
+    def test_fp16_export_module_stays_close_to_fp32(self):
+        trt_codec = self.trt_codec
+        mod, latent_dim = trt_codec.full_decoder_export_module(self.weights)
+        ref = trt_codec._load_codec(self.weights, torch.float32)
+        latent = torch.randn(1, 40, latent_dim, device="cuda", generator=torch.Generator("cuda").manual_seed(5))
+        with torch.inference_mode():
+            a = ref.decode_latent(latent).float()
+            b = mod(latent.half()).float()
+        self.assertEqual(tuple(a.shape), tuple(b.shape))
+        self.assertGreater(trt_codec._snr(a, b), 40.0)
+        self.assertEqual(trt_codec.FULL_PRECISION, "fp16_2d_o5")
+
+
 if __name__ == "__main__":
     unittest.main()

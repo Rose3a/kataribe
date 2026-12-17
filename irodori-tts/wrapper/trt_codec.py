@@ -30,6 +30,11 @@ OPT_FRAMES = 200
 VERIFY_FRAMES = (1, 25, 200, 400)
 # Allowed SNR shortfall against the BF16 PyTorch codec on the same input.
 SNR_MARGIN_DB = 1.0
+# The full (1536ch) decoder is exported like the distilled w768 one: height-1 Conv2d from the start, Snake in
+# FP16 with 1/alpha precomputed (its largest 1/alpha, 4.5e4, fits FP16), optimization level 5 (the Snake ops
+# fuse). Against the 1-D FP16 export at level 3: 1.3x faster (365 frames 87 -> 66 ms on an RTX 3060), the same
+# distance to FP32 (SNR 48.7 -> 48.4 dB, the band above 16 kHz within 0.1 dB). The Rust engine prefers it too.
+FULL_PRECISION = 'fp16_2d_o5'
 
 
 def _runtime_paths():
@@ -95,7 +100,7 @@ def cache_identity(weights, variant='full'):
     return dict(codec=_weights_digest(weights), gpu=gpu.name,
                 capability=[gpu.major, gpu.minor], device=str(getattr(gpu, 'uuid', '')),
                 trt=trt.__version__, torch=torch.__version__, cuda=torch.version.cuda,
-                dacvae=version('dacvae'), precision='fp16', max_frames=MAX_FRAMES,
+                dacvae=version('dacvae'), precision=FULL_PRECISION, max_frames=MAX_FRAMES,
                 sources={str(p.relative_to(BOX)): digest(p) for p in sources})
 
 
@@ -263,6 +268,86 @@ def _load_codec(weights, dtype):
                             deterministic_encode=True, deterministic_decode=True)
 
 
+def _decoder_module_2d(model):
+    """Like _decoder_module, with the decode path written in 2-D: every Conv1d / ConvTranspose1d it runs becomes
+    a height-1 Conv2d / ConvTranspose2d and every Snake1d a Snake with 1/alpha precomputed in FP32. The watermark
+    branch the passthrough skips is left as it is. In FP32 the output equals the 1-D module's (SNR > 120 dB).
+    `model` must be in FP32 (call .half() on the result).
+    """
+    import torch
+    from torch import nn
+    from dacvae.nn.layers import Snake1d
+
+    class Snake2d(nn.Module):
+        def __init__(self, alpha):
+            super().__init__()
+            a = alpha.detach().float().reshape(1, -1, 1, 1)
+            self.register_buffer('alpha', a)
+            self.register_buffer('inv', (a + 1e-9).reciprocal())
+
+        def forward(self, x):
+            return x + self.inv * torch.sin(self.alpha * x).square()
+
+    used = set()
+    hooks = [m.register_forward_hook(lambda mod, _i, _o: used.add(id(mod))) for m in model.modules()]
+    try:
+        p0 = next(model.parameters())
+        with torch.inference_mode():
+            model.decode(torch.zeros(1, model.quantizer.out_proj.in_channels, 8, device=p0.device, dtype=p0.dtype))
+    finally:
+        for hook in hooks:
+            hook.remove()
+    for parent in list(model.modules()):
+        for name, child in list(parent.named_children()):
+            if id(child) not in used:
+                continue
+            if isinstance(child, nn.LSTM):
+                raise RuntimeError('codec decode path has an LSTM; the 2-D export does not handle it')
+            if isinstance(child, Snake1d):
+                setattr(parent, name, Snake2d(child.alpha).to(child.alpha.device))
+                continue
+            transposed = isinstance(child, nn.ConvTranspose1d)
+            if not (transposed or isinstance(child, nn.Conv1d)):
+                continue
+            if getattr(child, 'pad_mode', 'none') != 'none':
+                raise RuntimeError(f'codec conv {name}: pad_mode {child.pad_mode} is not handled by the 2-D export')
+            k, s, pad, d = child.kernel_size[0], child.stride[0], child.padding[0], child.dilation[0]
+            if transposed:
+                new = nn.ConvTranspose2d(child.in_channels, child.out_channels, (1, k), stride=(1, s),
+                                         padding=(0, pad), output_padding=(0, child.output_padding[0]),
+                                         dilation=(1, d), groups=child.groups, bias=child.bias is not None)
+            else:
+                new = nn.Conv2d(child.in_channels, child.out_channels, (1, k), stride=(1, s), padding=(0, pad),
+                                dilation=(1, d), groups=child.groups, bias=child.bias is not None)
+            with torch.no_grad():
+                new.weight.copy_(child.weight.unsqueeze(2))
+                if child.bias is not None:
+                    new.bias.copy_(child.bias)
+            setattr(parent, name, new.to(device=child.weight.device, dtype=child.weight.dtype))
+
+    class Decoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = model
+
+        def forward(self, latent):
+            z = latent.transpose(1, 2).contiguous()[:, :, None, :]
+            return self.model.decode(z).squeeze(2)
+
+    return Decoder().eval()
+
+
+def full_decoder_export_module(weights):
+    """The FP16 module the full codec plan is exported from (trt_codec.build and the Rust export)."""
+    import torch
+    codec = _load_codec(weights, None)
+    for module in codec.model.modules():
+        if hasattr(module, 'weight_g'):
+            torch.nn.utils.remove_weight_norm(module)
+    module = _decoder_module_2d(codec.model.float()).half()
+    return module, codec.latent_dim
+
+
 def _decoder_module(model):
     """(B, T, D) latent -> (B, 1, samples), matching DACVAECodec.decode_latent."""
     import torch
@@ -309,18 +394,15 @@ def build(work, weights, variant='full'):
         del mod
         torch.cuda.empty_cache()
     else:
-        codec = _load_codec(weights, None)
-        for module in codec.model.modules():
-            if hasattr(module, 'weight_g'):
-                torch.nn.utils.remove_weight_norm(module)
-        model = codec.model.half()
+        optimization_level = 5  # see FULL_PRECISION (build ~165 s on an RTX 3060, once)
+        print('CODEC_LAYOUT 2d_fp16_snake level', optimization_level, flush=True)
+        mod, latent_dim = full_decoder_export_module(weights)
         with torch.inference_mode():
-            torch.onnx.export(_decoder_module(model), torch.zeros(1, 64, codec.latent_dim, device='cuda',
-                                                           dtype=torch.float16),
+            torch.onnx.export(mod, torch.zeros(1, 64, latent_dim, device='cuda', dtype=torch.float16),
                               str(onnx_path), dynamo=False, input_names=['latent'],
                               output_names=['audio'], opset_version=18, do_constant_folding=True,
                               dynamic_axes={'latent': {1: 'frames'}, 'audio': {2: 'samples'}})
-        del codec, model
+        del mod
         torch.cuda.empty_cache()
     print('ONNX_EXPORTED', flush=True)
 
@@ -332,7 +414,7 @@ def build(work, weights, variant='full'):
         raise RuntimeError('\n'.join(str(parser.get_error(i)) for i in range(parser.num_errors)))
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
-    # Level 5 was measured ~5% faster at 3x the build time for the full codec; not worth it there.
+    # Level 5 only pays off with the 2-D export (the Snake ops fuse); the 1-D full codec was ~5% faster at 3x the time.
     config.builder_optimization_level = optimization_level
     profile = builder.create_optimization_profile()
     profile.set_shape('latent', (1, 1, 32), (1, OPT_FRAMES, 32), (1, MAX_FRAMES, 32))

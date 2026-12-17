@@ -149,15 +149,11 @@ torch.backends.cudnn.allow_tf32 = False
 if args.stage == "codec_decoder":
     step("音声デコーダをエクスポートしています")
     import trt_codec
-    weights = trt_codec.codec_weights()
-    codec = trt_codec._load_codec(weights, None)
-    for module in codec.model.modules():
-        if hasattr(module, "weight_g"):
-            torch.nn.utils.remove_weight_norm(module)
-    model = codec.model.half()
+    # the same 2-D FP16 export as the Python engine's plan (trt_codec.FULL_PRECISION; built at level 5)
+    module, latent_dim = trt_codec.full_decoder_export_module(trt_codec.codec_weights())
     with torch.inference_mode():
-        torch.onnx.export(trt_codec._decoder_module(model),
-                          torch.zeros(1, 64, codec.latent_dim, device="cuda", dtype=torch.float16),
+        torch.onnx.export(module,
+                          torch.zeros(1, 64, latent_dim, device="cuda", dtype=torch.float16),
                           str(args.out / "codec_decoder.onnx"), dynamo=False, input_names=["latent"],
                           output_names=["audio"], opset_version=18, do_constant_folding=True,
                           dynamic_axes={"latent": {1: "frames"}, "audio": {2: "samples"}})
