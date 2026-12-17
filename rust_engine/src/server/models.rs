@@ -171,9 +171,15 @@ impl Registry {
     }
 
     /// The model the editor's `model` string names: a repo id (any case) or a path under the models folder.
+    /// The Python engine saves a local model as its checkpoint file ("Irodori-TTS-v5-Small-W8A8\\model.safetensors"),
+    /// while an exported folder answers to the folder: a `.safetensors` path also matches the folder it is in.
     pub fn find(&self, source: &str, models_dir: &Path) -> Option<usize> {
         let want = normalize_source(source, models_dir);
-        self.entries.iter().position(|e| e.sources.iter().any(|x| normalize_source(x, models_dir) == want))
+        let found = |w: &str| self.entries.iter().position(|e| e.sources.iter().any(|x| normalize_source(x, models_dir) == w));
+        found(&want).or_else(|| {
+            let (folder, file) = want.rsplit_once('/')?;
+            if file.ends_with(".safetensors") { found(folder) } else { None }
+        })
     }
 }
 
@@ -232,5 +238,38 @@ impl ModelEntry {
                "quantization": self.quantization, "blockwise": self.blockwise, "prefixSeconds": self.prefix_seconds,
                "flowParameterization": self.flow, "generation": self.generation, "pddSteps": self.pdd_steps,
                "planFolder": self.dir.to_string_lossy()})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, sources: &[&str]) -> ModelEntry {
+        ModelEntry {
+            id: id.into(), label: id.into(), dir: PathBuf::new(), sources: sources.iter().map(|s| s.to_string()).collect(),
+            precision: "bf16".into(), quantization: None, blockwise: false, prefix_seconds: 0.0, flow: "rf_velocity".into(),
+            tokenizer_repo: DEFAULT_TOKENIZER_REPO.into(), license: None, license_url: None, dit: PathBuf::new(), legacy: false,
+            generation: "v5".into(), pdd_steps: None,
+        }
+    }
+
+    #[test]
+    fn find_accepts_the_python_engines_checkpoint_path() {
+        let reg = Registry {
+            root: PathBuf::new(),
+            entries: vec![entry("v41", &["rose3/Irodori-TTS-v4.1-Small-Blockwise/w8a8"]), entry("w8a8", &["Irodori-TTS-v5-Small-W8A8"])],
+            outdated: Vec::new(),
+            outdated_common: Vec::new(),
+        };
+        let models = Path::new(r"C:\box\models");
+        assert_eq!(reg.find("Irodori-TTS-v5-Small-W8A8", models), Some(1));
+        // editor-settings.json written by the Python engine
+        assert_eq!(reg.find(r"Irodori-TTS-v5-Small-W8A8\model.safetensors", models), Some(1));
+        assert_eq!(reg.find(r"C:\box\models\Irodori-TTS-v5-Small-W8A8\model.safetensors", models), Some(1));
+        assert_eq!(reg.find("rose3/irodori-tts-v4.1-small-blockwise/w8a8", models), Some(0));
+        // only a checkpoint file falls back to its folder
+        assert_eq!(reg.find(r"Irodori-TTS-v5-Small-W8A8\config.json", models), None);
+        assert_eq!(reg.find(r"Other\model.safetensors", models), None);
     }
 }
