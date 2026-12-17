@@ -42,7 +42,17 @@ pub struct ModelEntry {
     pub dit: PathBuf,
     /// the plans are straight in the plans folder (no model.json)
     pub legacy: bool,
+    /// "v4" (v4.1 Small family) or "v5" (Irodori-TTS v5: separate captions, inline tags, continuation)
+    pub generation: String,
+    /// steps of a PDD-distilled v5 checkpoint
+    pub pdd_steps: Option<u64>,
 }
+
+/// voicevox_engine.MAX_TEXT_CHARS / MAX_TEXT_CHARS_V5
+pub const MAX_TEXT_CHARS_V4: usize = 256;
+pub const MAX_TEXT_CHARS_V5: usize = 1024;
+/// what a v5 model folder must hold (tools/export_v5_model.py)
+const V5_REQUIRED: [&str; 3] = ["v5_text", "v5_kv_text", "v5_kv_speaker"];
 
 pub struct Registry {
     pub root: PathBuf,
@@ -93,7 +103,7 @@ impl Registry {
                 blockwise: model_file(root, "prefix").exists(), prefix_seconds: BLOCKWISE_V2_PREFIX_SECONDS,
                 flow: "rf_velocity".into(), tokenizer_repo: DEFAULT_TOKENIZER_REPO.into(),
                 license: Some("MIT".into()), license_url: Some(hf_url("rose3/Irodori-TTS-v4.1-Small-Blockwise")),
-                dit: Self::dit_of(root, default_dit), legacy: true,
+                dit: Self::dit_of(root, default_dit), legacy: true, generation: "v4".into(), pdd_steps: None,
             });
         }
         if let Ok(rd) = std::fs::read_dir(root.join("models")) {
@@ -123,7 +133,14 @@ impl Registry {
     fn read_dir(dir: &Path, _root: &Path, require_complete: bool) -> Option<ModelEntry> {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("model.json")).ok()?).ok()?;
         let id = s(&v, "id").or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()))?;
-        if require_complete && !["text", "dur", "kv", "adaln", "dit"].iter().all(|n| model_file(dir, n).exists()) {
+        let generation = s(&v, "generation").unwrap_or_else(|| "v4".into());
+        if generation == "v5" {
+            let complete = V5_REQUIRED.iter().all(|n| model_file(dir, n).exists())
+                && ["dit.plan", "v5_assets.safetensors", "tokenizer.json", "tokenizer_meta.json"].iter().all(|f| dir.join(f).exists());
+            if !complete {
+                return None;
+            }
+        } else if require_complete && !["text", "dur", "kv", "adaln", "dit"].iter().all(|n| model_file(dir, n).exists()) {
             return None;
         }
         let precision = s(&v, "precision").unwrap_or_else(|| "bf16".into());
@@ -147,6 +164,8 @@ impl Registry {
             dit: model_file(dir, "dit"),
             dir: dir.to_path_buf(),
             legacy: false,
+            pdd_steps: v.get("pdd_steps").and_then(|x| x.as_u64()).filter(|&n| n > 0),
+            generation,
             id,
         })
     }
@@ -184,21 +203,34 @@ impl ModelEntry {
     /// The model's description for the editor (`modelInfo` of GET /irodori/settings and the `engineModels` list).
     pub fn info(&self, source: &str, default_steps: Value) -> Value {
         let meanflow = self.flow == "meanflow";
+        let v5 = self.is_v5();
+        let model_steps = match self.pdd_steps { Some(n) => n, None if meanflow => 4, None => DEFAULT_STEPS_RF };
         json!({
             "source": source, "kind": if is_hf_source(source) { "hf" } else { "local" }, "resolved": Value::Null,
             // this engine never downloads weights: the plans are all it needs
-            "downloaded": true, "flowParameterization": self.flow, "meanflow": meanflow, "defaultSteps": default_steps,
-            "modelDefaultSteps": if meanflow { 4 } else { DEFAULT_STEPS_RF }, "metadataAvailable": true, "speakerDim": 768,
+            "downloaded": true, "flowParameterization": self.flow, "meanflow": meanflow,
+            // the editor's 既定ステップ数 is the shared setting; the model's own default is modelDefaultSteps
+            "defaultSteps": default_steps,
+            "modelDefaultSteps": model_steps, "metadataAvailable": true, "speakerDim": 768,
             "quantization": self.quantization, "trtActivationScales": self.quantization.is_some(),
-            "textTokenizerRepo": self.tokenizer_repo, "blockwise": self.blockwise,
+            "textTokenizerRepo": self.tokenizer_repo, "blockwise": self.blockwise || v5,
+            "generation": self.generation, "v5": v5, "separateCaptions": v5, "inlineTags": v5, "continuation": v5,
+            "pdd": self.pdd_steps.is_some(), "pddSteps": self.pdd_steps,
+            "blockwiseLookahead": self.blockwise && !v5,
+            "maxTextChars": if v5 { MAX_TEXT_CHARS_V5 } else { MAX_TEXT_CHARS_V4 },
             "license": self.license, "licenseUrl": self.license_url,
         })
+    }
+
+    pub fn is_v5(&self) -> bool {
+        self.generation == "v5"
     }
 
     /// One row of `engineModels`.
     pub fn summary(&self) -> Value {
         json!({"id": self.id, "label": self.label, "sources": self.sources, "precision": self.precision,
                "quantization": self.quantization, "blockwise": self.blockwise, "prefixSeconds": self.prefix_seconds,
-               "flowParameterization": self.flow, "planFolder": self.dir.to_string_lossy()})
+               "flowParameterization": self.flow, "generation": self.generation, "pddSteps": self.pdd_steps,
+               "planFolder": self.dir.to_string_lossy()})
     }
 }

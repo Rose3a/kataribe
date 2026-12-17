@@ -273,7 +273,19 @@
       "type": "string",
       "nullable": true,
       "maxLength": 2000,
-      "description": "場面・話し方・感情などの指示"
+      "description": "場面・話し方・感情などの指示（v5 では話者あり・MeanFlow 時は style_caption、話者なし時は voice_caption として解釈）"
+     },
+     "irodori_voice_caption": {
+      "type": "string",
+      "nullable": true,
+      "maxLength": 2000,
+      "description": "[v5] 声質の指示（話者・音声参照とは併用不可。MeanFlow では無効）"
+     },
+     "irodori_style_caption": {
+      "type": "string",
+      "nullable": true,
+      "maxLength": 2000,
+      "description": "[v5] 話し方・感情・場面の指示（任意の話者・声質キャプションと併用可能）"
      },
      "irodori_caption_strength": {
       "type": "number",
@@ -306,6 +318,48 @@
       "maximum": 20.0,
       "default": 3.0,
       "description": "MeanFlow モデルでは無視される"
+     },
+     "irodori_cfg_voice": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 20.0,
+      "default": 3.0,
+      "description": "[v5] 声質キャプションの CFG。MeanFlow モデルでは無視される"
+     },
+     "irodori_cfg_style": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 20.0,
+      "default": 5.0,
+      "description": "[v5] スタイルキャプションの CFG。MeanFlow モデルでは無視される"
+     },
+     "irodori_cfg_tag": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 20.0,
+      "default": 5.0,
+      "description": "[v5] インライン演技タグ（[...] / <...>）の CFG。MeanFlow モデルでは無視される"
+     },
+     "irodori_cfg_min_t_voice": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 0.7,
+      "description": "[v5] 声質キャプション CFG をかける下限 t"
+     },
+     "irodori_cfg_min_t_style": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 0.7,
+      "description": "[v5] スタイルキャプション CFG をかける下限 t"
+     },
+     "irodori_cfg_min_t_tag": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 0.7,
+      "description": "[v5] タグ CFG をかける下限 t"
      },
      "irodori_cfg_speaker": {
       "type": "number",
@@ -427,7 +481,7 @@
        "off"
       ],
       "default": "on",
-      "description": "語彙分割（セリフごと）。on なら、4文字以上で出現度が境目以下のまとまりトークン（浦和レッズ など）を使わず、細かいトークンに分けて読ませる。境目は全体の設定（token_split_threshold、既定 -13。none ならどのセリフにも当たらない）。v4 Small 系（modernbert-ja のトークナイザ）のモデルにだけ当たる"
+      "description": "語彙分割（セリフごと）。on なら、4文字以上で出現度が境目以下のまとまりトークン（浦和レッズ など）を使わず、細かいトークンに分けて読ませる。境目は全体の設定（token_split_threshold、既定 -13。none ならどのセリフにも当たらない）。v4 Small 系（modernbert-ja のトークナイザ）のモデルにだけ当たる。v5 には境目を当てず（分けなくても言える語が多く、分けると読みが変わる語があるため。環境変数 IRODORI_V5_TOKEN_SPLIT=1 で当てる）、1 トークンのままでは言えないと確かめた語（v5 の分け方辞書 data/v5_token_splits.tsv）だけを割る"
      },
      "irodori_length_check": {
       "type": "string",

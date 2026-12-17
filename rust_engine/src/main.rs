@@ -22,6 +22,8 @@ mod v5_check;
 mod watermark;
 #[cfg(feature = "server")]
 mod server;
+#[cfg(feature = "server")]
+mod v5_front;
 
 use anyhow::Result;
 use std::path::PathBuf;
@@ -346,6 +348,14 @@ fn main() -> Result<()> {
             let dir = PathBuf::from(args.get(2).expect("replay <capture_dir> [repeat]"));
             let repeat = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(1);
             replay::run(&dir, &default_dit(), &default_codec(), repeat)?;
+        }
+        #[cfg(feature = "server")]
+        Some("v5-front") => {
+            // kataribe-rs v5-front <model_dir> <texts.txt> [out.jsonl]: the v5 text front end, line by line
+            let model_dir = PathBuf::from(args.get(2).expect("v5-front <model_dir> <texts.txt> [out.jsonl]"));
+            let texts = PathBuf::from(args.get(3).expect("texts file"));
+            let plans = model_dir.parent().and_then(|p| p.parent()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("plans"));
+            v5_front::run(&model_dir, &texts, args.get(4).map(PathBuf::from).as_deref(), tokenizer_search(&plans)?)?;
         }
         Some("v5-check") => {
             let dir = PathBuf::from(args.get(2).expect("v5-check <capture_dir> <model_dir> [--replay]"));

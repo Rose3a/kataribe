@@ -59,11 +59,58 @@ pub fn speaker_stem(path: &Path) -> String {
     if let Some(s) = name.strip_suffix(".voice.json") {
         return s.to_string();
     }
+    // speaker_catalog._VARIANT_TAG = r"(?:\.v5)?(?:\.\d{2,5})?$": every model variant is the same speaker
     match name.strip_suffix(".speaker.safetensors") {
-        Some(s) if has_dim_tag(s) => s[..s.rfind('.').unwrap()].to_string(),
-        Some(s) => s.to_string(),
+        Some(s) => {
+            let s = if has_dim_tag(s) { &s[..s.rfind('.').unwrap()] } else { s };
+            s.strip_suffix(".v5").unwrap_or(s).to_string()
+        }
         None => path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
     }
+}
+
+/// speaker_catalog.speaker_generation_from_name: "v5" for name.v5[.width].speaker.safetensors
+fn generation_tag(path: &Path) -> Option<&'static str> {
+    let name = file_name(path);
+    let base = name.strip_suffix(".speaker.safetensors")?;
+    let base = if has_dim_tag(base) { &base[..base.rfind('.').unwrap()] } else { base };
+    base.ends_with(".v5").then_some("v5")
+}
+
+/// speaker_catalog.has_variant_tag: a generation- or width-specific file
+fn has_variant_tag(path: &Path) -> bool {
+    has_width_tag(path) || generation_tag(path).is_some()
+}
+
+/// (width, generation) from the safetensors header (irodori_generation metadata, else the file name, else v4).
+fn embedding_meta(path: &Path) -> (Option<usize>, String) {
+    let (w, g, _) = embedding_info(path);
+    (w, g)
+}
+
+/// tts_cli._embedding_header_info: (width, generation, token count)
+fn embedding_info(path: &Path) -> (Option<usize>, String, Option<usize>) {
+    let tag = generation_tag(path).unwrap_or("v4").to_string();
+    let read = || -> Option<serde_json::Value> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut len = [0u8; 8];
+        f.read_exact(&mut len).ok()?;
+        let n = u64::from_le_bytes(len) as usize;
+        if n > 64 * 1024 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; n];
+        f.read_exact(&mut buf).ok()?;
+        serde_json::from_slice(&buf).ok()
+    };
+    let Some(h) = read() else { return (None, tag, None) };
+    let shape = h["speaker_embedding"]["shape"].as_array().cloned().unwrap_or_default();
+    let width = shape.last().and_then(|v| v.as_u64()).map(|v| v as usize);
+    let tokens = (shape.len() >= 2).then(|| shape[shape.len() - 2].as_u64().map(|v| v as usize)).flatten();
+    let generation = h["__metadata__"]["irodori_generation"].as_str().map(|g| g.trim().to_lowercase())
+        .filter(|g| g == "v4" || g == "v5").unwrap_or(tag);
+    (width, generation, tokens)
 }
 
 fn has_width_tag(path: &Path) -> bool {
@@ -120,6 +167,8 @@ pub struct Catalog {
     pub resources: HashMap<String, String>,
     variants: HashMap<String, Vec<(PathBuf, PathBuf)>>,
     pub preferred_dim: usize,
+    /// the model's generation ("v4" / "v5"): the variant of that generation is used when a speaker has several
+    pub preferred_generation: String,
 }
 
 fn embedding_width(path: &Path) -> Option<usize> {
@@ -153,7 +202,7 @@ impl Catalog {
             }
         }
         for v in variants.values_mut() {
-            v.sort_by_key(|(p, _)| has_width_tag(p)); // stable, like list.sort(key=...)
+            v.sort_by_key(|(p, _)| has_variant_tag(p)); // stable, like list.sort(key=...)
         }
         let aliases: Vec<(String, Vec<(PathBuf, PathBuf)>)> = order.iter()
             .filter_map(|n| n.strip_suffix(".speaker").map(|a| (a.to_string(), variants[n].clone())))
@@ -180,7 +229,7 @@ impl Catalog {
         let fallback = std::fs::read(fallback_icon).ok().filter(|b| b.len() <= 8_000_000).map(|b| b64(&b));
         let fallback_payload = fallback.clone().unwrap_or_else(|| TINY_PNG.to_string());
         let mut cat = Catalog { speakers: Vec::new(), id_to_name: HashMap::new(), by_uuid: HashMap::new(),
-                                resources: HashMap::new(), variants, preferred_dim };
+                                resources: HashMap::new(), variants, preferred_dim, preferred_generation: "v4".into() };
         // ... and only the speakers whose embedding width fits the model (voices fit every model)
         let unique: Vec<String> = unique.into_iter().filter(|n| {
             let Ok(p) = cat.path_for(n) else { return true };
@@ -247,17 +296,37 @@ impl Catalog {
         Ok(cat)
     }
 
-    /// SpeakerCassette._select: the variant whose width matches the model, else the first
+    /// SpeakerCassette._select: the variant of the model's width and generation, else of its width, else the first
     pub fn path_for(&self, name: &str) -> Result<PathBuf> {
         let v = self.variants.get(name).with_context(|| format!("speaker embedding not found: {name}"))?;
         if v.len() > 1 {
-            for (p, _) in v {
-                if embedding_width(p) == Some(self.preferred_dim) {
-                    return Ok(p.clone());
-                }
+            let metas: Vec<(Option<usize>, String)> = v.iter().map(|(p, _)| embedding_meta(p)).collect();
+            if let Some(i) = metas.iter().position(|(w, g)| *w == Some(self.preferred_dim) && *g == self.preferred_generation) {
+                return Ok(v[i].0.clone());
+            }
+            if let Some(i) = metas.iter().position(|(w, _)| *w == Some(self.preferred_dim)) {
+                return Ok(v[i].0.clone());
             }
         }
         Ok(v[0].0.clone())
+    }
+
+    /// The generation of the variant a speaker uses ("v4" / "v5"; None for a voice design).
+    pub fn generation_of(&self, name: &str) -> Option<String> {
+        let p = self.path_for(name).ok()?;
+        if file_name(&p).ends_with(".voice.json") { None } else { Some(embedding_meta(&p).1) }
+    }
+
+    /// editor_engine's irodori_speaker_generation / irodori_generation_match / irodori_speaker_tokens of a speaker
+    /// (SpeakerCassette.generation_for, generation_match_for, tokens_for).
+    fn generation_fields(&self, name: &str) -> (Value, Value, Value) {
+        let Ok(p) = self.path_for(name) else { return (Value::Null, Value::Null, Value::Null) };
+        if file_name(&p).ends_with(".voice.json") {
+            return (json!("voice"), json!("universal"), Value::Null);
+        }
+        let (_, generation, tokens) = embedding_info(&p);
+        let matched = if self.preferred_generation.is_empty() || generation == self.preferred_generation { "exact" } else { "fallback" };
+        (json!(generation), json!(matched), tokens.map(|t| json!(t)).unwrap_or(Value::Null))
     }
 
     fn folder_for(&self, name: &str) -> Option<String> {
@@ -328,11 +397,16 @@ impl Catalog {
     }
 
     pub fn speakers_payload(&self) -> Value {
-        Value::Array(self.speakers.iter().map(|s| json!({
-            "name": s.display_name, "speaker_uuid": s.uuid,
-            "styles": [{"name": "ノーマル", "id": s.style_id, "type": "talk"}],
-            "version": SPEAKER_VERSION, "irodori_folder": s.folder,
-        })).collect())
+        Value::Array(self.speakers.iter().map(|s| {
+            let (generation, matched, tokens) = if s.path.is_some() { self.generation_fields(&s.name) } else { (Value::Null, Value::Null, Value::Null) };
+            json!({
+                "name": s.display_name, "speaker_uuid": s.uuid,
+                "styles": [{"name": "ノーマル", "id": s.style_id, "type": "talk"}],
+                "version": SPEAKER_VERSION, "irodori_folder": s.folder,
+                "irodori_speaker_generation": generation, "irodori_generation_match": matched,
+                "irodori_speaker_tokens": tokens,
+            })
+        }).collect())
     }
 
     pub fn info_payload(&self, s: &SpeakerEntry, url: Option<&str>) -> Value {

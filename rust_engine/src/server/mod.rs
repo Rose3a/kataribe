@@ -7,7 +7,9 @@ pub mod catalog;
 pub mod context;
 pub mod models;
 pub mod storage;
+mod v5_synth;
 mod voices;
+pub use v5_synth::v5_line_tokens;
 
 use crate::engine::to_bf;
 use crate::pipeline::{Caption, Pipeline, Prefix, Request as SynthRequest, Speaker, Tokens};
@@ -49,6 +51,8 @@ pub struct ServerConfig {
 
 struct EngineState {
     pipeline: Option<Pipeline>,
+    /// the Irodori-TTS v5 pipeline when a v5 model is selected (only one of the two is loaded)
+    v5: Option<crate::v5::V5Pipeline>,
     /// the model the pipeline was loaded for (its id)
     model: String,
     last_used: Instant,
@@ -75,6 +79,8 @@ pub struct App {
     codec: RwLock<PathBuf>,
     /// recent results of this engine that a voice can be saved from (voice_design.TakeStore), newest last
     takes: Mutex<Vec<(String, voices::Take)>>,
+    /// the v5 model's tokenizer: (model folder, split dictionary mtime, tokenizer)
+    v5_tok: Mutex<Option<(PathBuf, Option<std::time::SystemTime>, Arc<kataribe_frontend::v5::V5Tokenizer>)>>,
 }
 
 /// The editor's name of the backend this process runs (trt / cpu / radeon for DirectML).
@@ -154,10 +160,12 @@ fn query_schema(key: &str) -> Option<Value> {
         "irodori_steps" => json!({"type": "integer", "minimum": 1, "maximum": 80}),
         "irodori_schedule" => json!({"type": "string", "enum": ["sway", "linear"]}),
         "irodori_seconds" => json!({"type": "number", "nullable": true, "minimum": 0.1, "maximum": 60.0}),
-        "irodori_caption" => json!({"type": "string", "nullable": true, "maxLength": 2000}),
+        "irodori_caption" | "irodori_voice_caption" | "irodori_style_caption" => json!({"type": "string", "nullable": true, "maxLength": 2000}),
         "irodori_caption_strength" | "irodori_reference_strength" | "irodori_speaker_strength"
         | "irodori_secondary_speaker_strength" => strength,
-        "irodori_cfg_text" | "irodori_cfg_caption" | "irodori_cfg_speaker" => cfg,
+        "irodori_cfg_text" | "irodori_cfg_caption" | "irodori_cfg_speaker"
+        | "irodori_cfg_voice" | "irodori_cfg_style" | "irodori_cfg_tag" => cfg,
+        "irodori_cfg_min_t_voice" | "irodori_cfg_min_t_style" | "irodori_cfg_min_t_tag" => json!({"type": "number", "minimum": 0.0, "maximum": 1.0}),
         "irodori_cfg_range" => json!({"type": "number", "minimum": 0.0, "maximum": 1.0}),
         "irodori_additional_speakers" => json!({"type": "array", "nullable": true, "maxItems": 3}),
         "irodori_reference_audio" | "irodori_context_audio" => audio,
@@ -461,6 +469,8 @@ impl App {
             eprintln!("[rust-engine] model {saved:?} has no plans here: using {}", registry.entries[current].label);
             settings["model"] = json!(registry.entries[current].sources.first().cloned().unwrap_or_else(|| registry.entries[current].id.clone()));
         }
+        let mut catalog = catalog;
+        catalog.preferred_generation = registry.entries[current].generation.clone();
         let current = registry.entries[current].id.clone();
         let codec_variant = crate::normalize_codec_decoder(
             settings.get("codec_decoder").and_then(|v| v.as_str()),
@@ -472,7 +482,7 @@ impl App {
             token: random_token(),
             catalog: RwLock::new(catalog),
             front,
-            engine: Mutex::new(EngineState { pipeline: None, model: current.clone(), last_used: Instant::now(), released: true }),
+            engine: Mutex::new(EngineState { pipeline: None, v5: None, model: current.clone(), last_used: Instant::now(), released: true }),
             context: ContextStore::default(),
             settings: Mutex::new(settings),
             settings_path,
@@ -483,7 +493,20 @@ impl App {
             storage: storage::Storage::default(),
             codec: RwLock::new(codec),
             takes: Mutex::new(Vec::new()),
+            v5_tok: Mutex::new(None),
         }))
+    }
+
+    /// Load the selected model's plans (v4 or v5).
+    fn preload(&self) -> Result<()> {
+        if self.current_model().is_v5() { self.with_v5(|_| Ok(())) } else { self.with_pipeline(|_| Ok(())) }
+    }
+
+    /// Speakers with several model variants use the one of the selected model's generation (name.v5.speaker...).
+    fn sync_catalog_generation(&self) {
+        let generation = self.current_model().generation.clone();
+        let mut cat = self.catalog.write().unwrap();
+        cat.preferred_generation = generation;
     }
 
     /// The model the editor selected.
@@ -536,10 +559,14 @@ impl App {
             e.into_inner()
         });
         let m = self.current_model();
+        if m.is_v5() {
+            bail!("この操作は v5 のモデル（{}）にはまだ対応していません", m.label);
+        }
         if st.pipeline.is_some() && st.model != m.id {
             st.pipeline = None; // another model was selected since the plans were loaded
         }
         if st.pipeline.is_none() {
+            st.v5 = None;
             let t = Instant::now();
             let codec_path = self.codec.read().unwrap().clone();
             let mut p = Pipeline::load_with(&m.dir, &self.cfg.plans, &m.dit, &codec_path)
@@ -576,8 +603,9 @@ impl App {
             let low = self.setting_bool("low_vram");
             let Ok(mut st) = self.engine.try_lock() else { continue };
             let idle = st.last_used.elapsed();
-            if low && st.pipeline.is_some() && idle >= LOW_VRAM_UNLOAD {
+            if low && (st.pipeline.is_some() || st.v5.is_some()) && idle >= LOW_VRAM_UNLOAD {
                 st.pipeline = None;
+                st.v5 = None;
                 st.released = true;
                 drop(st);
                 self.log("idle: unloaded the plans (low VRAM)");
@@ -586,6 +614,10 @@ impl App {
             }
             if !st.released && idle >= (if low { Duration::from_secs(1) } else { IDLE_RELEASE }) {
                 if let Some(p) = st.pipeline.as_mut() {
+                    p.release();
+                    vram_line("idle-release", Some((p.bufs.bytes(), p.scratch.bytes())), None);
+                }
+                if let Some(p) = st.v5.as_mut() {
                     p.release();
                     vram_line("idle-release", Some((p.bufs.bytes(), p.scratch.bytes())), None);
                 }
@@ -618,6 +650,9 @@ impl App {
     /// tts_cli's speaker_tensor_override); the style must be 話者なし.
     fn synthesize_with(&self, query: &Value, speaker_id: i64, sink: Option<&mut dyn FnMut(&[f32])>,
                        override_embedding: Option<Vec<f32>>) -> Result<(Vec<u8>, Vec<f32>)> {
+        if self.current_model().is_v5() {
+            return self.synthesize_v5(query, speaker_id, sink, override_embedding);
+        }
         let t_request = Instant::now();
         let mut marks: Vec<(&str, f64)> = Vec::new(); // prepare breakdown for the debug log
         let mut mark = |name: &'static str| marks.push((name, t_request.elapsed().as_secs_f64() * 1e3));
@@ -1161,6 +1196,7 @@ impl App {
     fn refresh_catalog(&self) -> Result<()> {
         let fresh = Catalog::scan(&speaker_dirs(&self.cfg.box_dir), &self.cfg.box_dir.join(r"speakers\thumbnails\default-speaker.png"), 768)?;
         *self.catalog.write().unwrap() = fresh;
+        self.sync_catalog_generation();
         Ok(())
     }
 
@@ -1247,11 +1283,15 @@ impl App {
             bail!("at least one token must contain a speaker");
         }
         let folder = save_root()?.join(name);
-        let target = folder.join(format!("{name}.speaker.safetensors"));
+        // a v5 model's mix is a v5 speaker (name.v5.speaker.safetensors, irodori_generation in the header)
+        let generation = self.current_model().generation;
+        let gen_tag = if generation == "v5" { ".v5" } else { "" };
+        let target = folder.join(format!("{name}{gen_tag}.speaker.safetensors"));
         if target.exists() || self.catalog.read().unwrap().has(name) {
             bail!("speaker name already exists");
         }
-        crate::speaker_make::save_speaker(&target, &tensor, false, Default::default())?;
+        let meta = std::collections::HashMap::from([("irodori_generation".to_string(), generation)]);
+        crate::speaker_make::save_speaker(&target, &tensor, false, meta)?;
         std::fs::write(folder.join(format!("{name}.mix.json")),
                        serde_json::to_vec_pretty(&json!({"version": 1, "tokens": payload["tokens"]}))?)?;
         self.refresh_catalog()?;
@@ -1293,12 +1333,14 @@ impl App {
         let tensor = crate::speaker_make::line_mix(base_emb, &embs)
             .filter(|t| t.iter().any(|&v| v != 0.0)).ok_or_else(|| anyhow!("強度がすべて0なので保存できません"))?;
         let folder = save_root()?.join("組み合わせた話者");
-        let target = folder.join(format!("{name}.768.speaker.safetensors"));
+        let generation = self.current_model().generation;
+        let gen_tag = if generation == "v5" { ".v5" } else { "" };
+        let target = folder.join(format!("{name}{gen_tag}.768.speaker.safetensors"));
         let recipe = folder.join(format!("{name}.line-mix.json"));
         if target.exists() || recipe.exists() {
             bail!("「{name}」という話者はもうあります。別の名前にしてください");
         }
-        let mut meta = std::collections::HashMap::new();
+        let mut meta = std::collections::HashMap::from([("irodori_generation".to_string(), generation)]);
         if marked {
             meta.insert("watermark".to_string(), "1".to_string()); // made from a speaker made from audio
         }
@@ -1438,6 +1480,9 @@ impl App {
     /// the voice's latent with the loaded model's codec (GPU)
     fn encode_voice(&self, wav: &[u8]) -> Result<Vec<f32>> {
         let (channels, rate) = crate::audio::decode_audio(wav)?;
+        if self.current_model().is_v5() {
+            return self.with_v5(|p| p.encode_audio(&channels, rate));
+        }
         self.with_pipeline(|p| p.encode_audio(&channels, rate))
     }
 
@@ -1487,7 +1532,7 @@ impl App {
     fn status(&self) -> Value {
         let settings = self.settings.lock().unwrap().clone();
         // busy (a line or the start-up preload holds the engine): answer at once instead of waiting for it
-        let loaded = self.engine.try_lock().map(|s| s.pipeline.is_some()).unwrap_or(true);
+        let loaded = self.engine.try_lock().map(|s| s.pipeline.is_some() || s.v5.is_some()).unwrap_or(true);
         let threshold = settings.get("token_split_threshold").and_then(|v| v.as_str()).unwrap_or("-13").to_string();
         let model = self.current_model();
         let source = settings.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1559,6 +1604,7 @@ impl App {
             app.log("shutdown requested");
             let mut st = app.engine.lock().unwrap_or_else(|e| e.into_inner());
             st.pipeline = None; // frees the plans, buffers and the CUDA context's allocations
+            st.v5 = None;
             drop(st);
             std::process::exit(0);
         });
@@ -1642,17 +1688,21 @@ impl App {
         if let Some(path) = new_codec_path {
             *self.codec.write().unwrap() = path;
             st.pipeline = None;
+            st.v5 = None;
             st.released = true;
             self.log(format!("codec_decoder: {after_codec}"));
         }
         if let (true, Some(i)) = (changed_model, chosen) {
             *self.current.write().unwrap() = i;
             st.pipeline = None;
+            st.v5 = None;
             st.released = true;
             drop(st);
+            self.sync_catalog_generation();
             self.log(format!("model: {}", self.current_model().label));
         } else if low != before_low {
             st.pipeline = None; // reload with the new decode windows
+            st.v5 = None;
         }
         Ok(())
     }
@@ -1836,7 +1886,8 @@ impl App {
                     Reply::json(200, &json!({
                         "accent_phrases": [], "speedScale": 1.0, "pitchScale": 0.0, "intonationScale": 1.0, "volumeScale": 1.0,
                         "prePhonemeLength": 0.1, "postPhonemeLength": 0.1, "outputSamplingRate": 48000, "outputStereo": false,
-                        "kana": self.front.kana(&text), "irodori_text": text,
+                        "kana": if self.current_model().is_v5() { self.front.engine_text_v5(&text, &ReadingOptions { english: "off".into(), ..Default::default() }) } else { self.front.kana(&text) },
+                        "irodori_text": text,
                     }))
                 }
                 (Method::Post, "/synthesis") => {
@@ -1857,6 +1908,10 @@ impl App {
                     Reply::data(200, connect_waves(&body)?, "audio/wav", vec![])
                 }
                 (Method::Post, "/initialize_speaker") => Reply::data(204, vec![], "text/plain", vec![]),
+                (Method::Post, "/irodori/tokenize") if self.current_model().is_v5() => {
+                    let body: Value = serde_json::from_slice(&read_body(req, MAX_BODY_BYTES)?)?;
+                    Reply::json(200, &self.describe_tokens_v5(&body)?)
+                }
                 (Method::Post, "/irodori/tokenize") => {
                     let body: Value = serde_json::from_slice(&read_body(req, MAX_BODY_BYTES)?)?;
                     let texts: Vec<String> = body.get("texts").and_then(|v| v.as_array())
@@ -1866,7 +1921,7 @@ impl App {
                     let split = self.split_options(true);
                     let mut body = self.front.describe_tokens(&texts, &split);
                     // Python says "fallback" until the model is loaded (same tokenizer file either way)
-                    if self.engine.try_lock().map(|st| st.pipeline.is_none()).unwrap_or(false) {
+                    if self.engine.try_lock().map(|st| st.pipeline.is_none() && st.v5.is_none()).unwrap_or(false) {
                         body["source"] = json!("fallback");
                     }
                     Reply::json(200, &body)
@@ -2010,13 +2065,13 @@ pub fn run(cfg: ServerConfig) -> Result<()> {
     match std::env::var("KATARIBE_PRELOAD").ok().as_deref() {
         Some("0") => {}
         Some(_) => {
-            app.with_pipeline(|_| Ok(())).context("preload")?;
+            app.preload().context("preload")?;
         }
         None if app.setting_bool("low_vram") => {}
         None => {
             let app = app.clone();
             std::thread::spawn(move || {
-                if let Err(e) = app.with_pipeline(|_| Ok(())) {
+                if let Err(e) = app.preload() {
                     app.log(format!("preload failed (the first line loads the plans again): {e:#}"));
                 }
             });
