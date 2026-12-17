@@ -274,13 +274,13 @@ export const indexStore = createPartialStore<IndexStoreTypes>({
             audioItem.voice.styleId,
           );
 
-          if (characterInfo == undefined)
-            throw new Error("assert characterInfo !== undefined");
-
-          const speakerUuid = characterInfo.metas.speakerUuid;
+          // エンジン切替（Python v5 -> Rust v4 など）で直前の話者が新エンジンの
+          // /speakers に存在しない場合があるため、見つからないときは既定話者へフォールバックする。
+          const speakerUuid = characterInfo?.metas.speakerUuid;
           const irodoriDefaultStyleId =
             import.meta.env.VITE_APP_NAME === "voicevox-irodori" &&
-            characterInfo.metas.speakerName === "話者なし"
+            (characterInfo == undefined ||
+              characterInfo.metas.speakerName === "話者なし")
               ? defaultStyleIds.find((styleId) => {
                   const defaultCharacterInfo = getCharacterInfo(
                     state,
@@ -296,9 +296,12 @@ export const indexStore = createPartialStore<IndexStoreTypes>({
               : undefined;
           const defaultStyleId =
             irodoriDefaultStyleId ??
-            defaultStyleIds.find(
-              (styleId) => speakerUuid == styleId.speakerUuid,
-            );
+            (speakerUuid != undefined
+              ? defaultStyleIds.find(
+                  (styleId) => speakerUuid == styleId.speakerUuid,
+                )
+              : undefined) ??
+            defaultStyleIds[0];
           if (defaultStyleId == undefined)
             throw new Error("defaultStyleId == undefined");
 
