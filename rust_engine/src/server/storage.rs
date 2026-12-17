@@ -232,11 +232,17 @@ impl Storage {
         let mut files = Vec::new();
         find_files(&roots.models_dir, &|n| n.ends_with(".safetensors") && !n.ends_with(".speaker.safetensors"), &mut files);
         files.sort();
-        let current_sources: Vec<String> = usage.current.map(|m| m.sources.iter().map(|s| normalize_source(s, &roots.models_dir)).collect()).unwrap_or_default();
+        let mut current_sources: Vec<String> = usage.current.map(|m| m.sources.iter().map(|s| normalize_source(s, &roots.models_dir)).collect()).unwrap_or_default();
+        // the editor's own string too: the Python engine saves a local model as "<folder>\\model.safetensors"
+        current_sources.push(normalize_source(usage.selected_model, &roots.models_dir));
         let top = roots.models_dir.join("model.safetensors");
         files.iter().map(|path| {
-            let in_use = path.strip_prefix(&roots.models_dir).ok()
-                .map(|r| current_sources.contains(&normalize_source(&r.to_string_lossy(), &roots.models_dir))).unwrap_or(false);
+            // a checkpoint counts as in use when it, or the folder it is in, is what the current model answers to
+            let in_use = path.strip_prefix(&roots.models_dir).ok().map(|r| {
+                let file = normalize_source(&r.to_string_lossy(), &roots.models_dir);
+                let folder = file.rsplit_once('/').map(|(d, _)| d.to_string());
+                current_sources.contains(&file) || folder.is_some_and(|d| current_sources.contains(&d))
+            }).unwrap_or(false);
             let note = if path == &top {
                 "セットアップで取得した v4.1 Small。エディタは Hugging Face 版を使うため、旧 CLI（run.bat など）や Radeon の codec 変換を使わなければ不要です"
             } else if in_use { "選択中のモデルです" } else { "" };
@@ -368,5 +374,33 @@ fn remove_empty_model_folder(models_dir: &Path, folder: &Path) {
     find_files(&folder, &|n| n.ends_with(".safetensors"), &mut left);
     if left.is_empty() {
         let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_local_checkpoint_selected_by_the_python_engine_is_in_use() {
+        let box_dir = std::env::temp_dir().join(format!("kataribe-storage-test-{}", std::process::id()));
+        let models_dir = box_dir.join("models");
+        for name in ["Irodori-TTS-v5-Small-W8A8", "Other"] {
+            std::fs::create_dir_all(models_dir.join(name)).unwrap();
+            std::fs::write(models_dir.join(name).join("model.safetensors"), b"x").unwrap();
+        }
+        let roots = StorageRoots { box_dir: box_dir.clone(), models_dir: models_dir.clone(), hf_home: box_dir.join("hf"),
+                                   cache_dir: box_dir.join(".cache"), plans_root: box_dir.join("plans") };
+        let model = ModelEntry {
+            id: "irodori-tts-v5-small-w8a8".into(), label: "W8A8".into(), dir: PathBuf::new(),
+            sources: vec!["Irodori-TTS-v5-Small-W8A8".into()], precision: "w8a8".into(), quantization: None, blockwise: false,
+            prefix_seconds: 0.0, flow: "rf_velocity".into(), tokenizer_repo: String::new(), license: None, license_url: None,
+            dit: PathBuf::new(), legacy: false, generation: "v5".into(), pdd_steps: None,
+        };
+        let usage = Usage { selected_model: r"Irodori-TTS-v5-Small-W8A8\model.safetensors", current: Some(&model), active_plans: vec![], busy: false };
+        let found = Storage::default().local_entries(&roots, &usage);
+        let status = |name: &str| found.iter().find(|e| e.to_string().contains(name)).map(|e| (e["status"].clone(), e["deletable"].clone()));
+        assert_eq!(status("Irodori-TTS-v5-Small-W8A8"), Some((json!("in_use"), json!(false))));
+        assert_eq!(status("Other"), Some((json!("unused"), json!(true))));
+        let _ = std::fs::remove_dir_all(&box_dir);
     }
 }
