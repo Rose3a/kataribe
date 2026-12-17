@@ -57,6 +57,8 @@ import {
   IRODORI_DEFAULT_SEED,
   IRODORI_MAX_AUTO_RETAKE_COUNT,
   irodoriStreamPlayback,
+  resolveLastUsedVoice,
+  saveLastUsedVoice,
 } from "@/domain/irodori";
 import { createEngineUrl } from "@/domain/url";
 import { PcmStreamPlayer } from "@/helpers/pcmStreamPlayer";
@@ -885,6 +887,16 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
 
       let voice = payload.voice;
       if (voice == undefined) {
+        const allVoices = getters.GET_ALL_VOICES("talk");
+        const restoredVoice = resolveLastUsedVoice(
+          allVoices,
+          (v) => getters.CHARACTER_INFO(v.engineId, v.styleId)?.metas.speakerName,
+        );
+        if (restoredVoice != undefined) {
+          voice = restoredVoice;
+        }
+      }
+      if (voice == undefined) {
         const defaultCharacter = userOrderedCharacterInfos[0];
         const defaultSpeakerId = defaultCharacter.metas.speakerUuid;
         const defaultStyleId = state.defaultStyleIds.find(
@@ -1586,12 +1598,22 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
 
   FETCH_AUDIO: {
     async action(
-      { actions, state },
+      { actions, getters, state },
       { audioKey, ...options }: { audioKey: AudioKey; cacheOnly?: boolean },
     ) {
       const audioItem: AudioItem = cloneWithUnwrapProxy(
         state.audioItems[audioKey],
       );
+      if (!options.cacheOnly && audioItem.text.trim() !== "") {
+        saveLastUsedVoice({
+          speakerId: audioItem.voice.speakerId,
+          styleId: audioItem.voice.styleId,
+          speakerName: getters.CHARACTER_INFO(
+            audioItem.voice.engineId,
+            audioItem.voice.styleId,
+          )?.metas.speakerName,
+        });
+      }
       const result = await actions.FETCH_AUDIO_FROM_AUDIO_ITEM({
         audioItem,
         audioKey,
@@ -2841,7 +2863,7 @@ export const audioCommandStore = transformCommandStore(
         }
       },
       async action(
-        { state, actions, mutations },
+        { state, getters, actions, mutations },
         { audioKeys, voice }: { audioKeys: AudioKey[]; voice: Voice },
       ) {
         const engineId = voice.engineId;
@@ -2904,6 +2926,12 @@ export const audioCommandStore = transformCommandStore(
         mutations.COMMAND_MULTI_CHANGE_VOICE({
           voice,
           changes,
+        });
+        saveLastUsedVoice({
+          speakerId: voice.speakerId,
+          styleId: voice.styleId,
+          speakerName: getters.CHARACTER_INFO(voice.engineId, voice.styleId)
+            ?.metas.speakerName,
         });
 
         if (Object.keys(errors).length > 0) {

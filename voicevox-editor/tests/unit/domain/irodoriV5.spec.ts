@@ -10,6 +10,9 @@ import {
   irodoriBlockwiseLookaheadSupportedFromModelInfo,
   irodoriDefaultCfgRange,
   irodoriDefaultCfgSpeaker,
+  loadLastUsedVoice,
+  resolveLastUsedVoice,
+  saveLastUsedVoice,
 } from "@/domain/irodori";
 import { audioItemSchema } from "@/domain/project/schema";
 import {
@@ -263,5 +266,39 @@ describe("Irodori v5 domain helpers", () => {
     expect(
       splitTextForPaste("</soft>", "PERIOD_AND_NEW_LINE"),
     ).toStrictEqual(["</soft>"]);
+  });
+
+  test("last used voice persistence resolves by exact id, speakerId, or speakerName fallback", () => {
+    localStorage.clear();
+    expect(loadLastUsedVoice()).toBeNull();
+
+    const voices = [
+      { engineId: "e1", speakerId: "sp-tsukuyomi", styleId: 1, name: "つくよみちゃん" },
+      { engineId: "e1", speakerId: "sp-remielle", styleId: 2, name: "remielle_warm64" },
+      { engineId: "e1", speakerId: "sp-lind", styleId: 3, name: "リンドヴェル" },
+    ];
+    saveLastUsedVoice({
+      speakerId: "sp-remielle",
+      styleId: 2,
+      speakerName: "remielle_warm64",
+    });
+    expect(loadLastUsedVoice()).toStrictEqual({
+      speakerId: "sp-remielle",
+      styleId: 2,
+      speakerName: "remielle_warm64",
+    });
+    expect(
+      resolveLastUsedVoice(voices, (v) => v.name)?.speakerId,
+    ).toBe("sp-remielle");
+
+    // Fallback to speakerName when speakerId/styleId changed
+    saveLastUsedVoice({
+      speakerId: "sp-old-uuid",
+      styleId: 99,
+      speakerName: "リンドヴェル",
+    });
+    expect(
+      resolveLastUsedVoice(voices, (v) => v.name)?.speakerId,
+    ).toBe("sp-lind");
   });
 });

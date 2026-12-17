@@ -638,6 +638,71 @@ export type IrodoriSpeakerTrainStatus = {
   stopRequested: boolean;
 };
 
+/** 最後に使った話者を localStorage に保存し、次回起動時の初期話者として復元する。 */
+const LAST_VOICE_STORAGE_KEY = "kataribe:last-voice";
+
+export type IrodoriLastVoice = {
+  speakerId: string;
+  styleId: number;
+  speakerName?: string;
+};
+
+export function saveLastUsedVoice(voice: IrodoriLastVoice): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(LAST_VOICE_STORAGE_KEY, JSON.stringify(voice));
+  } catch {
+    /* localStorage が使えない環境では記憶を省略する */
+  }
+}
+
+export function loadLastUsedVoice(): IrodoriLastVoice | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(LAST_VOICE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<IrodoriLastVoice>;
+    if (
+      typeof parsed.speakerId === "string" &&
+      parsed.speakerId !== "" &&
+      typeof parsed.styleId === "number" &&
+      Number.isFinite(parsed.styleId)
+    ) {
+      return {
+        speakerId: parsed.speakerId,
+        styleId: parsed.styleId,
+        speakerName:
+          typeof parsed.speakerName === "string" && parsed.speakerName !== ""
+            ? parsed.speakerName
+            : undefined,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveLastUsedVoice<
+  T extends { engineId: string; speakerId: string; styleId: number },
+>(
+  voices: readonly T[],
+  getSpeakerName: (voice: T) => string | undefined,
+): T | undefined {
+  const saved = loadLastUsedVoice();
+  if (!saved) return undefined;
+  const exact = voices.find(
+    (v) => v.speakerId === saved.speakerId && v.styleId === saved.styleId,
+  );
+  if (exact) return exact;
+  const bySpeakerId = voices.find((v) => v.speakerId === saved.speakerId);
+  if (bySpeakerId) return bySpeakerId;
+  if (saved.speakerName) {
+    return voices.find((v) => getSpeakerName(v) === saved.speakerName);
+  }
+  return undefined;
+}
+
 /** 速度検証・語彙確認ダイアログの対象 AudioKey（null で非表示）。 */
 export const irodoriInspectAudioKey = ref<string | null>(null);
 

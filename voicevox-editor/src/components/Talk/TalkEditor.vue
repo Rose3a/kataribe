@@ -175,6 +175,7 @@ import {
 import { isElectron } from "@/helpers/platform";
 import { dragAndDropReorder } from "@/helpers/reorderHelper";
 import { handlePossiblyNotMorphableError } from "@/store/audioGenerate";
+import { resolveLastUsedVoice } from "@/domain/irodori";
 
 const props = defineProps<{
   isEnginesReady: boolean;
@@ -607,7 +608,7 @@ const audioItems = computed(() => store.state.audioItems);
 // 並び替え後、テキスト欄が１つで空欄なら話者を更新
 // 経緯 https://github.com/VOICEVOX/voicevox/issues/1229
 watch(userOrderedCharacterInfos, (userOrderedCharacterInfos) => {
-  if (userOrderedCharacterInfos.length < 1) {
+  if (!isCompletedInitialStartup.value || userOrderedCharacterInfos.length < 1) {
     return;
   }
 
@@ -648,23 +649,26 @@ onetimeWatch(
       return "continue";
     if (!isProjectFileLoaded) {
       // 最初のAudioCellを作成
-      // Irodori版では、初回の空プロジェクトはつくよみちゃんを使う。
-      // userCharacterOrder に過去の「話者なし」の順序が保存されていても、
-      // 新規プロジェクトの既定話者はそれに引っ張られないようにする。
+      // Irodori版では、最後に使った話者があればそれを復元し、未保存の初回起動時だけつくよみちゃんを使う。
+      const allTalkVoices = store.getters.GET_ALL_VOICES("talk");
+      const lastUsedVoice = resolveLastUsedVoice(
+        allTalkVoices,
+        (voice) =>
+          store.getters.CHARACTER_INFO(voice.engineId, voice.styleId)?.metas
+            .speakerName,
+      );
       const tsukuyomiVoice =
         import.meta.env.VITE_APP_NAME === "voicevox-irodori"
-          ? store.getters
-              .GET_ALL_VOICES("talk")
-              .find(
-                (voice) =>
-                  store.state.engineManifests[voice.engineId]?.brandName ===
-                    "Irodori-TTS" &&
-                  store.getters.CHARACTER_INFO(voice.engineId, voice.styleId)
-                    ?.metas.speakerName === "つくよみちゃん",
-              )
+          ? allTalkVoices.find(
+              (voice) =>
+                store.state.engineManifests[voice.engineId]?.brandName ===
+                  "Irodori-TTS" &&
+                store.getters.CHARACTER_INFO(voice.engineId, voice.styleId)
+                  ?.metas.speakerName === "つくよみちゃん",
+            )
           : undefined;
       const audioItem = await store.actions.GENERATE_AUDIO_ITEM({
-        voice: tsukuyomiVoice,
+        voice: lastUsedVoice ?? tsukuyomiVoice,
       });
       const newAudioKey = await store.actions.REGISTER_AUDIO_ITEM({
         audioItem,
