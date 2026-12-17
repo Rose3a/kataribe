@@ -118,6 +118,38 @@
           modelInfo.modelDefaultSteps ?? 4
         }}ですが、下の既定ステップ数に従います。
       </div>
+      <QSelect
+        v-model="codecDecoder"
+        outlined
+        dense
+        label="ボコーダ（音声デコーダ・48kHz）"
+        :options="codecDecoderOptions"
+        emitValue
+        mapOptions
+        :disable="locked || isRustEngine"
+        class="q-mb-xs"
+      >
+        <template #option="scope">
+          <QItem v-bind="scope.itemProps">
+            <QItemSection>
+              <QItemLabel>{{ scope.opt.label }}</QItemLabel>
+              <QItemLabel caption>{{ scope.opt.description }}</QItemLabel>
+            </QItemSection>
+          </QItem>
+        </template>
+      </QSelect>
+      <div class="text-caption q-mb-sm">
+        {{ selectedCodecDecoderOption?.note }}
+        <template v-if="codecDecoder !== 'full'">
+          （ライセンス:
+          <a
+            href="https://huggingface.co/dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder"
+            target="_blank"
+            rel="noopener noreferrer"
+            >MIT</a
+          >）
+        </template>
+      </div>
       <QInput
         v-model.number="defaultStepsSetting"
         outlined
@@ -398,6 +430,7 @@ import { clearAudioCache, setAudioCacheLimitMb } from "@/store/audioGenerate";
 import {
   IRODORI_BLOCKWISE_BACKENDS,
   IRODORI_DEFAULT_AUDIO_CACHE_MB,
+  IRODORI_DEFAULT_CODEC_DECODER,
   IRODORI_FEATURE_UNAVAILABLE_REASON,
   irodoriBackendInfo,
   IRODORI_DEFAULT_STEPS,
@@ -415,6 +448,7 @@ import {
   irodoriV5,
 } from "@/domain/irodori";
 import type {
+  IrodoriCodecDecoder,
   IrodoriModelInfo as ModelInfo,
   IrodoriRustModelSummary,
   IrodoriSettings as Settings,
@@ -449,6 +483,9 @@ const hasUnappliedChanges = computed(
     appliedSettings.value != undefined &&
     (settings.value.backend !== appliedSettings.value.backend ||
       settings.value.model !== appliedSettings.value.model ||
+      (settings.value.codec_decoder ?? IRODORI_DEFAULT_CODEC_DECODER) !==
+        (appliedSettings.value.codec_decoder ??
+          IRODORI_DEFAULT_CODEC_DECODER) ||
       (settings.value.default_steps ?? IRODORI_DEFAULT_STEPS) !==
         (appliedSettings.value.default_steps ?? IRODORI_DEFAULT_STEPS) ||
       (settings.value.token_split_threshold ??
@@ -603,6 +640,42 @@ function saveAudioCacheMb() {
       error.value = cause instanceof Error ? cause.message : String(cause);
     });
 }
+const codecDecoderOptions: {
+  label: string;
+  value: IrodoriCodecDecoder;
+  description: string;
+  note: string;
+}[] = [
+  {
+    label: "蒸留 48kHz 768ch（既定・高音質＆高速）",
+    value: "w768-48k",
+    description:
+      "dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder（19.1M / 48kHz / MIT）",
+    note: "元ボコーダのチャネル数を1/2にした48kHz蒸留版です。高域（12〜24kHz）と音質をほぼ保ったままデコードを高速化し、VRAMも削減します。「設定を適用」で反映されます。",
+  },
+  {
+    label: "蒸留 48kHz 384ch（最速・省VRAM）",
+    value: "w384-48k",
+    description:
+      "dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder（6.2M / 48kHz / MIT）",
+    note: "元ボコーダのチャネル数を1/4にした48kHz超軽量蒸留版です。デコード最速・省VRAMですが、768chより高域がわずかに丸くなります。「設定を適用」で反映されます。",
+  },
+  {
+    label: "通常版 48kHz フル（1536ch・元 DACVAE）",
+    value: "full",
+    description: "Aratako/Semantic-DACVAE-Japanese-32dim（65.3M / 48kHz）",
+    note: "オリジナルのフルサイズ 48kHz DACVAE ボコーダです。最高忠実度が必要な場合や聴き比べに使います。「設定を適用」で反映されます。",
+  },
+];
+const codecDecoder = computed<IrodoriCodecDecoder>({
+  get: () => settings.value?.codec_decoder ?? IRODORI_DEFAULT_CODEC_DECODER,
+  set: (value) => {
+    if (settings.value) settings.value.codec_decoder = value;
+  },
+});
+const selectedCodecDecoderOption = computed(() =>
+  codecDecoderOptions.find((opt) => opt.value === codecDecoder.value),
+);
 // 全行共通の既定ステップ数。範囲外や空欄は 1〜80 に丸める（適用で保存）。
 const defaultStepsSetting = computed<number>({
   get: () => settings.value?.default_steps ?? IRODORI_DEFAULT_STEPS,
@@ -740,13 +813,35 @@ type ModelOption = {
 const modelOptions = ref<ModelOption[]>([
   {
     label:
-      "Irodori-TTS v5 Small（既定・Voice/Style 分離・演技タグ・続き生成）",
+      "Irodori-TTS v5 Small PDD 2step（既定・超高速2ステップ蒸留・演技タグ・続き生成）",
+    value: "dena-ai/Irodori-TTS-v5-Small-PDD-2step",
+    group: "v5 系（次世代・Voice/Style 分離・演技タグ）",
+    description:
+      "DeNA PDD 蒸留モデル（2ステップ固定・CFG蒸留済み）/ 演技タグ・スタイル制御・続き生成 / TensorRT・CUDA・CPU / MIT",
+    license: "MIT",
+    note: "DeNA による v5 Small の 2 ステップ PDD 蒸留版（既定）です。CFG を重みに蒸留済みのため、TensorRT では超高速に生成できます。声質や息遣いの滑らかさをさらに重視する場合は 4step 版やフルモデルを選んでください。NVIDIA（TensorRT・CUDA）または CPU で動作します（DirectML は不可）。TensorRT では初回だけ plan を構築します。",
+    unsupportedBackends: ["radeon"],
+  },
+  {
+    label:
+      "Irodori-TTS v5 Small PDD 4step（高音質＆高速4ステップ蒸留・演技タグ・続き生成）",
+    value: "dena-ai/Irodori-TTS-v5-Small-PDD-4step",
+    group: "v5 系（次世代・Voice/Style 分離・演技タグ）",
+    description:
+      "DeNA PDD 蒸留モデル（4ステップ固定・CFG蒸留済み）/ 演技タグ・スタイル制御・続き生成 / TensorRT・CUDA・CPU / MIT",
+    license: "MIT",
+    note: "DeNA による v5 Small の 4 ステップ PDD 蒸留版です。2step 版より声の滑らかさ・自然さが高く、TensorRT では 2step 版との速度差もごくわずかです。NVIDIA（TensorRT・CUDA）または CPU で動作します（DirectML は不可）。TensorRT では初回だけ plan を構築します。",
+    unsupportedBackends: ["radeon"],
+  },
+  {
+    label:
+      "Irodori-TTS v5 Small（フルモデル・通常 RF・Voice/Style 分離・演技タグ・続き生成）",
     value: "Aratako/Irodori-TTS-v5-Small",
     group: "v5 系（次世代・Voice/Style 分離・演技タグ）",
     description:
-      "RFモデル / 声質・スタイル独立制御・<whisper>等タグ・続き生成 / TensorRT・CUDA・CPU / MIT",
+      "RFフルモデル / ステップ数・CFG 自由調整・声質/スタイル独立制御・<whisper>等タグ・続き生成 / TensorRT・CUDA・CPU / MIT",
     license: "MIT",
-    note: "約4.5GBをダウンロードします。声質（Voice）と話し方（Style）の独立制御、インライン演技タグ（[laughing]・<whisper>など）、最大60秒の長文・続き生成に対応した新世代モデルです。NVIDIA（TensorRT・CUDA）または CPU で動作します（DirectML は不可）。TensorRT では初回だけ v5 用 plan を構築します（数分）。既存の v4.1 Small 話者も互換フォールバックで利用でき、名前.v5.speaker.safetensors を置くと自動で切り替わります。",
+    note: "約4.5GBをダウンロードします。蒸留前のオリジナル v5 Small フルモデルです。ステップ数や CFG スケールを細かく調整したい場合や、最高品質が必要な場合に使います。NVIDIA（TensorRT・CUDA）または CPU で動作します（DirectML は不可）。TensorRT では初回だけ v5 用 plan を構築します（数分）。既存の v4.1 Small 話者も互換フォールバックで利用でき、名前.v5.speaker.safetensors を置くと自動で切り替わります。",
     unsupportedBackends: ["radeon"],
   },
   {

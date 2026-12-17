@@ -95,13 +95,19 @@ def _wav_seconds(data):
         return None
 
 
+from codec_decoder import (
+    CODEC_DECODER_CHOICES,
+    DEFAULT_CODEC_DECODER,
+    normalize_codec_decoder,
+)
 # エディタが生成済みの音声をメモリに持っておく量（MB）。0 なら持たない。
 DEFAULT_AUDIO_CACHE_MB = 25
 
 
 class EditorAdapter:
-    # 既定モデル: Irodori-TTS v5 Small（Voice/Style 分離・インライン演技タグ・続き生成・TensorRT 対応）
-    DEFAULT_SETTINGS = dict(backend="cpu", model="Aratako/Irodori-TTS-v5-Small", seed=4763674,
+    # 既定モデル: DeNA PDD 2-step 蒸留版 v5 Small + 蒸留 48kHz 768ch ボコーダ
+    DEFAULT_SETTINGS = dict(backend="cpu", model="dena-ai/Irodori-TTS-v5-Small-PDD-2step",
+                            codec_decoder=DEFAULT_CODEC_DECODER, seed=4763674,
                             sway_coeff=-1.0, token_split_threshold=DEFAULT_TOKEN_SPLIT_THRESHOLD,
                             token_split_bunsetsu=False,
                             stream_playback=False, blockwise=False, blockwise_lookahead=False,
@@ -472,6 +478,7 @@ class EditorAdapter:
                 raise ValueError(
                     "Radeon（DirectML）では量子化モデル（INT4・W8A8 など）を使えません。"
                     "bf16 か FP32 のモデルを選ぶか、CPU を選んでください")
+        normalize_codec_decoder(value.get("codec_decoder", DEFAULT_CODEC_DECODER))
         if value.get("token_split_threshold", DEFAULT_TOKEN_SPLIT_THRESHOLD) not in TOKEN_SPLIT_THRESHOLDS:
             raise ValueError("token_split_threshold は -10、-11、-12、-13、none のどれかを指定してください")
         if not isinstance(value.get("token_split_bunsetsu", False), bool):
@@ -829,6 +836,7 @@ class EditorAdapter:
         value.pop("t_schedule_mode", None)
         value.pop("seconds", None)
         value.pop("token_split_scope", None)
+        value["codec_decoder"] = normalize_codec_decoder(value.get("codec_decoder", DEFAULT_CODEC_DECODER))
         self.validate(value)
         changed_backend = False
         retry_trt = False
@@ -839,6 +847,8 @@ class EditorAdapter:
             with self.state_lock:
                 # 省VRAM は NVIDIA（TensorRT・CUDA）のエンジンを作るときに効く（CUDA Graph の有無など）ので、読み込み直す
                 changed_backend = (any(value[k] != self.settings[k] for k in ("backend", "model"))
+                                   or (normalize_codec_decoder(value.get("codec_decoder"))
+                                       != normalize_codec_decoder(self.settings.get("codec_decoder")))
                                    or (value["backend"] in ("trt", "cuda")
                                        and value.get("low_vram", False) != self.settings.get("low_vram", False)))
             with self.state_lock:
@@ -881,6 +891,9 @@ class EditorAdapter:
             raise ValueError(
             "モデルは .safetensors のパスか Hugging Face の repo_id を指定してください")
         os.environ["IRODORI_CHECKPOINT"] = str(local_model)
+        os.environ["IRODORI_CODEC_DECODER"] = normalize_codec_decoder(
+            self.settings.get("codec_decoder", DEFAULT_CODEC_DECODER)
+        )
         # 省VRAM（TensorRT・CUDA。中身は tts_cli.TrtBackend / TorchBackend）
         if self.settings.get("low_vram", False):
             os.environ["IRODORI_LOW_VRAM"] = "1"

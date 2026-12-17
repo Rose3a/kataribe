@@ -32,6 +32,7 @@ KNOWN_REPOS = {
     "Aratako/Irodori-TTS-v4-Large": "Irodori-TTS v4 Large（bf16）",
     "Aratako/Irodori-TTS-v4-Large-Quantized": "Irodori-TTS v4 Large 量子化版",
     "Aratako/Irodori-TTS-500M-v3": "Irodori-TTS 500M v3（旧版）",
+    "dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder": "蒸留ボコーダ（DACVAE 48kHz 768 / 384）",
 }
 # Shared parts every synthesis needs; shown but never deletable.
 REQUIRED_REPOS = {
@@ -321,12 +322,28 @@ class ModelStorage:
     def _codec_entries(self, active_codec_plan: Path | None, busy: bool) -> list[dict]:
         if not self.codec_dir.is_dir():
             return []
-        current = None
+        current_by_variant: dict[str, dict] = {}
         try:
             from trt_codec import cache_identity, codec_weights
-            current = cache_identity(codec_weights())
+            current_by_variant["full"] = cache_identity(codec_weights())
         except Exception:  # noqa: BLE001
             pass
+        try:
+            import codec_decoder
+            from trt_codec import cache_identity
+            for var in codec_decoder.DISTILLED_DECODER_VARIANTS:
+                try:
+                    w = codec_decoder.distilled_decoder_weights(var)
+                    current_by_variant[var] = cache_identity(w, var)
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+        variant_labels = {
+            "full": "通常 48kHz フル",
+            "w768-48k": "蒸留 48kHz 768ch",
+            "w384-48k": "蒸留 48kHz 384ch",
+        }
         active_dir = active_codec_plan.resolve().parent if active_codec_plan else None
         result = []
         for folder in sorted(self.codec_dir.iterdir()):
@@ -339,15 +356,18 @@ class ModelStorage:
                 identity = json.loads((folder / "ready.json").read_text(encoding="utf-8"))["identity"]
             except (OSError, ValueError, KeyError, TypeError):
                 identity = None
+            variant = str((identity or {}).get("variant") or "full")
             detail = (f"{identity.get('gpu', '?')} · TensorRT {identity.get('trt', '?')}"
                       if identity else _rel(folder))
+            current = current_by_variant.get(variant)
             if active_dir is not None and folder.resolve() == active_dir:
                 status, note = "in_use", "TensorRT で音声の復元に使っています"
-            elif identity is not None and identity == current:
+            elif identity is not None and current is not None and identity == current:
                 status, note = "unused", "TensorRT を使うときに再利用します（消すと次回変換し直し）"
             else:
                 status, note = "stale", "プログラムや GPU 環境が変わったため、もう使われません"
-            result.append(self._entry("codec", folder, "TensorRT codec plan（全モデル共通）", detail,
+            vlabel = variant_labels.get(variant, variant)
+            result.append(self._entry("codec", folder, f"TensorRT codec plan（{vlabel}）", detail,
                                       status, status != "in_use" and not busy, note))
         return result
 

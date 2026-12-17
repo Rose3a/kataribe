@@ -55,9 +55,10 @@ def codec_weights(repo_id=None):
         return Path(hf_hub_download(repo_id=repo_id, filename='weights.pth'))
 
 
-def _weights_digest(path):
-    """sha256 of the 430 MB weights, remembered by size/mtime between starts."""
-    memo = BOX / '.cache' / 'trt-codec' / 'weights-digest.json'
+def _weights_digest(path, tag=None):
+    """sha256 of codec weights, remembered by size/mtime between starts."""
+    filename = f'weights-digest-{tag}.json' if tag else 'weights-digest.json'
+    memo = BOX / '.cache' / 'trt-codec' / filename
     stat = path.stat()
     stamp = dict(path=str(path), size=stat.st_size, mtime_ns=stat.st_mtime_ns)
     try:
@@ -72,13 +73,24 @@ def _weights_digest(path):
     return value
 
 
-def cache_identity(weights):
+def cache_identity(weights, variant='full'):
     import torch
     import tensorrt as trt
     from importlib.metadata import version
     if not torch.cuda.is_available():
         raise RuntimeError('TensorRT codec requires CUDA')
     gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if variant and variant != 'full':
+        import codec_decoder
+        sources = [Path(__file__), Path(__file__).with_name('codec_decoder.py')]
+        layout = codec_decoder.export_layout(weights)
+        return dict(codec=_weights_digest(weights, tag=variant), variant=variant,
+                    gpu=gpu.name, capability=[gpu.major, gpu.minor],
+                    device=str(getattr(gpu, 'uuid', '')), trt=trt.__version__,
+                    torch=torch.__version__, cuda=torch.version.cuda,
+                    precision=('fp16_2d_o5' if layout == codec_decoder.LAYOUT_2D_FP16
+                               else 'fp16_snake_fp32'), max_frames=MAX_FRAMES,
+                    sources={str(p.relative_to(BOX)): digest(p) for p in sources})
     sources = [Path(__file__), BOX / 'runtime/trt-lab/repo/irodori_tts/codec.py']
     return dict(codec=_weights_digest(weights), gpu=gpu.name,
                 capability=[gpu.major, gpu.minor], device=str(getattr(gpu, 'uuid', '')),
@@ -97,25 +109,37 @@ def valid_cache(folder, identity):
         return False
 
 
-def ensure_codec_plan(progress, log):
+def ensure_codec_plan(progress, log, variant=None):
     """Return a verified codec plan, building it once per GPU/codec/toolchain."""
-    progress('TensorRT: codec を確認中', 76)
-    weights = codec_weights()
-    identity = cache_identity(weights)
+    import codec_decoder
+    resolved = codec_decoder.normalize_codec_decoder(
+        variant if variant is not None else os.environ.get('IRODORI_CODEC_DECODER', 'full'),
+        default='full',
+    )
+    label = resolved if resolved != 'full' else '通常48k'
+    progress(f'TensorRT: codec ({label}) を確認中', 76)
+    if resolved == 'full':
+        weights = codec_weights()
+        identity = cache_identity(weights)
+    else:
+        weights = codec_decoder.distilled_decoder_weights(resolved)
+        identity = cache_identity(weights, resolved)
     cache = BOX / '.cache' / 'trt-codec' / cache_key(identity)
     if valid_cache(cache, identity):
-        log('TensorRT: 対応する codec plan を再利用')
+        log(f'TensorRT: 対応する codec plan ({label}) を再利用')
         return cache / PLAN_NAME
     cache.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='build-', dir=cache.parent))
     logfile = work / 'build.log'
-    log(f'TensorRT codec build log: {logfile}')
-    progress('TensorRT: codec plan 構築（初回のみ）', 78)
+    log(f'TensorRT codec ({label}) build log: {logfile}')
+    progress(f'TensorRT: codec plan ({label}) 構築（初回のみ）', 78)
     env = os.environ.copy()
     env.update(PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
+    cmd = [sys.executable, str(Path(__file__)), '--build', str(work), str(weights)]
+    if resolved != 'full':
+        cmd.append(resolved)
     with logfile.open('w', encoding='utf-8') as output:
-        result = subprocess.run([sys.executable, str(Path(__file__)), '--build', str(work),
-                                 str(weights)], env=env, cwd=BOX, stdout=output,
+        result = subprocess.run(cmd, env=env, cwd=BOX, stdout=output,
                                 stderr=subprocess.STDOUT,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode:
@@ -249,25 +273,43 @@ def _snr(reference, actual):
     return float(10 * torch.log10(reference.square().sum().clamp_min(1e-30) / error))
 
 
-def build(work, weights):
+def build(work, weights, variant='full'):
     import torch
     import tensorrt as trt
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     onnx_path = work / 'codec_fp16.onnx'
-    codec = _load_codec(weights, None)
-    for module in codec.model.modules():
-        if hasattr(module, 'weight_g'):
-            torch.nn.utils.remove_weight_norm(module)
-    model = codec.model.half()
-    with torch.inference_mode():
-        torch.onnx.export(_decoder_module(model), torch.zeros(1, 64, codec.latent_dim, device='cuda',
-                                                       dtype=torch.float16),
-                          str(onnx_path), dynamo=False, input_names=['latent'],
-                          output_names=['audio'], opset_version=18, do_constant_folding=True,
-                          dynamic_axes={'latent': {1: 'frames'}, 'audio': {2: 'samples'}})
-    del codec, model
-    torch.cuda.empty_cache()
+    optimization_level = 3
+    if variant and variant != 'full':
+        import codec_decoder
+        layout = codec_decoder.export_layout(weights)
+        if layout == codec_decoder.LAYOUT_2D_FP16:
+            # 2 次元・Snake も FP16 の書き出しは、レベル 5 で Snake が 1 本の kernel にまとまる
+            # （w768-48k の 17.6 秒で 57→32ms。ビルドは RTX 3060 で 48→130 秒、初回だけ）。
+            optimization_level = 5
+        print('CODEC_LAYOUT', layout, 'level', optimization_level, flush=True)
+        mod, _cfg = codec_decoder.build_fp16_export_module(weights, layout)
+        with torch.inference_mode():
+            torch.onnx.export(mod, torch.zeros(1, 64, 32, device='cuda', dtype=torch.float16),
+                              str(onnx_path), dynamo=False, input_names=['latent'],
+                              output_names=['audio'], opset_version=18, do_constant_folding=True,
+                              dynamic_axes={'latent': {1: 'frames'}, 'audio': {2: 'samples'}})
+        del mod
+        torch.cuda.empty_cache()
+    else:
+        codec = _load_codec(weights, None)
+        for module in codec.model.modules():
+            if hasattr(module, 'weight_g'):
+                torch.nn.utils.remove_weight_norm(module)
+        model = codec.model.half()
+        with torch.inference_mode():
+            torch.onnx.export(_decoder_module(model), torch.zeros(1, 64, codec.latent_dim, device='cuda',
+                                                           dtype=torch.float16),
+                              str(onnx_path), dynamo=False, input_names=['latent'],
+                              output_names=['audio'], opset_version=18, do_constant_folding=True,
+                              dynamic_axes={'latent': {1: 'frames'}, 'audio': {2: 'samples'}})
+        del codec, model
+        torch.cuda.empty_cache()
     print('ONNX_EXPORTED', flush=True)
 
     logger = trt.Logger(trt.Logger.WARNING)
@@ -278,8 +320,8 @@ def build(work, weights):
         raise RuntimeError('\n'.join(str(parser.get_error(i)) for i in range(parser.num_errors)))
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
-    # Level 5 was measured ~5% faster at 3x the build time; not worth it here.
-    config.builder_optimization_level = 3
+    # Level 5 was measured ~5% faster at 3x the build time for the full codec; not worth it there.
+    config.builder_optimization_level = optimization_level
     profile = builder.create_optimization_profile()
     profile.set_shape('latent', (1, 1, 32), (1, OPT_FRAMES, 32), (1, MAX_FRAMES, 32))
     config.add_optimization_profile(profile)
@@ -289,25 +331,37 @@ def build(work, weights):
     (work / PLAN_NAME).write_bytes(bytes(plan))
     onnx_path.unlink()
     print('PLAN_BUILT', flush=True)
-    verify(work, weights)
+    verify(work, weights, variant=variant)
 
 
-def verify(work, weights):
+def verify(work, weights, variant='full'):
     """Publishable only if at least as close to FP32 as the BF16 PyTorch codec."""
     import torch
-    reference = _load_codec(weights, None)
-    current = _load_codec(weights, torch.bfloat16)
     engine = CodecEngine(work / PLAN_NAME)
-    hop = int(reference.model.hop_length)
+    if variant and variant != 'full':
+        import codec_decoder
+        ref_mod, _cfg = codec_decoder.load_btd_reference(weights, device='cuda', dtype=torch.float32)
+        bf_mod, _ = codec_decoder.load_btd_reference(weights, device='cuda', dtype=torch.bfloat16)
+        latent_dim = 32
+        hop = 1920
+        run_ref = lambda lat: ref_mod(lat)
+        run_bf16 = lambda lat: bf_mod(lat.to(torch.bfloat16))
+    else:
+        reference = _load_codec(weights, None)
+        current = _load_codec(weights, torch.bfloat16)
+        latent_dim = reference.latent_dim
+        hop = int(reference.model.hop_length)
+        run_ref = lambda lat: reference.decode_latent(lat)
+        run_bf16 = lambda lat: current.decode_latent(lat)
     generator = torch.Generator(device='cuda').manual_seed(1234)
     rows = []
     with torch.inference_mode():
         for frames in VERIFY_FRAMES:
-            latent = torch.randn((1, frames, reference.latent_dim), device='cuda',
+            latent = torch.randn((1, frames, latent_dim), device='cuda',
                                  generator=generator)
-            expected = reference.decode_latent(latent)
+            expected = run_ref(latent)
             actual = engine(latent)
-            baseline = current.decode_latent(latent)
+            baseline = run_bf16(latent)
             if tuple(actual.shape) != (1, 1, frames * hop):
                 raise RuntimeError(f'codec shape {tuple(actual.shape)} at {frames} frames')
             if not torch.isfinite(actual).all():
@@ -321,7 +375,7 @@ def verify(work, weights):
             if frames > 1 and not math.isfinite(row['snr_trt_db']):
                 raise RuntimeError(f'invalid SNR: {row}')
         for scale in (1.0, 3.0):
-            latent = scale * torch.randn((1, MAX_FRAMES, reference.latent_dim), device='cuda',
+            latent = scale * torch.randn((1, MAX_FRAMES, latent_dim), device='cuda',
                                          generator=generator)
             actual = engine(latent)
             if tuple(actual.shape) != (1, 1, MAX_FRAMES * hop) or not torch.isfinite(actual).all():
@@ -331,6 +385,6 @@ def verify(work, weights):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 4 or sys.argv[1] != '--build':
-        raise SystemExit('usage: trt_codec.py --build WORK_DIR WEIGHTS')
-    build(Path(sys.argv[2]), Path(sys.argv[3]))
+    if len(sys.argv) not in (4, 5) or sys.argv[1] != '--build':
+        raise SystemExit('usage: trt_codec.py --build WORK_DIR WEIGHTS [VARIANT]')
+    build(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4] if len(sys.argv) == 5 else 'full')

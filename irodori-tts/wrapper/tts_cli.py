@@ -637,6 +637,15 @@ class TorchBackend:
                 compile_model=False,
                 compile_dynamic=False,
             ))
+        decoder_variant = os.environ.get("IRODORI_CODEC_DECODER", "full")
+        if decoder_variant and decoder_variant != "full":
+            import codec_decoder
+            try:
+                if codec_decoder.install_torch_decoder(self.runtime, decoder_variant):
+                    print(f"[torch] codec decoder: {decoder_variant}", file=sys.stderr, flush=True)
+            except Exception as exc:  # noqa: BLE001 - fall back to the full PyTorch codec
+                print(f"[torch] distilled codec decoder ({decoder_variant}) unavailable, using full codec: {exc}",
+                      file=sys.stderr, flush=True)
         self.stream_decoder = StreamingDecode.install(self.runtime)
         # TrtBackend と同じく常駐の1スレッドで合成する（cuDNN などはスレッドごとに初回コストがある）。
         self._worker = _ResidentWorker()
@@ -857,6 +866,16 @@ class TrtBackend:
                     self.codec_plan_path = Path(codec_plan)
             except Exception as exc:  # noqa: BLE001 - the PyTorch codec still works
                 print(f"[trt] codec plan unusable, using the PyTorch codec: {exc}",
+                      file=sys.stderr, flush=True)
+        decoder_variant = os.environ.get("IRODORI_CODEC_DECODER", "full")
+        if self.codec is None and decoder_variant and decoder_variant != "full":
+            import codec_decoder
+            try:
+                if codec_decoder.install_torch_decoder(self.runtime, decoder_variant):
+                    print(f"[trt] codec fallback: PyTorch distilled decoder ({decoder_variant})",
+                          file=sys.stderr, flush=True)
+            except Exception as exc:  # noqa: BLE001 - keep the full PyTorch codec
+                print(f"[trt] distilled codec fallback ({decoder_variant}) unavailable, using full codec: {exc}",
                       file=sys.stderr, flush=True)
         # Windowed decoding for streaming playback; a pass-through until a sink is set.
         self.stream_decoder = StreamingDecode.install(self.runtime)
