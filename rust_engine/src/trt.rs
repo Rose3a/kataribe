@@ -232,7 +232,7 @@ pub struct ProfileShape {
 
 /// Build a serialized plan from an ONNX file (the parser DLL sits next to nvinfer).
 /// `profile(name, dims_from_onnx)` returns the (min, opt, max) for each dynamic input.
-pub fn build_plan(onnx: &Path, out: &Path, strongly_typed: bool, tf32: bool, workspace: i64,
+pub fn build_plan(onnx: &Path, out: &Path, strongly_typed: bool, tf32: bool, opt_level: i32, workspace: i64,
                   profile: &dyn Fn(&str, &[i64]) -> Option<ProfileShape>) -> Result<()> {
     let parser = crate::nvinfer_dll().with_file_name("nvonnxparser_11.dll");
     let pw = parser.as_os_str().encode_wide_nul();
@@ -254,5 +254,5 @@ pub fn build_plan(onnx: &Path, out: &Path, strongly_typed: bool, tf32: bool, wor
         check(unsafe { trt_build_profile(h, c.as_ptr(), shape.min.as_ptr(), shape.opt.as_ptr(), shape.max.as_ptr(), shape.min.len() as c_int) })?;
     }
     let ow = out.as_os_str().encode_wide_nul();
-    check(unsafe { trt_build_finish(h, workspace, 3, tf32 as c_int, ow.as_ptr()) })
+    check(unsafe { trt_build_finish(h, workspace, opt_level, tf32 as c_int, ow.as_ptr()) })
 }

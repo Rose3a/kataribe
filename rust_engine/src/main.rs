@@ -111,23 +111,129 @@ pub fn rust_dir() -> PathBuf {
     kataribe_home().join(r".local\rust-engine")
 }
 
-/// The codec decoder plan, first existing of: KATARIBE_CODEC_PLAN, `<plans>\codec_decoder.plan`,
-/// `<box>\.local\rust-engine\plans\codec_decoder.plan`, the Python engine's cache (`.cache\trt-codec\*\codec_fp16.plan`,
-/// a fallback only). When none exists the first candidate is returned (the server then builds it from the ONNX).
-pub fn codec_search(plans: Option<&std::path::Path>) -> PathBuf {
+/// Default 48 kHz DACVAE decoder variant (matches Python wrapper/codec_decoder.py).
+pub const DEFAULT_CODEC_DECODER: &str = "w768-48k";
+pub const CODEC_DECODER_CHOICES: [&str; 3] = ["w768-48k", "w384-48k", "full"];
+
+/// Validate and normalize a codec decoder variant name ("w768-48k", "w384-48k", "full", or "orig" -> "full").
+pub fn normalize_codec_decoder(raw: Option<&str>) -> Result<&'static str> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_CODEC_DECODER);
+    };
+    match s.to_lowercase().as_str() {
+        "w768-48k" => Ok("w768-48k"),
+        "w384-48k" => Ok("w384-48k"),
+        "full" | "orig" => Ok("full"),
+        _ => anyhow::bail!(
+            "codec_decoder は {} のいずれかを指定してください（受け取った値: {:?}）",
+            CODEC_DECODER_CHOICES.join(", "),
+            s
+        ),
+    }
+}
+
+/// Active codec decoder variant from environment (KATARIBE_CODEC_DECODER / IRODORI_CODEC_DECODER), else default.
+pub fn codec_decoder_env() -> String {
+    for key in ["KATARIBE_CODEC_DECODER", "IRODORI_CODEC_DECODER"] {
+        if let Ok(v) = std::env::var(key) {
+            if let Ok(norm) = normalize_codec_decoder(Some(&v)) {
+                return norm.to_string();
+            }
+        }
+    }
+    DEFAULT_CODEC_DECODER.to_string()
+}
+
+/// Plan/ONNX filename stem for a normalized codec decoder variant.
+pub fn codec_plan_stem(variant: &str) -> &'static str {
+    match variant {
+        "w768-48k" => "codec_decoder_w768_48k",
+        "w384-48k" => "codec_decoder_w384_48k",
+        _ => "codec_decoder",
+    }
+}
+
+/// Inspect `<cache>/trt-codec/*/ready.json` and return the best cached `codec_fp16.plan` for `variant`.
+/// For distilled variants like `w768-48k`, prefers `precision == "fp16_2d_o5"` over 1D FP32 Snake, then newest mtime.
+fn search_python_trt_codec_cache(cache_dir: &std::path::Path, variant: &str) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(cache_dir).ok()?;
+    let mut best: Option<(u8, std::time::SystemTime, PathBuf)> = None;
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        let plan = dir.join("codec_fp16.plan");
+        if !plan.is_file() {
+            continue;
+        }
+        let ready = dir.join("ready.json");
+        let Ok(raw) = std::fs::read_to_string(&ready) else { continue };
+        let Ok(meta) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        let id = meta.get("identity").unwrap_or(&meta);
+        let entry_variant = id.get("variant").and_then(|v| v.as_str()).unwrap_or("full");
+        let entry_variant = if entry_variant.is_empty() { "full" } else { entry_variant };
+        if entry_variant != variant {
+            continue;
+        }
+        let precision = id.get("precision").and_then(|v| v.as_str()).unwrap_or("");
+        let rank: u8 = if precision == "fp16_2d_o5" { 2 } else { 1 };
+        let mtime = std::fs::metadata(&plan).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        let better = match &best {
+            None => true,
+            Some((r, t, _)) => (rank, mtime) > (*r, *t),
+        };
+        if better {
+            best = Some((rank, mtime, plan));
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
+/// The codec decoder plan for `variant` ("w768-48k" | "w384-48k" | "full"):
+/// 1. KATARIBE_CODEC_PLAN (explicit override)
+/// 2. `<plans>/<stem>.plan`, `<box>\.local\rust-engine\plans\<stem>.plan`
+/// 3. Python engine cache (`.cache\trt-codec\*\codec_fp16.plan`) matching `variant` (preferring `fp16_2d_o5`)
+/// 4. If `variant != "full"` has no local plan/ONNX/cache, falls back to existing full `codec_decoder.plan` / cache.
+pub fn codec_search_variant(plans: Option<&std::path::Path>, variant: &str) -> PathBuf {
     if let Some(p) = std::env::var_os("KATARIBE_CODEC_PLAN") {
         return PathBuf::from(p);
     }
+    let variant = normalize_codec_decoder(Some(variant)).unwrap_or(DEFAULT_CODEC_DECODER);
+    let stem = codec_plan_stem(variant);
     let mut c: Vec<PathBuf> = Vec::new();
     if let Some(p) = plans {
-        c.push(p.join("codec_decoder.plan"));
+        c.push(p.join(format!("{stem}.plan")));
     }
-    c.push(rust_dir().join("plans").join("codec_decoder.plan"));
+    c.push(rust_dir().join("plans").join(format!("{stem}.plan")));
     if let Some(found) = c.iter().find(|p| p.exists()) {
         return found.clone();
     }
     let cache = std::env::var_os("KATARIBE_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| kataribe_home().join(".cache")).join("trt-codec");
-    if let Ok(rd) = std::fs::read_dir(cache) {
+    if let Some(found) = search_python_trt_codec_cache(&cache, variant) {
+        return found;
+    }
+    // If ONNX for this variant exists locally, return its target plan path so ensure_codec_variant builds it.
+    let onnx_name = format!("{stem}.onnx");
+    let has_onnx = plans.map(|p| p.join(&onnx_name).exists()).unwrap_or(false)
+        || rust_dir().join("plans").join(&onnx_name).exists();
+    if has_onnx {
+        return c.swap_remove(0);
+    }
+    // Otherwise fall back to full codec if available (keeps older installs working out of the box).
+    if variant != "full" {
+        if let Some(p) = plans {
+            let full = p.join("codec_decoder.plan");
+            if full.exists() {
+                return full;
+            }
+        }
+        let full = rust_dir().join("plans").join("codec_decoder.plan");
+        if full.exists() {
+            return full;
+        }
+        if let Some(found) = search_python_trt_codec_cache(&cache, "full") {
+            return found;
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&cache) {
         let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("codec_fp16.plan")).filter(|p| p.exists()).collect();
         dirs.sort();
         if let Some(p) = dirs.pop() {
@@ -135,6 +241,11 @@ pub fn codec_search(plans: Option<&std::path::Path>) -> PathBuf {
         }
     }
     c.swap_remove(0)
+}
+
+/// The codec decoder plan for the active environment variant.
+pub fn codec_search(plans: Option<&std::path::Path>) -> PathBuf {
+    codec_search_variant(plans, &codec_decoder_env())
 }
 
 fn default_codec() -> PathBuf {
@@ -194,7 +305,7 @@ fn codec_for(models: &std::path::Path) -> PathBuf {
     match std::env::var_os("KATARIBE_CODEC_PLAN") {
         Some(p) => PathBuf::from(p),
         None if backend::current().is_ort() => models.join("codec_decoder.onnx"),
-        None => default_codec(),
+        None => codec_search(Some(models)),
     }
 }
 
@@ -472,4 +583,47 @@ fn main() -> Result<()> {
         _ => eprintln!("usage: kataribe-rs probe <plan>... | replay <capture_dir> [repeat] | synth <capture_dir> <plans_dir> [repeat] [--own-noise]"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod codec_decoder_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_and_stem_match_python() {
+        assert_eq!(normalize_codec_decoder(None).unwrap(), "w768-48k");
+        assert_eq!(normalize_codec_decoder(Some("")).unwrap(), "w768-48k");
+        assert_eq!(normalize_codec_decoder(Some("W768-48K")).unwrap(), "w768-48k");
+        assert_eq!(normalize_codec_decoder(Some("w384-48k")).unwrap(), "w384-48k");
+        assert_eq!(normalize_codec_decoder(Some("orig")).unwrap(), "full");
+        assert_eq!(normalize_codec_decoder(Some("full")).unwrap(), "full");
+        assert!(normalize_codec_decoder(Some("unknown")).is_err());
+
+        assert_eq!(codec_plan_stem("w768-48k"), "codec_decoder_w768_48k");
+        assert_eq!(codec_plan_stem("w384-48k"), "codec_decoder_w384_48k");
+        assert_eq!(codec_plan_stem("full"), "codec_decoder");
+    }
+
+    #[test]
+    fn python_cache_search_prefers_2d_fp16_o5() {
+        let root = std::env::temp_dir().join(format!("kataribe_codec_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let d_1d = root.join("aaaa");
+        let d_2d = root.join("bbbb");
+        let d_full = root.join("cccc");
+        std::fs::create_dir_all(&d_1d).unwrap();
+        std::fs::create_dir_all(&d_2d).unwrap();
+        std::fs::create_dir_all(&d_full).unwrap();
+        std::fs::write(d_1d.join("codec_fp16.plan"), b"1d").unwrap();
+        std::fs::write(d_1d.join("ready.json"), r#"{"identity":{"variant":"w768-48k","precision":"fp16_snake_fp32"}}"#).unwrap();
+        std::fs::write(d_2d.join("codec_fp16.plan"), b"2d").unwrap();
+        std::fs::write(d_2d.join("ready.json"), r#"{"identity":{"variant":"w768-48k","precision":"fp16_2d_o5"}}"#).unwrap();
+        std::fs::write(d_full.join("codec_fp16.plan"), b"full").unwrap();
+        std::fs::write(d_full.join("ready.json"), r#"{"identity":{"precision":"fp16"}}"#).unwrap();
+
+        assert_eq!(search_python_trt_codec_cache(&root, "w768-48k"), Some(d_2d.join("codec_fp16.plan")));
+        assert_eq!(search_python_trt_codec_cache(&root, "full"), Some(d_full.join("codec_fp16.plan")));
+        assert_eq!(search_python_trt_codec_cache(&root, "w384-48k"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

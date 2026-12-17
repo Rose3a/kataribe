@@ -71,8 +71,8 @@ pub struct App {
     current: RwLock<String>,
     roots: storage::StorageRoots,
     storage: storage::Storage,
-    /// the codec plan every model shares
-    codec: PathBuf,
+    /// the codec plan every model shares (switchable via settings.codec_decoder)
+    codec: RwLock<PathBuf>,
     /// recent results of this engine that a voice can be saved from (voice_design.TakeStore), newest last
     takes: Mutex<Vec<(String, voices::Take)>>,
 }
@@ -88,7 +88,8 @@ fn editor_backend() -> &'static str {
 
 fn default_settings() -> Value {
     json!({
-        "backend": "trt", "model": "rose3/Irodori-TTS-v4.1-Small-Blockwise/w8a8", "seed": 4763674,
+        "backend": "trt", "model": "rose3/Irodori-TTS-v4.1-Small-Blockwise/w8a8",
+        "codec_decoder": crate::DEFAULT_CODEC_DECODER, "seed": 4763674,
         "sway_coeff": -1.0, "token_split_threshold": "-13", "token_split_bunsetsu": true,
         "stream_playback": true, "blockwise": true, "blockwise_lookahead": false, "default_steps": 16,
         "audio_cache_mb": 25, "low_vram": false, "acting_tags": true,
@@ -379,6 +380,25 @@ fn to_pcm16(piece: &[f32]) -> Vec<u8> {
     }
 }
 
+/// Resolve the codec decoder plan/ONNX path for `variant`, building the TRT plan from ONNX once if needed.
+fn resolve_codec_path(plans: &std::path::Path, fallback: &std::path::Path, variant: &str) -> Result<PathBuf> {
+    if crate::backend::current().is_ort() {
+        let stem = crate::codec_plan_stem(variant);
+        let candidate = plans.join(format!("{stem}.{}", crate::backend::current().ext()));
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+        let generic = plans.join(format!("codec_decoder.{}", crate::backend::current().ext()));
+        if generic.exists() {
+            return Ok(generic);
+        }
+        return Ok(fallback.to_path_buf());
+    }
+    let candidate = crate::codec_search_variant(Some(plans), variant);
+    let chosen = if candidate.exists() { candidate } else if fallback.exists() { fallback.to_path_buf() } else { candidate };
+    crate::build::ensure_codec_variant(plans, &chosen, variant)
+}
+
 impl App {
     pub fn new(cfg: ServerConfig) -> Result<Arc<Self>> {
         let front = Frontend::load(&FrontendConfig {
@@ -442,13 +462,11 @@ impl App {
             settings["model"] = json!(registry.entries[current].sources.first().cloned().unwrap_or_else(|| registry.entries[current].id.clone()));
         }
         let current = registry.entries[current].id.clone();
-        let codec = if cfg.plans.join(format!("codec_decoder.{}", crate::backend::current().ext())).exists() {
-            cfg.plans.join(format!("codec_decoder.{}", crate::backend::current().ext()))
-        } else {
-            cfg.codec.clone()
-        };
-        // no codec plan yet (a fresh install without the Python engine's cache): build it from its ONNX once
-        let codec = if crate::backend::current().is_ort() { codec } else { crate::build::ensure_codec(&cfg.plans, &codec)? };
+        let codec_variant = crate::normalize_codec_decoder(
+            settings.get("codec_decoder").and_then(|v| v.as_str()),
+        ).unwrap_or(crate::DEFAULT_CODEC_DECODER);
+        settings["codec_decoder"] = json!(codec_variant);
+        let codec = resolve_codec_path(&cfg.plans, &cfg.codec, codec_variant)?;
         Ok(Arc::new(App {
             cfg,
             token: random_token(),
@@ -463,7 +481,7 @@ impl App {
             current: RwLock::new(current),
             roots,
             storage: storage::Storage::default(),
-            codec,
+            codec: RwLock::new(codec),
             takes: Mutex::new(Vec::new()),
         }))
     }
@@ -523,7 +541,8 @@ impl App {
         }
         if st.pipeline.is_none() {
             let t = Instant::now();
-            let mut p = Pipeline::load_with(&m.dir, &self.cfg.plans, &m.dit, &self.codec)
+            let codec_path = self.codec.read().unwrap().clone();
+            let mut p = Pipeline::load_with(&m.dir, &self.cfg.plans, &m.dit, &codec_path)
                 .with_context(|| format!("モデル {} の plan を読み込めませんでした", m.label))?;
             st.model = m.id.clone();
             if self.setting_bool("low_vram") {
@@ -1496,7 +1515,8 @@ impl App {
         let busy = matches!(self.engine.try_lock(), Err(std::sync::TryLockError::WouldBlock));
         let source = self.settings.lock().unwrap().get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let model = self.current_model();
-        let usage = storage::Usage { selected_model: &source, current: Some(&model), active_plans: vec![&model.dit, &self.codec], busy };
+        let codec_path = self.codec.read().unwrap().clone();
+        let usage = storage::Usage { selected_model: &source, current: Some(&model), active_plans: vec![&model.dit, &codec_path], busy };
         let reg = self.registry.read().unwrap();
         self.storage.scan(&self.roots, &reg.entries, &usage)
     }
@@ -1554,6 +1574,9 @@ impl App {
         let obj = value.as_object().ok_or_else(|| anyhow!("設定はオブジェクトで指定してください"))?;
         let mut next = self.settings.lock().unwrap().clone();
         let before_low = next.get("low_vram").and_then(|v| v.as_bool()).unwrap_or(false);
+        let before_codec = crate::normalize_codec_decoder(
+            next.get("codec_decoder").and_then(|v| v.as_str()),
+        ).unwrap_or(crate::DEFAULT_CODEC_DECODER).to_string();
         let mut chosen: Option<String> = None;
         for (k, v) in obj {
             if ["caption", "cfg", "steps", "t_schedule_mode", "seconds", "token_split_scope"].contains(&k.as_str()) {
@@ -1561,6 +1584,11 @@ impl App {
             }
             if k == "backend" && v.as_str() != Some(editor_backend()) {
                 bail!("Rust 版のエンジンは起動時に選んだエンジン（{}）だけに対応しています", editor_backend());
+            }
+            if k == "codec_decoder" {
+                let norm = crate::normalize_codec_decoder(v.as_str())?;
+                next[k.as_str()] = json!(norm);
+                continue;
             }
             if k == "model" {
                 let source = v.as_str().map(str::trim).filter(|t| !t.is_empty())
@@ -1589,6 +1617,15 @@ impl App {
             next[k.as_str()] = v.clone();
         }
         let low = next.get("low_vram").and_then(|v| v.as_bool()).unwrap_or(false);
+        let after_codec = crate::normalize_codec_decoder(
+            next.get("codec_decoder").and_then(|v| v.as_str()),
+        ).unwrap_or(crate::DEFAULT_CODEC_DECODER).to_string();
+        let changed_codec = after_codec != before_codec;
+        let new_codec_path = if changed_codec {
+            Some(resolve_codec_path(&self.cfg.plans, &self.cfg.codec, &after_codec)?)
+        } else {
+            None
+        };
         let changed_model = chosen.as_ref().map(|i| *i != *self.current.read().unwrap()).unwrap_or(false);
         // a running synthesis holds the engine: wait for it, then drop the plans of the old model / decode windows
         let mut st = self.engine.lock().unwrap_or_else(|e| {
@@ -1602,6 +1639,12 @@ impl App {
         std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
         std::fs::rename(&tmp, &self.settings_path)?;
         *self.settings.lock().unwrap() = next;
+        if let Some(path) = new_codec_path {
+            *self.codec.write().unwrap() = path;
+            st.pipeline = None;
+            st.released = true;
+            self.log(format!("codec_decoder: {after_codec}"));
+        }
         if let (true, Some(i)) = (changed_model, chosen) {
             *self.current.write().unwrap() = i;
             st.pipeline = None;

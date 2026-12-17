@@ -32,28 +32,30 @@ fn dit_profile(n: &str, d: &[i64]) -> Option<ProfileShape> {
     }
 }
 
-/// (file stem, strongly typed, TF32 allowed, profile)
-fn spec(stem: &str) -> Option<(bool, bool, fn(&str, &[i64]) -> Option<ProfileShape>)> {
+/// (strongly typed, TF32 allowed, TRT builder optimization level, profile)
+fn spec(stem: &str) -> Option<(bool, bool, i32, fn(&str, &[i64]) -> Option<ProfileShape>)> {
     Some(match stem {
-        "text" | "dur" | "caption" => (true, true, |_, _| None),
+        "text" | "dur" | "caption" => (true, true, 3, |_, _| None),
         // text encoder for any length 8..256 (ids/mask (1, L)); output (1, L, 512)
-        "text_dyn" => (true, true, |n, _| p(n, &[1, 8], &[1, 32], &[1, 256])),
-        "kv" => (true, true, |n, _| match n {
+        "text_dyn" => (true, true, 3, |n, _| p(n, &[1, 8], &[1, 32], &[1, 256])),
+        "kv" => (true, true, 3, |n, _| match n {
             "text_state" => p(n, &[1, 1, 512], &[3, 48, 512], &[3, 256, 512]),
             "speaker_state" => p(n, &[1, 1, 768], &[3, 16, 768], &[3, 192, 768]),
             "caption_state" => p(n, &[1, 1, 512], &[3, 1, 512], &[3, 512, 512]),
             _ => None,
         }),
-        "adaln" => (true, true, |n, _| p(n, &[1], &[16], &[64])),
-        "prefix" | "speaker" => (true, true, |n, d| match n {
+        "adaln" => (true, true, 3, |n, _| p(n, &[1], &[16], &[64])),
+        "prefix" | "speaker" => (true, true, 3, |n, d| match n {
             "latent" => p(n, &[1, 4, 32], &[1, 200, 32], &[1, 2048, 32]),
             "enc_rope" | "prefix_rope" => p(n, &[1, d[1], d[2]], &[50, d[1], d[2]], &[512, d[1], d[2]]),
             _ => None,
         }),
-        "watermark" => (true, true, |n, d| p(n, &[1, 1, d[2], 1], &[1, 1, d[2], 220], &[1, 1, d[2], 700])),
-        "codec_encoder" => (false, false, |n, _| p(n, &[1, 1, 1920], &[1, 1, 1920 * 250], &[1, 1, 1920 * 780])),
-        "codec_decoder" => (true, true, |n, _| p(n, &[1, 1, 32], &[1, 200, 32], &[1, 750, 32])),
-        "dit" | "dit_fp8" => (true, true, dit_profile),
+        "watermark" => (true, true, 3, |n, d| p(n, &[1, 1, d[2], 1], &[1, 1, d[2], 220], &[1, 1, d[2], 700])),
+        "codec_encoder" => (false, false, 3, |n, _| p(n, &[1, 1, 1920], &[1, 1, 1920 * 250], &[1, 1, 1920 * 780])),
+        // Distilled 2D FP16 codec (w768-48k): level 5 fuses Snake into a single kernel (~2.5x faster).
+        "codec_decoder_w768_48k" => (true, true, 5, |n, _| p(n, &[1, 1, 32], &[1, 200, 32], &[1, 750, 32])),
+        "codec_decoder_w384_48k" | "codec_decoder" => (true, true, 3, |n, _| p(n, &[1, 1, 32], &[1, 200, 32], &[1, 750, 32])),
+        "dit" | "dit_fp8" => (true, true, 3, dit_profile),
         _ => return None,
     })
 }
@@ -83,7 +85,7 @@ pub fn run(onnx_dir: &Path, out_dir: &Path, only: Option<&str>) -> Result<()> {
         if only.map(|o| !o.split(',').any(|s| s == stem)).unwrap_or(false) {
             continue;
         }
-        let Some((strong, tf32, profile)) = spec(&stem) else {
+        let Some((strong, tf32, opt_level, profile)) = spec(&stem) else {
             println!("skip {stem}: no build spec");
             continue;
         };
@@ -92,32 +94,60 @@ pub fn run(onnx_dir: &Path, out_dir: &Path, only: Option<&str>) -> Result<()> {
         let out = out_dir.join(format!("{stem}.plan"));
         let t = Instant::now();
         let workspace = if stem == "dit" || stem == "dit_fp8" { 4i64 << 30 } else { 2i64 << 30 };
-        build_plan(&src, &out, strong, tf32, workspace, &profile)?;
-        let tag = if use_fp8_for_dit { format!("{stem} (FP8, SM {major}.{minor})") } else { stem };
+        build_plan(&src, &out, strong, tf32, opt_level, workspace, &profile)?;
+        let tag = if use_fp8_for_dit {
+            format!("{stem} (FP8, SM {major}.{minor})")
+        } else if opt_level != 3 {
+            format!("{stem} (opt={opt_level})")
+        } else {
+            stem
+        };
         println!("{tag}: {:.1}s, {:.0} MB", t.elapsed().as_secs_f64(), std::fs::metadata(&out)?.len() as f64 / 1048576.0);
     }
     Ok(())
 }
 
-/// The codec decoder plan for the server: `codec` when it exists, else built once from `codec_decoder.onnx`
-/// (next to the plans, or in the engine's own plans folder) into `<plans>/codec_decoder.plan`.
+/// The codec decoder plan for the server: `codec` when it exists, else built once from `<stem>.onnx`
+/// (next to the plans, or in the engine's own plans folder) into `<plans>/<stem>.plan`.
 /// Without either, say what is missing instead of failing later with a file error.
-pub fn ensure_codec(plans: &Path, codec: &Path) -> Result<std::path::PathBuf> {
+pub fn ensure_codec_variant(plans: &Path, codec: &Path, variant: &str) -> Result<std::path::PathBuf> {
     if codec.exists() {
         return Ok(codec.to_path_buf());
     }
+    let stem = crate::codec_plan_stem(variant);
+    let onnx_name = format!("{stem}.onnx");
     let onnx_dir = [plans.to_path_buf(), crate::rust_dir().join("plans")].into_iter()
-        .find(|d| d.join("codec_decoder.onnx").exists());
-    let Some(onnx_dir) = onnx_dir else {
-        anyhow::bail!("音声デコーダの plan（codec_decoder.plan）がありません。{} に codec_decoder.plan を置くか、作る材料の codec_decoder.onnx を置いてください（起動時に plan を作ります）。Python 版の .cache/trt-codec 内の codec_fp16.plan があればそれも使えます", plans.display());
-    };
-    eprintln!("[rust-engine] codec_decoder.plan がないため、codec_decoder.onnx から作ります（初回だけ、数十秒〜数分）");
-    let out = plans.join("codec_decoder.plan");
-    run(&onnx_dir, plans, Some("codec_decoder"))?;
-    if !out.exists() {
-        anyhow::bail!("codec_decoder.plan を作れませんでした");
+        .find(|d| d.join(&onnx_name).exists());
+    if let Some(onnx_dir) = onnx_dir {
+        eprintln!("[rust-engine] {stem}.plan がないため、{onnx_name} から作ります（初回だけ、数十秒〜数分）");
+        let out = plans.join(format!("{stem}.plan"));
+        run(&onnx_dir, plans, Some(stem))?;
+        if !out.exists() {
+            anyhow::bail!("{stem}.plan を作れませんでした");
+        }
+        return Ok(out);
     }
-    Ok(out)
+    // Fallback to the generic codec_decoder.onnx when a distilled variant is requested but only full ONNX is present.
+    if stem != "codec_decoder" {
+        let fallback_plan = plans.join("codec_decoder.plan");
+        if fallback_plan.exists() {
+            return Ok(fallback_plan);
+        }
+        let fallback_onnx = [plans.to_path_buf(), crate::rust_dir().join("plans")].into_iter()
+            .find(|d| d.join("codec_decoder.onnx").exists());
+        if let Some(onnx_dir) = fallback_onnx {
+            eprintln!("[rust-engine] {stem}.plan がないため、codec_decoder.onnx から作ります（初回だけ、数十秒〜数分）");
+            run(&onnx_dir, plans, Some("codec_decoder"))?;
+            if fallback_plan.exists() {
+                return Ok(fallback_plan);
+            }
+        }
+    }
+    anyhow::bail!("音声デコーダの plan（{stem}.plan）がありません。{} に {stem}.plan を置くか、作る材料の {onnx_name} を置いてください（起動時に plan を作ります）。Python 版の .cache/trt-codec 内の codec_fp16.plan があればそれも使えます", plans.display());
+}
+
+pub fn ensure_codec(plans: &Path, codec: &Path) -> Result<std::path::PathBuf> {
+    ensure_codec_variant(plans, codec, &crate::codec_decoder_env())
 }
 
 #[cfg(test)]
@@ -137,8 +167,19 @@ mod fp8_build_tests {
 
     #[test]
     fn dit_fp8_spec_is_strongly_typed() {
-        let (strong, tf32, _) = spec("dit_fp8").expect("dit_fp8 build spec");
+        let (strong, tf32, opt_level, _) = spec("dit_fp8").expect("dit_fp8 build spec");
         assert!(strong);
         assert!(tf32);
+        assert_eq!(opt_level, 3);
+    }
+
+    #[test]
+    fn distilled_codec_specs_use_expected_opt_levels() {
+        let (s768, t768, opt768, _) = spec("codec_decoder_w768_48k").expect("w768 spec");
+        assert!(s768 && t768 && opt768 == 5);
+        let (s384, t384, opt384, _) = spec("codec_decoder_w384_48k").expect("w384 spec");
+        assert!(s384 && t384 && opt384 == 3);
+        let (sf, tf, optf, _) = spec("codec_decoder").expect("full spec");
+        assert!(sf && tf && optf == 3);
     }
 }
