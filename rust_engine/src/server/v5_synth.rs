@@ -403,11 +403,17 @@ impl App {
         };
         let prepare_ms = t_request.elapsed().as_secs_f64() * 1e3 - audio_in_ms;
         let t_synth = Instant::now();
+        let sampler = crate::gpu::VramSampler::start();
+        let mut pools = None;
         let out = self.with_v5(|p| {
             let mut req = req;
             req.max_seconds = (p.info.max_clip_frames * p.info.hop) as f64 / p.info.sample_rate as f64;
-            p.synthesize(&req)
-        })?;
+            let r = p.synthesize(&req);
+            pools = Some(p.bufs.bytes() + p.scratch.bytes());
+            r
+        });
+        let peak = sampler.finish();
+        let out = out?;
         let synth_wall_ms = t_synth.elapsed().as_secs_f64() * 1e3;
         self.log(format!("synth done (v5): frames={} audio={:.2}s total={:.0}ms calls={} retried={} continuation={} speaker={} steps={steps}",
                          out.target_frames, out.audio.len() as f64 / 48000.0, out.times.total, out.times.dit_calls, out.retried,
@@ -427,6 +433,17 @@ impl App {
                          tm.text, tm.caption, tm.speaker, tm.dur, tm.kv, tm.sample, tm.decode, tm.watermark, tm.total,
                          (synth_wall_ms - tm.total).max(0.0), t_wav.elapsed().as_secs_f64() * 1e3,
                          t_request.elapsed().as_secs_f64() * 1e3));
+        let sample = if pdd.is_some() { "sample_pdd" } else if meanflow { "sample_meanflow" } else { "sample_rf" };
+        let wav_ms = t_wav.elapsed().as_secs_f64() * 1e3;
+        self.record_timing(TimingLine {
+            query, speaker: &speaker_name, steps, continuation,
+            total_ms: t_request.elapsed().as_secs_f64() * 1e3, audio_sec: out.audio.len() as f64 / 48000.0,
+            phases: vec![("prepare", prepare_ms), ("audio_in", audio_in_ms), ("text_encode", tm.text), ("caption", tm.caption),
+                         ("speaker", tm.speaker), ("predict_duration", tm.dur), ("context_kv", tm.kv), (sample, tm.sample),
+                         ("decode_latent", tm.decode), ("watermark", tm.watermark), ("load_wait", (synth_wall_ms - tm.total).max(0.0)),
+                         ("wav", wav_ms)],
+            pools, peak: Some(peak),
+        });
         Ok((wav, out.audio))
     }
 }

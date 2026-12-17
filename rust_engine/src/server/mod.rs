@@ -81,6 +81,8 @@ pub struct App {
     takes: Mutex<Vec<(String, voices::Take)>>,
     /// the v5 model's tokenizer: (model folder, split dictionary mtime, tokenizer)
     v5_tok: Mutex<Option<(PathBuf, Option<std::time::SystemTime>, Arc<kataribe_frontend::v5::V5Tokenizer>)>>,
+    /// the inspect dialog's speed view: (last id, the newest lines first), as editor_engine keeps them
+    timings: Mutex<(u64, std::collections::VecDeque<Value>)>,
 }
 
 /// The editor's name of the backend this process runs (trt / cpu / radeon for DirectML).
@@ -494,6 +496,7 @@ impl App {
             codec: RwLock::new(codec),
             takes: Mutex::new(Vec::new()),
             v5_tok: Mutex::new(None),
+            timings: Mutex::new((0, std::collections::VecDeque::new())),
         }))
     }
 
@@ -535,6 +538,43 @@ impl App {
             }
         }
         Value::Array(out)
+    }
+
+    /// editor_engine._report_synthesis: the newest 12 lines for the inspect dialog's speed view.
+    fn record_timing(&self, line: TimingLine) {
+        let (backend, model, codec) = {
+            let s = self.settings.lock().unwrap();
+            (s.get("backend").and_then(|v| v.as_str()).unwrap_or("trt").to_string(),
+             s.get("model").cloned().unwrap_or(Value::Null), s.get("codec_decoder").cloned().unwrap_or(Value::Null))
+        };
+        let text = ["irodori_text", "kana"].iter()
+            .find_map(|k| line.query.get(*k).and_then(|v| v.as_str()).filter(|s| !s.is_empty())).unwrap_or("").to_string();
+        let phases: Vec<(&str, f64)> = line.phases.into_iter().filter(|(_, v)| *v >= 0.05).collect();
+        let audio = (line.audio_sec > 0.0).then_some(line.audio_sec);
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let mut t = self.timings.lock().unwrap();
+        t.0 += 1;
+        let item = json!({
+            "id": t.0, "timestamp": timestamp, "text": text,
+            "speaker": if line.speaker.is_empty() { NO_SPEAKER } else { line.speaker },
+            "backend": format!("rust-{backend}"), "model": model, "codecDecoder": codec, "steps": line.steps,
+            "continuation": line.continuation, "totalMs": (line.total_ms * 10.0).round() / 10.0,
+            "audioSec": audio.map(|a| (a * 1000.0).round() / 1000.0),
+            "rtf": audio.map(|a| (line.total_ms / 1e3 / a * 1e4).round() / 1e4),
+            "groups": group_phase_ms(&phases, line.total_ms),
+            "rawPhases": phases.iter().map(|(n, v)| json!({"name": n, "ms": (v * 10.0).round() / 10.0})).collect::<Vec<_>>(),
+            "vram": vram_snapshot(line.pools, line.peak),
+        });
+        t.1.push_front(item);
+        t.1.truncate(12);
+    }
+
+    /// editor_engine.timings: the speed view's history and the current VRAM.
+    fn timings(&self) -> Value {
+        let items: Vec<Value> = self.timings.lock().unwrap().1.iter().cloned().collect();
+        let s = self.settings.lock().unwrap();
+        json!({"items": items, "backend": s.get("backend").and_then(|v| v.as_str()).map(|b| format!("rust-{b}")),
+               "model": s.get("model"), "codecDecoder": s.get("codec_decoder"), "vram": vram_snapshot(None, None)})
     }
 
     fn log(&self, msg: impl Into<String>) {
@@ -927,7 +967,8 @@ impl App {
         }
         let t_synth = Instant::now();
         let lookahead = req.lookahead_line.is_some();
-        let sampler = crate::debug_on().then(crate::gpu::VramSampler::start);
+        // the peak for every line: the speed view shows it, not only debug mode
+        let sampler = Some(crate::gpu::VramSampler::start());
         let mut pools = None;
         let out = self.with_pipeline(|p| {
             let r = match sink {
@@ -958,6 +999,16 @@ impl App {
                          tm.text, tm.dur, tm.kv, tm.adaln, tm.sample, tm.plan, tm.trim, tm.decode, tm.watermark, tm.total,
                          (synth_wall_ms - tm.total).max(0.0), t_wav.elapsed().as_secs_f64() * 1e3, tm.passes,
                          t_request.elapsed().as_secs_f64() * 1e3));
+        let wav_ms = t_wav.elapsed().as_secs_f64() * 1e3;
+        self.record_timing(TimingLine {
+            query, speaker: &speaker_name, steps, continuation: prefix_frames.is_some(),
+            total_ms: t_request.elapsed().as_secs_f64() * 1e3, audio_sec: out.audio.len() as f64 / 48000.0,
+            phases: vec![("prepare", prepare_ms), ("audio_in", audio_in_ms), ("text_encode", tm.text), ("predict_duration", tm.dur),
+                         ("context_kv", tm.kv), ("adaln", tm.adaln), ("sample_rf", tm.sample), ("trim", tm.trim),
+                         ("decode_latent", tm.decode), ("watermark", tm.watermark), ("load_wait", (synth_wall_ms - tm.total).max(0.0)),
+                         ("wav", wav_ms)],
+            pools: pools.map(|(a, b)| a + b), peak,
+        });
         if crate::debug_on() {
             let (backend, model, default_steps) = {
                 let s = self.settings.lock().unwrap();
@@ -1009,6 +1060,65 @@ fn py_repr(v: Option<&Value>) -> String {
     }
 }
 
+/// One generated line for the inspect dialog's speed view (editor_engine._report_synthesis).
+struct TimingLine<'a> {
+    query: &'a Value,
+    speaker: &'a str,
+    steps: usize,
+    continuation: bool,
+    total_ms: f64,
+    audio_sec: f64,
+    /// (stage, ms) as measured; stages under 0.05 ms are left out
+    phases: Vec<(&'static str, f64)>,
+    /// bytes of this engine's own buffers
+    pools: Option<usize>,
+    /// the highest whole-GPU use while the line was generated (bytes)
+    peak: Option<usize>,
+}
+
+/// editor_engine._group_phase_ms: 前処理 / 言語予測 / 生成 / デコード. What the stages leave of the total
+/// (the request around them) goes to 前処理 as "overhead".
+fn group_phase_ms(phases: &[(&str, f64)], total_ms: f64) -> Value {
+    const GROUPS: [(&str, &str); 4] = [("preprocess", "前処理"), ("duration", "言語予測"), ("generate", "生成"), ("decode", "デコード")];
+    let round = |v: f64| (v * 10.0).round() / 10.0;
+    let mut ms = [0.0f64; 4];
+    let mut details: [Vec<Value>; 4] = Default::default();
+    for &(name, v) in phases {
+        let g = match name {
+            "predict_duration" => 1,
+            "sample_rf" | "sample_pdd" | "sample_meanflow" | "trim" => 2,
+            "decode_latent" | "watermark" | "wav" => 3,
+            _ => 0,
+        };
+        ms[g] += v;
+        details[g].push(json!({"name": name, "ms": round(v)}));
+    }
+    let summed: f64 = ms.iter().sum();
+    if total_ms > summed + 0.5 {
+        ms[0] += total_ms - summed;
+        details[0].push(json!({"name": "overhead", "ms": round(total_ms - summed)}));
+    }
+    Value::Array(GROUPS.iter().enumerate()
+        .map(|(i, (key, label))| json!({"key": key, "label": label, "ms": round(ms[i]), "details": details[i]}))
+        .collect())
+}
+
+/// The whole-GPU use when the engine started (the CUDA context and other apps); what the engine adds counts from it.
+fn vram_base() -> Option<usize> {
+    static BASE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| crate::gpu::vram_info().map(|v| v.0))
+}
+
+/// The speed view's VRAM: usedMb / totalMb the whole GPU, reservedMb what the engine added since it started
+/// (plans, workspaces, TensorRT's own memory), allocMb its own buffers, peakMb the engine's share at the line's peak.
+fn vram_snapshot(pools: Option<usize>, peak: Option<usize>) -> Value {
+    let Some((used, total)) = crate::gpu::vram_info() else { return Value::Null };
+    let base = vram_base().unwrap_or(0);
+    let mb = |b: usize| b / 1048576;
+    json!({"usedMb": mb(used), "totalMb": mb(total), "reservedMb": mb(used.saturating_sub(base)),
+           "peakMb": mb(peak.unwrap_or(used).max(used).saturating_sub(base)), "allocMb": mb(pools.unwrap_or(0))})
+}
+
 /// Debug mode: one VRAM line. used/total/free are the whole GPU (cuMemGetInfo); engine is the growth since the
 /// first reading in this process (plans, workspaces, TensorRT's own memory), buffers/scratch the pools this
 /// engine allocated, peak the highest whole-GPU use while the line was generated.
@@ -1016,9 +1126,8 @@ fn vram_line(event: &str, pools: Option<(usize, usize)>, peak: Option<usize>) {
     if !crate::debug_on() {
         return;
     }
-    static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let Some((used, total)) = crate::gpu::vram_info() else { return };
-    let base = *BASE.get_or_init(|| used);
+    let base = vram_base().unwrap_or(used);
     if event == "startup" {
         return; // only takes the baseline (the CUDA context and other apps), no line
     }
@@ -1805,6 +1914,10 @@ impl App {
                     if !authorized { return Ok(Reply::json(403, &json!({"detail": "invalid local origin/session"}))); }
                     Reply::json(200, &self.status())
                 }
+                (Method::Get, "/irodori/timings") => {
+                    if !authorized { return Ok(Reply::json(403, &json!({"detail": "invalid local origin/session"}))); }
+                    Reply::json(200, &self.timings())
+                }
                 (Method::Get, "/irodori/mix/speakers") | (Method::Get, "/irodori/mix/recipes") => {
                     if !authorized { return Ok(Reply::json(403, &json!({"detail": "invalid local origin/session"}))); }
                     Reply::json(200, &if path.ends_with("/speakers") { self.mix_speakers() } else { self.mix_recipes() })
@@ -2056,6 +2169,7 @@ pub fn run(cfg: ServerConfig) -> Result<()> {
             }
         });
     }
+    vram_base(); // before the plans load: the speed view counts the engine's VRAM from here
     if crate::debug_on() {
         println!("[irodori] debug mode: per-line timings, access log and VRAM are shown (KATARIBE_DEBUG / IRODORI_DEBUG)");
         vram_line("startup", None, None);
