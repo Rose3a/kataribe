@@ -42,6 +42,14 @@ impl Model {
         .ok_or_else(|| anyhow!("model has no input {name}"))
     }
 
+    /// Element type of an input as (bytes, is bf16): TensorRT's binding; ONNX Runtime models take float32 here.
+    pub fn input_elem(&self, name: &str) -> Option<(usize, bool)> {
+        match self {
+            Model::Trt(e) => e.io(name).map(|io| (io.dtype.size(), matches!(io.dtype, crate::trt::DType::Bf16))),
+            Model::Ort(m) => m.input(name).map(|_| (4, false)),
+        }
+    }
+
     /// Largest size of `axis` the model accepts (TensorRT profile max; unlimited for ONNX Runtime).
     pub fn max_dim(&self, name: &str, axis: usize) -> Option<i64> {
         match self {

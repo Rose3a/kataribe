@@ -46,6 +46,10 @@ impl Capture {
         Ok(Host { dtype: t.dtype(), shape: t.shape().to_vec(), data: t.data().to_vec() })
     }
 
+    pub fn names(&self) -> Vec<String> {
+        SafeTensors::deserialize(&self.bytes).map(|st| st.names().into_iter().map(|n| n.to_string()).collect()).unwrap_or_default()
+    }
+
     pub fn has(&self, name: &str) -> bool {
         SafeTensors::deserialize(&self.bytes).map(|st| st.tensor(name).is_ok()).unwrap_or(false)
     }

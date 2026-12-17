@@ -56,6 +56,22 @@ fn spec(stem: &str) -> Option<(bool, bool, i32, fn(&str, &[i64]) -> Option<Profi
         "codec_decoder_w768_48k" => (true, true, 5, |n, _| p(n, &[1, 1, 32], &[1, 200, 32], &[1, 750, 32])),
         "codec_decoder_w384_48k" | "codec_decoder" => (true, true, 3, |n, _| p(n, &[1, 1, 32], &[1, 200, 32], &[1, 750, 32])),
         "dit" | "dit_fp8" => (true, true, 3, dit_profile),
+        // Irodori-TTS v5 (tools/export_v5_model.py): everything around the DiT, whose plan is the Python engine's.
+        "v5_text" => (true, true, 3, |n, _| p(n, &[1, 2], &[1, 64], &[1, 1024])),
+        "v5_caption" => (true, true, 3, |n, _| p(n, &[1, 2], &[1, 32], &[1, 512])),
+        "v5_dur" => (true, true, 3, |n, d| match n {
+            "text_state" => p(n, &[1, 1, d[2]], &[1, 64, d[2]], &[1, 1024, d[2]]),
+            _ => None,
+        }),
+        "v5_kv_text" => (true, true, 3, |n, d| p(n, &[1, 1, d[2]], &[1, 64, d[2]], &[2, 1024, d[2]])),
+        "v5_kv_speaker" => (true, true, 3, |n, d| p(n, &[1, 1, d[2]], &[1, 16, d[2]], &[1, 512, d[2]])),
+        "v5_kv_voice" | "v5_kv_style" => (true, true, 3, |n, d| p(n, &[1, 1, d[2]], &[1, 32, d[2]], &[1, 512, d[2]])),
+        "v5_prefix" | "v5_speaker" => (true, true, 3, |n, d| match n {
+            "patched" => p(n, &[1, 1, d[2]], &[1, 64, d[2]], &[1, 512, d[2]]),
+            "patch_mask" => p(n, &[1, 1], &[1, 64], &[1, 512]),
+            _ => None,
+        }),
+        "v5_adaln" => (true, true, 3, |n, _| p(n, &[1], &[16], &[80])),
         _ => return None,
     })
 }

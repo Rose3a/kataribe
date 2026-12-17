@@ -12,11 +12,15 @@ use std::sync::Arc;
 pub struct Cuda {
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
-    /// kernels/euler.cu: the Euler + CFG step and the bf16 strength scaling (Ptx embedded at build time)
+    /// kernels/euler.cu: the Euler + CFG step, PDD Euler step, KV concat, and bf16 strength scaling
     euler: CudaFunction,
     cfg_zero_scales: CudaFunction,
     euler_zero: CudaFunction,
     scale: CudaFunction,
+    pdd_euler: CudaFunction,
+    concat_kv: CudaFunction,
+    v5_zero: CudaFunction,
+    v5_euler: CudaFunction,
 }
 
 pub struct Gpu {
@@ -34,7 +38,11 @@ impl Gpu {
         let cfg_zero_scales = module.load_function("cfg_zero_scales")?;
         let euler_zero = module.load_function("euler_cfg_zero")?;
         let scale = module.load_function("scale_bf16")?;
-        Ok(Gpu { cuda: Some(Cuda { ctx, stream, euler, cfg_zero_scales, euler_zero, scale }) })
+        let pdd_euler = module.load_function("pdd_euler_step")?;
+        let concat_kv = module.load_function("concat_kv_layers")?;
+        let v5_zero = module.load_function("v5_zero_scales")?;
+        let v5_euler = module.load_function("v5_cfg_euler")?;
+        Ok(Gpu { cuda: Some(Cuda { ctx, stream, euler, cfg_zero_scales, euler_zero, scale, pdd_euler, concat_kv, v5_zero, v5_euler }) })
     }
 
     /// Host memory only (ONNX Runtime backends). No CUDA driver is touched.
@@ -171,6 +179,74 @@ impl Gpu {
         let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut b = c.stream.launch_builder(&c.scale);
         b.arg(&src).arg(&dst).arg(&n).arg(&s);
+        unsafe { b.launch(cfg)? };
+        Ok(())
+    }
+
+    /// PDD multi-head Euler step on GPU (async, no host sync).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pdd_euler_step(&self, x_f32: u64, x_bf16: u64, v_all: u64, n_elems: usize,
+                          num_heads: i32, head_idx: i32, dt: f32, first_step: bool) -> Result<()> {
+        let c = self.cuda();
+        let n_i64 = n_elems as i64;
+        let first_i32: i32 = if first_step { 1 } else { 0 };
+        let cfg = LaunchConfig { grid_dim: ((n_elems as u32).div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = c.stream.launch_builder(&c.pdd_euler);
+        b.arg(&x_f32).arg(&x_bf16).arg(&v_all).arg(&n_i64).arg(&num_heads).arg(&head_idx).arg(&dt).arg(&first_i32);
+        unsafe { b.launch(cfg)? };
+        Ok(())
+    }
+
+    /// v5's independent CFG + Euler step: `v` holds the cond row then one row per guided branch (n bf16 each);
+    /// `coefs[i]` scales branch i, which uses the CFG-Zero* scale when `zero[i]`. `z_scales`: 5 f32 of scratch.
+    pub fn v5_cfg_euler(&self, x: u64, v: u64, n: usize, coefs: &[f32], zero: &[bool], z_scales: u64, dt: f32) -> Result<()> {
+        assert!(coefs.len() <= 5 && coefs.len() == zero.len());
+        let c = self.cuda();
+        let mut kk = [0f32; 5];
+        kk[..coefs.len()].copy_from_slice(coefs);
+        let mask: i32 = zero.iter().enumerate().map(|(i, &z)| (z as i32) << i).sum();
+        let (n64, k) = (n as i64, coefs.len() as i32);
+        if mask != 0 {
+            let red = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut rb = c.stream.launch_builder(&c.v5_zero);
+            rb.arg(&v).arg(&n64).arg(&k).arg(&mask).arg(&z_scales);
+            unsafe { rb.launch(red)? };
+        }
+        let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = c.stream.launch_builder(&c.v5_euler);
+        b.arg(&x).arg(&v).arg(&n64).arg(&k);
+        for coef in &kk {
+            b.arg(coef);
+        }
+        b.arg(&mask).arg(&z_scales).arg(&dt);
+        unsafe { b.launch(cfg)? };
+        Ok(())
+    }
+
+    /// Concatenate up to 5 context K or V tensors (L, 1, len, row_elems) along the token axis, repeated over
+    /// `batch` rows: dst (L, batch, sum len, row_elems), one launch. `parts`: (pointer, len); len 0 is skipped.
+    pub fn concat_kv_layers(&self, dst: u64, parts: &[(u64, usize)], num_layers: usize, batch: usize,
+                            row_elems: usize) -> Result<()> {
+        assert!(parts.len() <= 5, "concat_kv_layers takes at most 5 parts");
+        let mut p = [(0u64, 0i64); 5];
+        for (slot, &(ptr, len)) in p.iter_mut().zip(parts) {
+            *slot = (ptr, len as i64);
+        }
+        let total_len: i64 = p.iter().map(|x| x.1).sum();
+        let total = num_layers as i64 * batch as i64 * total_len * row_elems as i64;
+        if total == 0 {
+            return Ok(());
+        }
+        let c = self.cuda();
+        let nl = num_layers as i32;
+        let (bt, re) = (batch as i64, row_elems as i64);
+        let cfg = LaunchConfig { grid_dim: ((total as u64).div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = c.stream.launch_builder(&c.concat_kv);
+        b.arg(&dst);
+        for (ptr, len) in &p {
+            b.arg(ptr).arg(len);
+        }
+        b.arg(&nl).arg(&bt).arg(&re);
         unsafe { b.launch(cfg)? };
         Ok(())
     }

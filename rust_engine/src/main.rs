@@ -17,6 +17,8 @@ mod speaker_make;
 pub mod synth_cmd;
 mod tensors;
 mod trt;
+mod v5;
+mod v5_check;
 mod watermark;
 #[cfg(feature = "server")]
 mod server;
@@ -344,6 +346,11 @@ fn main() -> Result<()> {
             let dir = PathBuf::from(args.get(2).expect("replay <capture_dir> [repeat]"));
             let repeat = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(1);
             replay::run(&dir, &default_dit(), &default_codec(), repeat)?;
+        }
+        Some("v5-check") => {
+            let dir = PathBuf::from(args.get(2).expect("v5-check <capture_dir> <model_dir> [--replay]"));
+            let model_dir = PathBuf::from(args.get(3).expect("v5 model dir"));
+            v5_check::run(&dir, &model_dir, args.iter().any(|a| a == "--replay"))?;
         }
         Some("synth") => {
             let dir = PathBuf::from(args.get(2).expect("synth <capture_dir> <plans_dir> [repeat] [--chain]"));
