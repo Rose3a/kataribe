@@ -115,8 +115,9 @@ pub fn rust_dir() -> PathBuf {
     kataribe_home().join(r".local\rust-engine")
 }
 
-/// Default 48 kHz DACVAE decoder variant (matches Python wrapper/codec_decoder.py).
-pub const DEFAULT_CODEC_DECODER: &str = "w768-48k";
+/// Default 48 kHz DACVAE decoder variant (matches Python wrapper/codec_decoder.py): the full one, since the
+/// distilled ones lose the top band on high voices.
+pub const DEFAULT_CODEC_DECODER: &str = "full";
 pub const CODEC_DECODER_CHOICES: [&str; 3] = ["w768-48k", "w384-48k", "full"];
 
 /// Validate and normalize a codec decoder variant name ("w768-48k", "w384-48k", "full", or "orig" -> "full").
@@ -608,8 +609,8 @@ mod codec_decoder_tests {
 
     #[test]
     fn normalize_and_stem_match_python() {
-        assert_eq!(normalize_codec_decoder(None).unwrap(), "w768-48k");
-        assert_eq!(normalize_codec_decoder(Some("")).unwrap(), "w768-48k");
+        assert_eq!(normalize_codec_decoder(None).unwrap(), "full");
+        assert_eq!(normalize_codec_decoder(Some("")).unwrap(), "full");
         assert_eq!(normalize_codec_decoder(Some("W768-48K")).unwrap(), "w768-48k");
         assert_eq!(normalize_codec_decoder(Some("w384-48k")).unwrap(), "w384-48k");
         assert_eq!(normalize_codec_decoder(Some("orig")).unwrap(), "full");
