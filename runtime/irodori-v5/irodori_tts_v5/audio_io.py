@@ -66,13 +66,18 @@ def find_flattening_point(
 
     pad = torch.zeros((window_size, latent.shape[1]), device=latent.device, dtype=latent.dtype)
     padded = torch.cat([latent, pad], dim=0)
-    for i in range(padded.shape[0] - window_size):
-        window = padded[i : i + window_size]
-        window_std = window.std(unbiased=False)
-        window_mean = window.mean()
-        if window_std < std_threshold and torch.abs(window_mean - target_value) < mean_threshold:
-            return int(i)
-    return total_frames
+    # All windows at once, as in the v4 runtime. A Python loop here synced with the GPU
+    # once per frame (~57 ms for 17.6 s of audio when the speech fills the canvas).
+    # Statistics accumulate in FP32 and round to the latent dtype, then compare exactly
+    # as the loop did.
+    windows = padded.unfold(0, window_size, 1)[:total_frames].reshape(total_frames, -1).float()
+    window_mean = windows.mean(dim=1)
+    window_std = (windows - window_mean[:, None]).square().mean(dim=1).sqrt()
+    window_mean = window_mean.to(latent.dtype)
+    window_std = window_std.to(latent.dtype)
+    flat = (window_std < std_threshold) & (torch.abs(window_mean - target_value) < mean_threshold)
+    hits = flat.nonzero()
+    return int(hits[0, 0]) if hits.numel() else total_frames
 
 
 def leading_silence_seconds(
