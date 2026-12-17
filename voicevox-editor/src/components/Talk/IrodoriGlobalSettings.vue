@@ -647,11 +647,17 @@ const codecDecoderOptions: {
   note: string;
 }[] = [
   {
-    label: "蒸留 48kHz 768ch（既定・高音質＆高速）",
+    label: "通常版 48kHz フル（既定・1536ch・元 DACVAE）",
+    value: "full",
+    description: "Aratako/Semantic-DACVAE-Japanese-32dim（65.3M / 48kHz）",
+    note: "オリジナルのフルサイズ 48kHz DACVAE ボコーダです。高い声・喘ぎ・吐息まで元の音のまま出ます。デコードは蒸留版の約3倍かかります（1行あたり数十ms）。「設定を適用」で反映されます。",
+  },
+  {
+    label: "蒸留 48kHz 768ch（高速）",
     value: "w768-48k",
     description:
       "dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder（19.1M / 48kHz / MIT）",
-    note: "元ボコーダのチャネル数を1/2にした48kHz蒸留版です。高域（12〜24kHz）と音質をほぼ保ったままデコードを高速化し、VRAMも削減します。「設定を適用」で反映されます。",
+    note: "元ボコーダのチャネル数を1/2にした48kHz蒸留版です。デコードが約3倍速くVRAMも減りますが、高い声・喘ぎなどで高域（16kHz以上）が痩せて聞こえることがあります。「設定を適用」で反映されます。",
   },
   {
     label: "蒸留 48kHz 384ch（最速・省VRAM）",
@@ -659,12 +665,6 @@ const codecDecoderOptions: {
     description:
       "dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder（6.2M / 48kHz / MIT）",
     note: "元ボコーダのチャネル数を1/4にした48kHz超軽量蒸留版です。デコード最速・省VRAMですが、768chより高域がわずかに丸くなります。「設定を適用」で反映されます。",
-  },
-  {
-    label: "通常版 48kHz フル（1536ch・元 DACVAE）",
-    value: "full",
-    description: "Aratako/Semantic-DACVAE-Japanese-32dim（65.3M / 48kHz）",
-    note: "オリジナルのフルサイズ 48kHz DACVAE ボコーダです。最高忠実度が必要な場合や聴き比べに使います。「設定を適用」で反映されます。",
   },
 ];
 const codecDecoder = computed<IrodoriCodecDecoder>({

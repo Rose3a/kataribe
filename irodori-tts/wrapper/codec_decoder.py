@@ -1,9 +1,10 @@
 """Selectable 48 kHz DACVAE vocoder / decoder support (full vs DeNA distilled 768 / 384).
 
 Supports:
-- ``w768-48k`` (default): ``dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder`` (768ch, 48 kHz, MIT)
+- ``w768-48k``: ``dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder`` (768ch, 48 kHz, MIT)
 - ``w384-48k``: ``dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder`` (384ch, 48 kHz, MIT)
-- ``full``: original 1536ch 48 kHz decoder bundled in ``Aratako/Semantic-DACVAE-Japanese-32dim``
+- ``full`` (default): original 1536ch 48 kHz decoder bundled in ``Aratako/Semantic-DACVAE-Japanese-32dim``
+  (the distilled ones lose the top band on high voices, moans and the like, so they are opt-in)
 
 All three produce 48 kHz waveforms with the same hop length (1920 samples / 25 fps latent),
 so they drop cleanly into both v4 and v5 PyTorch / TensorRT runtimes.
@@ -16,13 +17,13 @@ from pathlib import Path
 
 BOX = Path(__file__).resolve().parents[2]
 DISTILLED_DECODER_REPO = "dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder"
-DEFAULT_CODEC_DECODER = "w768-48k"
+DEFAULT_CODEC_DECODER = "full"
 DISTILLED_DECODER_VARIANTS = ("w768-48k", "w384-48k")
 CODEC_DECODER_CHOICES = ("w768-48k", "w384-48k", "full")
 CODEC_DECODER_LABELS = {
-    "w768-48k": "蒸留 48kHz 768ch（既定・高音質＆高速）",
+    "w768-48k": "蒸留 48kHz 768ch（高速）",
     "w384-48k": "蒸留 48kHz 384ch（最速・省VRAM）",
-    "full": "通常版 48kHz フル（1536ch・元 DACVAE）",
+    "full": "通常版 48kHz フル（既定・1536ch・元 DACVAE）",
 }
 _STRIDES = {48000: (12, 10, 8, 2), 24000: (12, 10, 4, 2)}
 

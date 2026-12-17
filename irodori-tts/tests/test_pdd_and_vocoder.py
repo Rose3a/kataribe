@@ -105,16 +105,16 @@ class PddHelperTests(unittest.TestCase):
 
 
 class VocoderAndEditorDefaultsTests(unittest.TestCase):
-    def test_defaults_use_pdd2_and_w768_48k(self):
+    def test_defaults_use_pdd2_and_full_codec(self):
         self.assertEqual(
             editor_engine.EditorAdapter.DEFAULT_SETTINGS["model"],
             "dena-ai/Irodori-TTS-v5-Small-PDD-2step",
         )
         self.assertEqual(
             editor_engine.EditorAdapter.DEFAULT_SETTINGS["codec_decoder"],
-            "w768-48k",
+            "full",
         )
-        self.assertEqual(codec_decoder.DEFAULT_CODEC_DECODER, "w768-48k")
+        self.assertEqual(codec_decoder.DEFAULT_CODEC_DECODER, "full")
         self.assertEqual(codec_decoder.normalize_codec_decoder("orig"), "full")
         self.assertEqual(codec_decoder.normalize_codec_decoder("full"), "full")
         self.assertEqual(codec_decoder.normalize_codec_decoder("w768-48k"), "w768-48k")
@@ -169,8 +169,8 @@ class VocoderAndEditorDefaultsTests(unittest.TestCase):
             self.assertEqual(info4["defaultSteps"], 4)
 
             with patch.object(adapter, "status", return_value={"ok": True}):
-                adapter.configure({"codec_decoder": "full"})
-            self.assertEqual(adapter.settings["codec_decoder"], "full")
+                adapter.configure({"codec_decoder": "w768-48k"})
+            self.assertEqual(adapter.settings["codec_decoder"], "w768-48k")
             self.assertEqual(len(closed), 1)
             self.assertEqual(len(prewarmed), 1)
 

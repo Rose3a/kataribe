@@ -523,14 +523,14 @@ class V5SynthesizeAndApiTests(unittest.TestCase):
             self.assertTrue(ts["listed"])
             self.assertEqual(ts["listedWords"], len(token_split.v5_splits()))
 
-            # Default model is now v5 Small PDD 2-step + distilled 48kHz 768ch vocoder
+            # Default model is now v5 Small PDD 2-step + the full 48kHz vocoder
             self.assertEqual(
                 editor_engine.EditorAdapter.DEFAULT_SETTINGS["model"],
                 "dena-ai/Irodori-TTS-v5-Small-PDD-2step",
             )
             self.assertEqual(
                 editor_engine.EditorAdapter.DEFAULT_SETTINGS["codec_decoder"],
-                "w768-48k",
+                "full",
             )
 
             # TRT, CUDA, and CPU are accepted for v5 BF16; Radeon is rejected

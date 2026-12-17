@@ -40,9 +40,9 @@ export type IrodoriLengthCheck = "on" | "off";
 export type IrodoriTokenSplitThreshold = "-10" | "-11" | "-12" | "-13" | "none";
 export const IRODORI_DEFAULT_TOKEN_SPLIT_THRESHOLD: IrodoriTokenSplitThreshold =
   "-13";
-/** ボコーダ（48kHz 音声デコーダ）。w768-48k（既定・蒸留768ch）/ w384-48k（蒸留384ch・最速）/ full（通常1536ch）。 */
+/** ボコーダ（48kHz 音声デコーダ）。full（既定・通常1536ch）/ w768-48k（蒸留768ch）/ w384-48k（蒸留384ch・最速）。 */
 export type IrodoriCodecDecoder = "w768-48k" | "w384-48k" | "full";
-export const IRODORI_DEFAULT_CODEC_DECODER: IrodoriCodecDecoder = "w768-48k";
+export const IRODORI_DEFAULT_CODEC_DECODER: IrodoriCodecDecoder = "full";
 export const IRODORI_DEFAULT_ENGLISH_READING: IrodoriEnglishReading =
   "katakana";
 /** v5 モデルでは英語をそのまま読めるため、英語のカタカナ置換は既定でオフ。 */
@@ -255,7 +255,7 @@ export type AsrTimelineResponse = {
 export type IrodoriSettings = {
   backend: string;
   model: string;
-  /** ボコーダ（48kHz 音声デコーダ）。古いエンジンは返さない（w768-48k として扱う）。 */
+  /** ボコーダ（48kHz 音声デコーダ）。古いエンジンは返さない（full として扱う）。 */
   codec_decoder?: IrodoriCodecDecoder;
   seed: number;
   sway_coeff: number;
