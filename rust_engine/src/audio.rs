@@ -328,3 +328,99 @@ pub fn decode_audio(bytes: &[u8]) -> anyhow::Result<(Vec<Vec<f32>>, u32)> {
     }
     Ok((channels, rate))
 }
+
+// ------------------------------------------------------------------ fast PCM-16 WAV (libsndfile exact)
+
+/// Convert one float32 sample to int16 matching libsndfile / soundfile PCM_16 bit-for-bit
+/// (mirrors Python wrapper/tts_cli.py::float_to_pcm16).
+#[inline]
+pub fn float_to_pcm16_sample(s: f32) -> i16 {
+    let v = ((s * 2_147_483_648.0f32).round_ties_even() * (1.0f32 / 65536.0f32)).floor();
+    if v.is_nan() {
+        i16::MIN
+    } else {
+        v.clamp(-32768.0, 32767.0) as i16
+    }
+}
+
+/// Convert float32 waveform to PCM-16 samples (libsndfile exact).
+pub fn pcm16(audio: &[f32]) -> Vec<i16> {
+    audio.iter().map(|&s| float_to_pcm16_sample(s)).collect()
+}
+
+fn push_mono_wav_header(out: &mut Vec<u8>, data_len: u32, rate: u32) {
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36u32.wrapping_add(data_len)).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+}
+
+/// Mono 16-bit PCM WAV bytes from already-quantized int16 samples (single bulk copy on little-endian).
+pub fn wav_from_pcm(pcm: &[i16], rate: u32) -> Vec<u8> {
+    let data_len = (pcm.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len() * 2);
+    push_mono_wav_header(&mut out, data_len, rate);
+    #[cfg(target_endian = "little")]
+    {
+        let bytes = unsafe { std::slice::from_raw_parts(pcm.as_ptr() as *const u8, pcm.len() * 2) };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &v in pcm {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Mono 16-bit PCM WAV bytes directly from float32 audio without an intermediate Vec<i16>.
+pub fn pcm16_wav_bytes(audio: &[f32], rate: u32) -> Vec<u8> {
+    let data_len = (audio.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + audio.len() * 2);
+    push_mono_wav_header(&mut out, data_len, rate);
+    for &s in audio {
+        out.extend_from_slice(&float_to_pcm16_sample(s).to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod fast_wav_tests {
+    use super::*;
+
+    #[test]
+    fn float_to_pcm16_matches_libsndfile_edges() {
+        assert_eq!(float_to_pcm16_sample(0.0), 0);
+        assert_eq!(float_to_pcm16_sample(-0.0), 0);
+        assert_eq!(float_to_pcm16_sample(1.0), 32767);
+        assert_eq!(float_to_pcm16_sample(1.5), 32767);
+        assert_eq!(float_to_pcm16_sample(-1.0), -32768);
+        assert_eq!(float_to_pcm16_sample(-1.5), -32768);
+        assert_eq!(float_to_pcm16_sample(f32::NAN), -32768);
+        assert_eq!(float_to_pcm16_sample(f32::INFINITY), 32767);
+        assert_eq!(float_to_pcm16_sample(f32::NEG_INFINITY), -32768);
+        assert_eq!(float_to_pcm16_sample(32767.0 / 32768.0), 32767);
+        assert_eq!(float_to_pcm16_sample(-0.5 / 32768.0), -1);
+    }
+
+    #[test]
+    fn wav_bytes_matches_wav_from_pcm_and_header() {
+        let x: Vec<f32> = (0..1024).map(|i| ((i as f32) * 0.03).sin() * 0.8).collect();
+        let a = pcm16_wav_bytes(&x, 48000);
+        let b = wav_from_pcm(&pcm16(&x), 48000);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 44 + x.len() * 2);
+        assert_eq!(&a[0..4], b"RIFF");
+        assert_eq!(&a[8..16], b"WAVEfmt ");
+        assert_eq!(&a[36..40], b"data");
+    }
+}

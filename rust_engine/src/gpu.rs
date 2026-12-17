@@ -99,16 +99,22 @@ impl Gpu {
     /// Copy `bytes` from a raw device pointer (or host address) to the host (waits for the stream).
     pub fn read_raw(&self, ptr: u64, bytes: usize) -> Result<Vec<u8>> {
         let mut out = vec![0u8; bytes];
-        if bytes > 0 {
+        self.read_raw_into(ptr, &mut out)?;
+        Ok(out)
+    }
+
+    /// Copy `dst.len()` bytes from a raw device pointer (or host address) directly into `dst` (waits for the stream).
+    pub fn read_raw_into(&self, ptr: u64, dst: &mut [u8]) -> Result<()> {
+        if !dst.is_empty() {
             match &self.cuda {
                 Some(c) => {
-                    unsafe { cudarc::driver::result::memcpy_dtoh_async(&mut out, ptr, c.stream.cu_stream())? };
+                    unsafe { cudarc::driver::result::memcpy_dtoh_async(dst, ptr, c.stream.cu_stream())? };
                     c.stream.synchronize()?;
                 }
-                None => unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), bytes) },
+                None => unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, dst.as_mut_ptr(), dst.len()) },
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Copy host bytes to a raw device pointer (or host address); the stream waits for nothing.

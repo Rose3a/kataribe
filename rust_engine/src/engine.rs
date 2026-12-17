@@ -343,6 +343,9 @@ pub struct Codec {
     pub engine: Model,
     pool: Pool,
     pub hop: usize,
+    /// Reusable host staging buffers for FP16 latent input / FP16 audio output (avoids per-call alloc + extra copy).
+    half_in: Vec<f16>,
+    half_out: Vec<f16>,
 }
 
 impl Codec {
@@ -351,7 +354,7 @@ impl Codec {
     }
 
     pub fn from_engine(engine: Model, hop: usize) -> Self {
-        Codec { engine, pool: Pool::default(), hop }
+        Codec { engine, pool: Pool::default(), hop, half_in: Vec::new(), half_out: Vec::new() }
     }
 
     /// latent (T, 32) as f32 -> waveform (f32). FP16 plan, scratch sized for this length.
@@ -389,25 +392,30 @@ impl Codec {
 
     pub fn release_scratch(&mut self) {
         self.pool.clear();
+        self.half_in.clear();
+        self.half_in.shrink_to_fit();
+        self.half_out.clear();
+        self.half_out.shrink_to_fit();
     }
 
     /// Like `decode`, without the finite check (the caller checks the part it keeps).
     fn decode_unchecked(&mut self, gpu: &Gpu, latent: &[f32], frames: usize, scratch: &mut Pool) -> Result<Vec<f32>> {
         use half::slice::HalfFloatSliceExt;
-        let mut half_f16 = vec![f16::ZERO; latent.len()];
-        half_f16.convert_from_f32_slice(latent);
-        let half_bytes = unsafe { std::slice::from_raw_parts(half_f16.as_ptr() as *const u8, half_f16.len() * 2) };
+        self.half_in.resize(latent.len(), f16::ZERO);
+        self.half_in.convert_from_f32_slice(latent);
+        let half_bytes = unsafe { std::slice::from_raw_parts(self.half_in.as_ptr() as *const u8, self.half_in.len() * 2) };
         let lb = self.pool.get(gpu, "latent", half_bytes.len())?;
         gpu.write(lb, half_bytes)?;
         let lp = lb.ptr(gpu);
         let outs = self.engine.run(gpu, &[("latent", vec![1, frames as i64, LATENT_DIM as i64], lp)], &mut self.pool, "",
                                    scratch)?;
         let (_, ashape, ap) = &outs[0];
-        let abytes = ashape.iter().product::<i64>() as usize * 2;
-        let out: Vec<u16> = from_bytes(&gpu.read_raw(*ap, abytes)?);
-        let mut audio = vec![0f32; out.len()];
-        let h: &[f16] = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f16, out.len()) };
-        h.convert_to_f32_slice(&mut audio); // F16C when the CPU has it; exact either way
+        let elems = ashape.iter().product::<i64>() as usize;
+        self.half_out.resize(elems, f16::ZERO);
+        let out_bytes = unsafe { std::slice::from_raw_parts_mut(self.half_out.as_mut_ptr() as *mut u8, elems * 2) };
+        gpu.read_raw_into(*ap, out_bytes)?;
+        let mut audio = vec![0f32; elems];
+        self.half_out.convert_to_f32_slice(&mut audio); // F16C when the CPU has it; exact either way
         Ok(audio)
     }
 }
@@ -842,21 +850,41 @@ pub fn leading_silence_seconds(samples: &[f32], rate: usize) -> f64 {
 }
 
 /// inference_runtime.find_flattening_point on a bf16 latent (T, D).
+/// Uses O(T * D) per-frame prefix sums instead of an O(T * window * D) inner scan.
 pub fn find_flattening_point(latent: &[u16], t_len: usize, window: usize, std_thr: f32, mean_thr: f32) -> usize {
+    if t_len == 0 || window == 0 {
+        return t_len;
+    }
     let d = LATENT_DIM;
     let std_thr = bf(to_bf(std_thr)); // the python float is compared in the latent dtype
     let mean_thr = bf(to_bf(mean_thr));
-    let fvals: Vec<f32> = latent[..t_len * d].iter().map(|&v| bf(v)).collect();
-    let n = (window * d) as f32;
+    let mut pref_sum = Vec::with_capacity(t_len + 1);
+    let mut pref_sq = Vec::with_capacity(t_len + 1);
+    pref_sum.push(0.0f64);
+    pref_sq.push(0.0f64);
+    let (mut acc_s, mut acc_q) = (0.0f64, 0.0f64);
+    for t in 0..t_len {
+        let mut rs = 0.0f64;
+        let mut rq = 0.0f64;
+        for &bits in &latent[t * d..(t + 1) * d] {
+            let v = bf(bits) as f64;
+            rs += v;
+            rq += v * v;
+        }
+        acc_s += rs;
+        acc_q += rq;
+        pref_sum.push(acc_s);
+        pref_sq.push(acc_q);
+    }
+    let n = (window * d) as f64;
     for i in 0..t_len {
-        let valid_rows = window.min(t_len - i);
-        let slice = &fvals[i * d..(i + valid_rows) * d];
-        let mean = slice.iter().sum::<f32>() / n;
-        let pad_zeros = (window - valid_rows) * d;
-        let var_sum: f32 = slice.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>()
-            + (pad_zeros as f32) * (mean * mean);
-        let std = (var_sum / n).sqrt();
-        if bf(to_bf(std)) < std_thr && bf(to_bf(mean)).abs() < mean_thr {
+        let end = (i + window).min(t_len);
+        let sum = pref_sum[end] - pref_sum[i];
+        let sq = pref_sq[end] - pref_sq[i];
+        let mean = sum / n;
+        let var = (sq / n - mean * mean).max(0.0);
+        let std = var.sqrt() as f32;
+        if bf(to_bf(std)) < std_thr && bf(to_bf(mean as f32)).abs() < mean_thr {
             return i;
         }
     }
@@ -1037,15 +1065,10 @@ pub fn post_process_segments(gpu: &Gpu, codec: &mut Codec, z: &[u16], latent_ste
     Ok(PostResult { audio, z, head_cut, tail_cut, frames, decode_ms, trim_ms })
 }
 
-/// 16-bit PCM like soundfile's float -> PCM_16 (scale 32767, round to nearest even).
+/// 16-bit PCM WAV writer (libsndfile exact, single bulk write).
 pub fn write_wav(path: &Path, audio: &[f32], rate: usize) -> Result<()> {
-    let spec = hound::WavSpec { channels: 1, sample_rate: rate as u32, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-    let mut w = hound::WavWriter::create(path, spec)?;
-    for &s in audio {
-        let v = (s * 32767.0).round_ties_even().clamp(-32768.0, 32767.0) as i16;
-        w.write_sample(v)?;
-    }
-    w.finalize()?;
+    let bytes = crate::audio::pcm16_wav_bytes(audio, rate as u32);
+    std::fs::write(path, bytes)?;
     Ok(())
 }
 
@@ -1074,5 +1097,65 @@ mod cfg_zero_tests {
         assert!((cfg_zero_scale(&c0, &ck) - 2.0).abs() < 1e-3);
         let zeros = vec![to_bf(0.0); 4];
         assert_eq!(cfg_zero_scale(&c0, &zeros), 0.0);
+    }
+
+    fn find_flattening_point_naive(latent: &[u16], t_len: usize, window: usize, std_thr: f32, mean_thr: f32) -> usize {
+        if t_len == 0 || window == 0 {
+            return t_len;
+        }
+        let d = LATENT_DIM;
+        let std_thr = bf(to_bf(std_thr));
+        let mean_thr = bf(to_bf(mean_thr));
+        let fvals: Vec<f32> = latent[..t_len * d].iter().map(|&v| bf(v)).collect();
+        let n = (window * d) as f32;
+        for i in 0..t_len {
+            let valid_rows = window.min(t_len - i);
+            let slice = &fvals[i * d..(i + valid_rows) * d];
+            let mean = slice.iter().sum::<f32>() / n;
+            let pad_zeros = (window - valid_rows) * d;
+            let var_sum: f32 = slice.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>()
+                + (pad_zeros as f32) * (mean * mean);
+            let std = (var_sum / n).sqrt();
+            if bf(to_bf(std)) < std_thr && bf(to_bf(mean)).abs() < mean_thr {
+                return i;
+            }
+        }
+        t_len
+    }
+
+    #[test]
+    fn find_flattening_point_prefix_sum_matches_naive() {
+        let mut seed = 0x5EED_1234_5678_9ABCu64;
+        let mut next_f32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for case in 0..80 {
+            let frames = 1 + (case * 17) % 260;
+            let start = (case * 13) % (frames + 1);
+            let scale = ((case % 10) as f32) * 0.02;
+            let offset = (((case % 7) as f32) - 3.0) * 0.04;
+            let mut lat = Vec::with_capacity(frames * LATENT_DIM);
+            for t in 0..frames {
+                for _ in 0..LATENT_DIM {
+                    let v = if t < start { next_f32() * 0.8 } else { next_f32() * scale + offset };
+                    lat.push(to_bf(v));
+                }
+            }
+            for &window in &[1usize, 5, 20] {
+                assert_eq!(
+                    find_flattening_point(&lat, frames, window, 0.05, 0.1),
+                    find_flattening_point_naive(&lat, frames, window, 0.05, 0.1),
+                    "mismatch at case={case} frames={frames} window={window}"
+                );
+            }
+        }
+        assert_eq!(find_flattening_point(&[], 0, 20, 0.05, 0.1), 0);
+        let ones = vec![to_bf(1.0); 40 * LATENT_DIM];
+        assert_eq!(find_flattening_point(&ones, 40, 20, 0.05, 0.1), 40);
+        let zeros = vec![to_bf(0.0); 5 * LATENT_DIM];
+        assert_eq!(find_flattening_point(&zeros, 5, 20, 0.05, 0.1), 0);
     }
 }
