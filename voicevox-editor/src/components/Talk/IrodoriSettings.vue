@@ -853,7 +853,6 @@ import {
   IRODORI_DEFAULT_SPEAKER_STRENGTH,
   IRODORI_DEFAULT_SEED,
   IRODORI_DEFAULT_SCHEDULE,
-  IRODORI_DEFAULT_ENGLISH_READING,
   IRODORI_DEFAULT_KANA_STYLE,
   IRODORI_DEFAULT_ENGLISH_SPACING,
   IRODORI_DEFAULT_LENGTH_CHECK,
@@ -865,6 +864,7 @@ import {
   type IrodoriTokenSplit,
   irodoriDefaultCfgRange,
   irodoriDefaultCfgSpeaker,
+  irodoriDefaultEnglishReading,
   irodoriDefaultSteps,
   irodoriMeanflow,
   irodoriV5,
@@ -973,7 +973,8 @@ const irodori = computed(() => {
     ...(value ?? { seed: IRODORI_DEFAULT_SEED }),
     steps: value?.steps ?? defaultSteps.value,
     schedule: value?.schedule ?? IRODORI_DEFAULT_SCHEDULE,
-    englishReading: value?.englishReading ?? IRODORI_DEFAULT_ENGLISH_READING,
+    englishReading:
+      value?.englishReading ?? irodoriDefaultEnglishReading(isV5.value),
     kanaStyle: value?.kanaStyle ?? IRODORI_DEFAULT_KANA_STYLE,
     englishSpacing: value?.englishSpacing ?? IRODORI_DEFAULT_ENGLISH_SPACING,
     tokenSplit: value?.tokenSplit ?? IRODORI_DEFAULT_TOKEN_SPLIT,
@@ -1061,7 +1062,7 @@ const seedText = ref("");
 const stepsValue = ref(IRODORI_DEFAULT_STEPS);
 const scheduleValue = ref<"linear" | "sway">(IRODORI_DEFAULT_SCHEDULE);
 const englishReadingValue = ref<IrodoriEnglishReading>(
-  IRODORI_DEFAULT_ENGLISH_READING,
+  irodoriDefaultEnglishReading(),
 );
 const kanaStyleValue = ref<IrodoriKanaStyle>(IRODORI_DEFAULT_KANA_STYLE);
 const englishSpacingValue = ref<IrodoriEnglishSpacing>(

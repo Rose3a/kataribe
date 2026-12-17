@@ -45,6 +45,8 @@ export type IrodoriCodecDecoder = "w768-48k" | "w384-48k" | "full";
 export const IRODORI_DEFAULT_CODEC_DECODER: IrodoriCodecDecoder = "w768-48k";
 export const IRODORI_DEFAULT_ENGLISH_READING: IrodoriEnglishReading =
   "katakana";
+/** v5 モデルでは英語をそのまま読めるため、英語のカタカナ置換は既定でオフ。 */
+export const IRODORI_V5_DEFAULT_ENGLISH_READING: IrodoriEnglishReading = "off";
 export const IRODORI_DEFAULT_KANA_STYLE: IrodoriKanaStyle = "katakana";
 export const IRODORI_DEFAULT_ENGLISH_SPACING: IrodoriEnglishSpacing = "keep";
 export const IRODORI_DEFAULT_TOKEN_SPLIT: IrodoriTokenSplit = "on";
@@ -95,6 +97,15 @@ export function irodoriDefaultCfgSpeaker(isV5 = irodoriV5.value): number {
 /** 選択中モデルに応じた CFG 範囲の既定値（v5: 1 [cfg_min_t=0.5]、v4: 0.75 [cfg_min_t=0.625]）。 */
 export function irodoriDefaultCfgRange(isV5 = irodoriV5.value): number {
   return isV5 ? IRODORI_V5_DEFAULT_CFG_RANGE : IRODORI_DEFAULT_CFG_RANGE;
+}
+
+/** 選択中モデルに応じた英単語・英文の読みの既定値（v5: off、v4: katakana）。 */
+export function irodoriDefaultEnglishReading(
+  isV5 = irodoriV5.value,
+): IrodoriEnglishReading {
+  return isV5
+    ? IRODORI_V5_DEFAULT_ENGLISH_READING
+    : IRODORI_DEFAULT_ENGLISH_READING;
 }
 
 /** 選択中モデルの 1 セリフあたりの最大文字数（v4 は 256、v5 は 1024）。 */

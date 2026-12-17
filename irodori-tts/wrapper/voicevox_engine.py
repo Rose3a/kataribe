@@ -882,9 +882,12 @@ def _speaker_table(tts: IrodoriTTS, progress_callback=None) -> tuple[list[dict],
     return output, id_to_name
 
 
-def _reading_options(query: dict) -> tuple[dict, bool]:
-    """英単語の読み変換とカナ表記の指定（セリフごとの設定）。"""
-    english = query.get("irodori_english_reading", "katakana")
+def _reading_options(query: dict, *, is_v5: bool = False) -> tuple[dict, bool]:
+    """英単語の読み変換とカナ表記の指定（セリフごとの設定）。v5 は英語をそのまま読めるため既定オフ。"""
+    default_english = "off" if is_v5 else "katakana"
+    english = query.get("irodori_english_reading")
+    if english is None:
+        english = default_english
     kana_style = query.get("irodori_kana_style", "katakana")
     spacing = query.get("irodori_english_spacing", "keep")
     token_split = query.get("irodori_token_split", "on")
@@ -907,7 +910,7 @@ def _query(text: str, *, is_v5: bool = False) -> dict:
     # the original text in an extension field for /synthesis.
     cleaned = clean_pasted_text(text, acting_tags=not is_v5, preserve_tags=is_v5)
     kana = (
-        READING_DICTIONARY.convert(cleaned, preserve_tags=True)
+        READING_DICTIONARY.convert(cleaned, english="off", preserve_tags=True)
         if is_v5
         else READING_DICTIONARY.convert(cleaned)
     )
@@ -1040,7 +1043,8 @@ class VoicevoxAdapter:
             self.name_to_id = {name: sid for sid, name in self.id_to_name.items()}
 
     def synthesize(self, query: dict, speaker_id: int) -> bytes:
-        options, token_split = _reading_options(query)
+        is_v5 = getattr(self, "model_generation", "v4") == "v5"
+        options, token_split = _reading_options(query, is_v5=is_v5)
         # 語彙分割はエンコード時に当てる（文字列は書き換えない）
         with active_threshold(self.split_threshold() if token_split else None,
                               bunsetsu=token_split and self.split_bunsetsu(),

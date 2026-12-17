@@ -21,7 +21,6 @@ import {
   IRODORI_DEFAULT_SPEAKER_STRENGTH,
   IRODORI_DEFAULT_SEED,
   IRODORI_DEFAULT_SCHEDULE,
-  IRODORI_DEFAULT_ENGLISH_READING,
   IRODORI_DEFAULT_KANA_STYLE,
   IRODORI_DEFAULT_LENGTH_CHECK,
   IRODORI_DEFAULT_TOKEN_SPLIT,
@@ -32,6 +31,7 @@ import {
   irodoriBlockwiseLookaheadSupported,
   irodoriDefaultCfgRange,
   irodoriDefaultCfgSpeaker,
+  irodoriDefaultEnglishReading,
   irodoriDefaultSteps,
   irodoriV5,
 } from "@/domain/irodori";
@@ -261,7 +261,7 @@ function synthesisParams(
       irodoriSteps: audioItem.irodori?.steps ?? irodoriDefaultSteps.value,
       irodoriSchedule: audioItem.irodori?.schedule ?? IRODORI_DEFAULT_SCHEDULE,
       irodoriEnglishReading:
-        audioItem.irodori?.englishReading ?? IRODORI_DEFAULT_ENGLISH_READING,
+        audioItem.irodori?.englishReading ?? irodoriDefaultEnglishReading(),
       irodoriKanaStyle:
         audioItem.irodori?.kanaStyle ?? IRODORI_DEFAULT_KANA_STYLE,
       irodoriEnglishSpacing:
