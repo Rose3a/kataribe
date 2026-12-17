@@ -19,6 +19,7 @@ pub mod pyre;
 pub mod reading;
 pub mod split;
 pub mod text_cleanup;
+pub mod v5;
 mod wrapper_tables;
 
 use std::path::PathBuf;
@@ -187,6 +188,28 @@ impl Frontend {
     /// (Python rejects an empty result with "audio query does not contain text (irodori_text/kana)".)
     pub fn engine_text(&self, text: &str, acting_tags: bool, reading: &ReadingOptions) -> String {
         self.convert(&text_cleanup::clean_pasted_text(text, acting_tags), reading)
+    }
+
+    /// The v5 line (voicevox_engine._synthesize with is_v5): inline tags kept, the reading dictionary only
+    /// outside them (READING_DICTIONARY.convert(preserve_tags=True)), no emoji for acting tags.
+    pub fn engine_text_v5(&self, text: &str, reading: &ReadingOptions) -> String {
+        let cleaned = text_cleanup::clean_pasted_text_tags(text, false, true);
+        if !(cleaned.contains('[') || cleaned.contains('<')) {
+            return self.convert(&cleaned, reading);
+        }
+        let mut out = String::new();
+        let mut pos = 0;
+        for m in v5::tag_pattern().find_iter(&cleaned) {
+            if m.start() > pos {
+                out += &self.convert(&cleaned[pos..m.start()], reading);
+            }
+            out += m.as_str();
+            pos = m.end();
+        }
+        if pos < cleaned.len() {
+            out += &self.convert(&cleaned[pos..], reading);
+        }
+        out
     }
 
     /// The next line for lookahead (irodori_next_text): cleaned, cut to MAX_TEXT_CHARS characters

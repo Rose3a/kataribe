@@ -20,6 +20,7 @@ struct Patterns {
     circled: HashMap<char, &'static str>,
     other_breaks: regex::Regex,
     html_break: regex::Regex,
+    html_break_full: regex::Regex,
     html_entity: regex::Regex,
     line_breaks: regex::Regex,
     line_head: fancy_regex::Regex,
@@ -188,6 +189,7 @@ fn patterns() -> &'static Patterns {
             circled: t::CIRCLED.iter().map(|&(k, v)| (k.chars().next().unwrap(), v)).collect(),
             other_breaks: pyre::plain("[\u{b}\u{c}\u{85}\u{2028}\u{2029}]"),
             html_break: pyre::plain(r"<\s*(?:[bB][rR]|/?[pP])\s*/?\s*>"),
+            html_break_full: pyre::plain(r"^<\s*(?:[bB][rR]|/?[pP])\s*/?\s*>$"),
             html_entity: pyre::plain(r"&(?:[A-Za-z]{2,8}|#[0-9]{1,6}|#x[0-9A-Fa-f]{1,5});"),
             line_breaks: pyre::plain("[ \t\u{3000}]*(?:\r\n|[\r\n])[\\s\u{3000}]*"),
             line_head: pyre::fancy(&format!("(^|\n)[ \t\u{3000}]*(?:[{bullets}](?![×✕])[ \t\u{3000}]*)+")),
@@ -200,13 +202,13 @@ fn patterns() -> &'static Patterns {
     })
 }
 
-fn line_breaks_to_pauses(text: &str) -> String {
+fn line_breaks_to_pauses(text: &str, extra_no_pause: Option<char>) -> String {
     let p = patterns();
     pyre::sub_plain(&p.line_breaks, text, |caps| {
         let start = caps.get(0).unwrap().start();
         match pyre::char_before(text, start) {
             None => String::new(),
-            Some(c) if PAUSE_BEFORE.contains(c) => String::new(),
+            Some(c) if PAUSE_BEFORE.contains(c) || Some(c) == extra_no_pause => String::new(),
             Some(_) => "、".to_string(),
         }
     })
@@ -255,12 +257,35 @@ fn compat(text: &str) -> String {
 
 /// text_cleanup.clean_pasted_text
 pub fn clean_pasted_text(text: &str, acting_tags: bool) -> String {
+    clean_pasted_text_tags(text, acting_tags, false)
+}
+
+/// clean_pasted_text(text, acting_tags, preserve_tags): with `preserve_tags` (Irodori-TTS v5) the inline tags
+/// [...] / <...> are kept verbatim (hidden behind private-use markers meanwhile) instead of becoming emoji.
+pub fn clean_pasted_text_tags(text: &str, acting_tags: bool, preserve_tags: bool) -> String {
     let p = patterns();
     let text = p.invisible.replace_all(text, "");
     let mut text = pyre::sub_fancy(&p.stray_zwj, &text, |_| String::new());
     text = p.ruby_bar.replace_all(&text, "${2}").into_owned();
     text = p.ruby_kanji.replace_all(&text, "${1}").into_owned();
-    if acting_tags {
+    let mut tags: Vec<String> = Vec::new();
+    let mut markers: Option<(char, char)> = None;
+    if preserve_tags && (text.contains('[') || text.contains('<')) {
+        let mut code = 0xE200u32;
+        while text.contains(char::from_u32(code).unwrap()) || text.contains(char::from_u32(code + 1).unwrap()) {
+            code += 2;
+        }
+        let (mo, mc) = (char::from_u32(code).unwrap(), char::from_u32(code + 1).unwrap());
+        markers = Some((mo, mc));
+        text = pyre::sub_plain(crate::v5::tag_pattern(), &text, |caps| {
+            let token = caps.get(0).unwrap().as_str();
+            if p.html_break_full.is_match(token) {
+                return token.to_string();
+            }
+            tags.push(token.to_string());
+            format!("{mo}{}{mc}", tags.len() - 1)
+        });
+    } else if acting_tags {
         text = replace_acting_tags(&text);
     }
     text = normalize_width(&compat(&text));
@@ -277,10 +302,16 @@ pub fn clean_pasted_text(text: &str, acting_tags: bool) -> String {
         text = pyre::sub_fancy(re, &text, |caps| f(caps));
     }
     text = p.arrows.replace_all(&text, "、").into_owned();
-    text = line_breaks_to_pauses(pyre::strip(&text));
+    text = line_breaks_to_pauses(pyre::strip(&text), markers.map(|m| m.1));
     text = p.commas.replace_all(&text, "、").into_owned();
     text = p.head_commas.replace_all(&text, "${1}").into_owned();
-    pyre::strip_chars(&text, " 、").to_string()
+    let mut text = pyre::strip_chars(&text, " 、").to_string();
+    if let Some((mo, mc)) = markers {
+        for (i, token) in tags.iter().enumerate() {
+            text = text.replace(&format!("{mo}{i}{mc}"), token);
+        }
+    }
+    text
 }
 
 #[cfg(test)]
