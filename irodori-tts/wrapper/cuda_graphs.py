@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import sys
+import time
 
 import torch
 
@@ -211,6 +212,335 @@ def _make_mask_helper_capturable(module):
         runtime_model._safe_attention_mask = capturable_safe_attention_mask(original)
 
 
+# 続き生成の前の行（prefix）は長さが毎回違う。この長さ（フレーム）の桶まで 0 で埋め（mask は False）、
+# 桶ごとに graph を 1 つ撮って使い回す（埋めた所は mask で外れ、最後に切り落とす）。mask・位置・K/V の作りは
+# eager と同じ値だが、encode_prefix は埋めた分だけ行列が大きくなり cuBLAS の kernel が変わることがあり、
+# そのときは bf16 の丸めで 1〜2 目盛り違う（実測で最大相対 1.5%、多くの長さでは完全一致）。
+# v5 の max_prefix_frames は 1500（patch 4 で 375 個）なので 1536 までで足りる。
+V5_PREFIX_BUCKET_FRAMES = (64, 128, 256, 512, 1024, 1536)
+
+
+def _prefix_bucket(frames: int, patch: int) -> int | None:
+    for bucket in V5_PREFIX_BUCKET_FRAMES:
+        if bucket >= frames and bucket % patch == 0:
+            return bucket
+    return None
+
+
+def _pad_time(tensor, length: int):
+    """(B, T, ...) を T=length まで 0（bool は False）で埋める。"""
+    extra = length - int(tensor.shape[1])
+    if extra <= 0:
+        return tensor
+    return torch.cat((tensor, tensor.new_zeros((tensor.shape[0], extra, *tensor.shape[2:]))), dim=1)
+
+
+def _install_v5_prefix_encoder(model, log=None) -> GraphedCall | None:
+    """``encode_prefix``（前の行の latent を 8 層の LatentEncoder に通す）を桶ごとの graph にする。
+
+    eager では小さい kernel の投入で約 21ms かかっていた（前の行の長さによらない）。graph なら 2〜4ms。
+    """
+    import math
+
+    from irodori_tts_v5.layers import patch_sequence_with_mask
+
+    original = model.encode_prefix
+    if getattr(original, '_v5_prefix_graph_wrapped', False):
+        return None
+    patch = int(model.cfg.prefix_patch_size)
+
+    def encode_prefix_core(latent, mask):
+        patched, patch_mask = patch_sequence_with_mask(latent, mask, patch)
+        positions = (torch.arange(patched.shape[1], device=latent.device) * patch)[None].repeat(latent.shape[0], 1)
+        state = model.prefix_norm(model.prefix_encoder(patched, patch_mask))
+        return state, patch_mask, positions
+
+    wrap = GraphedCall(encode_prefix_core, 'v5_prefix_encoder', max_graphs=len(V5_PREFIX_BUCKET_FRAMES), log=log)
+
+    def encode_prefix(latent, mask):
+        frames = int(latent.shape[1])
+        bucket = _prefix_bucket(frames, patch)
+        if (model.training or wrap.disabled or bucket is None or not latent.is_cuda
+                or torch.is_grad_enabled() or getattr(model, 'peft_config', None) is not None
+                or not bool(mask.any())):  # 前の行が無いときの置き場は元の関数が作る（同期は元と同じ 1 回）
+            return original(latent, mask)
+        count = math.ceil(frames / patch)
+        state, patch_mask, positions = wrap(_pad_time(latent, bucket), _pad_time(mask, bucket))
+        return (state[:, :count].contiguous(), patch_mask[:, :count].contiguous(),
+                positions[:, :count].contiguous(), mask.sum(1))
+
+    encode_prefix._v5_prefix_graph_wrapped = True
+    encode_prefix._original = original
+    model.encode_prefix = encode_prefix
+    return wrap
+
+
+def _install_v5_duration_tail(predictor, log=None) -> GraphedCall | None:
+    """時間予測の後処理（トークンの区切りと、トークンごとの長さの合計）を速くする。
+
+    eager では小さい kernel と host との同期（区切りの深さの ``.item()``、真偽マスクでの取り出し）で
+    毎行 6〜8ms かかっていた。区切り（DurationTokenLayout）は文のトークン ID だけで決まる整数の計算なので
+    CPU で元の関数をそのまま使い、合計（``sum_token_frames``）はトークン数の桶まで「何もしないトークン」
+    （``DurationTokenLayout.padded_to`` と同じ、行は batch_size に捨てる）で埋めて桶ごとの graph にする。
+    区切りは元と完全に同じ。合計は行列の大きさが変わるぶん bf16 の丸めが変わることがある。
+    """
+    import torch.nn.functional as F
+    from irodori_tts_v5 import duration_predictor as dpm
+    from irodori_tts_v5.duration_units import DurationTokenLayout, build_duration_token_layout
+
+    original = predictor._frames
+    if getattr(original, '_v5_duration_tail_wrapped', False):
+        return None
+    cpu_tables = {}
+
+    def cpu_table(name):
+        tensor = getattr(predictor, name, None)
+        if tensor is None:
+            return None
+        key = (tensor.data_ptr(), tensor._version, tuple(tensor.shape))
+        cached = cpu_tables.get(name)
+        if cached is None or cached[0] != key:
+            cached = (key, tensor.detach().to('cpu'))
+            cpu_tables[name] = cached
+        return cached[1]
+
+    def tail(h_all, index, rows, silent, unit, scope_source, batch_size):
+        layout = DurationTokenLayout(silent=silent, unit=unit, scope_source=scope_source)
+        return predictor.sum_token_frames(h_all.index_select(0, index), rows, batch_size, layout)
+
+    wrap = GraphedCall(tail, 'v5_duration_tail', max_graphs=8, log=log)
+
+    def frames(text_state, *, text_mask, text_ids, speaker_state, has_speaker, voice_vec, style_vec):
+        if (predictor.training or wrap.disabled or not text_state.is_cuda or torch.is_grad_enabled()
+                or text_state.ndim != 3 or text_state.shape[-1] != predictor.text_dim):
+            return original(text_state, text_mask=text_mask, text_ids=text_ids, speaker_state=speaker_state,
+                            has_speaker=has_speaker, voice_vec=voice_vec, style_vec=style_vec)
+        # ここから bucket までは元の _frames と同じ
+        text_state, text_mask = dpm._ensure_nonempty_rows(text_state, text_mask)
+        has_speaker = has_speaker.to(device=text_state.device, dtype=torch.bool)
+        if has_speaker.ndim != 1 or has_speaker.shape[0] != text_state.shape[0]:
+            raise ValueError(f"has_speaker must have shape (B,), got {tuple(has_speaker.shape)}")
+        speaker_vec = predictor._speaker_vec(
+            batch_size=text_state.shape[0], device=text_state.device, dtype=text_state.dtype,
+            speaker_state=speaker_state, has_speaker=has_speaker,
+        )
+        batch_size, seq_len = text_mask.shape
+        bucket = dpm._bucket_seq_len(seq_len)
+        pad = bucket - seq_len
+        padded_state = F.pad(text_state, (0, 0, 0, pad)) if pad > 0 else text_state
+        h = predictor._encode_duration_tokens(padded_state, speaker_vec, voice_vec, style_vec)
+        # 区切りは CPU で（host との同期はここの 1 回だけ。元は .item() と真偽マスクで何回も）
+        if text_ids.shape != text_mask.shape:
+            raise ValueError(
+                f"text_ids {tuple(text_ids.shape)} must match text_mask {tuple(text_mask.shape)}")
+        mask_cpu = text_mask.to('cpu')
+        ids_cpu = text_ids.to('cpu')
+        if not predictor._bracket_codes_checked:
+            if not bool((cpu_table('bracket_codes') != 0).any()):
+                raise RuntimeError("Duration bracket code table is empty; set it with set_bracket_codes().")
+            predictor._bracket_codes_checked = True
+        layout = build_duration_token_layout(
+            ids_cpu, mask_cpu, bracket_codes=cpu_table('bracket_codes'),
+            scope_open_ids=cpu_table('scope_open_ids'), scope_close_ids=cpu_table('scope_close_ids'),
+        )
+        count = int(layout.silent.shape[0])
+        size = dpm._bucket_seq_len(count)
+        flat = mask_cpu.reshape(-1).nonzero().squeeze(1)
+        row = flat // seq_len
+        index = torch.zeros(size, dtype=torch.long)
+        index[:count] = row * bucket + flat % seq_len
+        rows = torch.full((size,), batch_size, dtype=torch.long)
+        rows[:count] = row
+        layout = layout.padded_to(size)
+        device = h.device
+        total, token_frames = wrap(
+            h.reshape(-1, h.shape[-1]), index.to(device), rows.to(device), layout.silent.to(device),
+            layout.unit.to(device), layout.scope_source.to(device), batch_size,
+        )
+        return total, token_frames[:count], text_mask
+
+    frames._v5_duration_tail_wrapped = True
+    frames._original = original
+    predictor._frames = frames
+    return wrap
+
+
+def _install_v5_continuation_project_context(model, kv_wrap: GraphedCall, log=None) -> GraphedCall | None:
+    """Keep v5's graphed ``_project_context_static`` active even when continuation
+    ``prefix`` is present. The ``prefix`` keys/values of the 12 blocks are graphed too,
+    one graph per prefix-length bucket (``V5_PREFIX_BUCKET_FRAMES``); eager they took
+    ~13 ms of kernel launches whatever the length. Returns that wrapper.
+    """
+    import torch.nn.functional as F
+    from irodori_tts_v5.layers import half_rotary
+    from irodori_tts_v5.model import _CAPTION_BUCKETS, _TEXT_BUCKETS, _bucket_len
+
+    original = model.project_context
+    if getattr(original, '_v5_cont_graph_wrapped', False):
+        return None
+    patch = int(getattr(model.cfg, 'prefix_patch_size', 1) or 1)
+    attn_first = model.blocks[0].attention if len(model.blocks) else None
+    kv_head_shape = (attn_first.heads, attn_first.head_dim) if attn_first is not None else None
+
+    def prefix_kv(prefix_state, prefix_positions):
+        out = []
+        for block in model.blocks:
+            attn = block.attention
+            kp = half_rotary(
+                attn.k_norm(attn.wk_latent(prefix_state).unflatten(-1, kv_head_shape)),
+                prefix_positions,
+            )
+            vp = attn.wv_latent(prefix_state).unflatten(-1, kv_head_shape)
+            out.append((kp, vp))
+        return out
+
+    prefix_wrap = GraphedCall(prefix_kv, 'v5_prefix_kv', max_graphs=len(V5_PREFIX_BUCKET_FRAMES), log=log)
+
+    def prefix_layers(prefix_state, prefix_positions):
+        count = int(prefix_state.shape[1])
+        bucket = _prefix_bucket(count * patch, patch)
+        if bucket is None or prefix_wrap.disabled:
+            return prefix_kv(prefix_state, prefix_positions)
+        size = bucket // patch
+        layers = prefix_wrap(_pad_time(prefix_state, size), _pad_time(prefix_positions, size))
+        return [(kp[:, :count], vp[:, :count]) for kp, vp in layers]
+
+    def project_context_with_prefix_graph(conditions):
+        if (
+            model.training
+            or kv_wrap.disabled
+            or not conditions.text.is_cuda
+            or getattr(model, 'peft_config', None) is not None
+            or len(model.blocks) == 0
+        ):
+            return original(conditions)
+        flags = torch.stack((
+            conditions.text_mask.any(),
+            conditions.speaker_mask.any(),
+            conditions.voice_mask.any(),
+            conditions.style_mask.any(),
+            conditions.prefix_mask.any(),
+        ))
+        present = tuple(bool(v) for v in flags.tolist())
+        if not present[4]:
+            return original(conditions)
+        t_len = int(conditions.text.shape[1])
+        v_len = int(conditions.voice.shape[1])
+        s_len = int(conditions.style.shape[1])
+        t_b = _bucket_len(t_len, _TEXT_BUCKETS)
+        v_b = _bucket_len(v_len, _CAPTION_BUCKETS) if present[2] else 1
+        s_b = _bucket_len(s_len, _CAPTION_BUCKETS) if present[3] else 1
+        text_in = F.pad(conditions.text, (0, 0, 0, t_b - t_len)) if t_b > t_len else conditions.text
+        spk_in = conditions.speaker if present[1] else conditions.speaker[:, :1]
+        voice_in = (
+            (F.pad(conditions.voice, (0, 0, 0, v_b - v_len)) if v_b > v_len else conditions.voice)
+            if present[2] else conditions.voice[:, :1]
+        )
+        style_in = (
+            (F.pad(conditions.style, (0, 0, 0, s_b - s_len)) if s_b > s_len else conditions.style)
+            if present[3] else conditions.style[:, :1]
+        )
+        static_layers = model._project_context_static(
+            text_in, spk_in, voice_in, style_in, present[:4]
+        )
+        attn0 = model.blocks[0].attention
+        head_shape = (attn0.heads, attn0.head_dim)
+        spk_zeros = (
+            conditions.speaker.new_zeros((*conditions.speaker.shape[:2], *head_shape))
+            if not present[1] else None
+        )
+        voice_zeros = (
+            conditions.voice.new_zeros((*conditions.voice.shape[:2], *head_shape))
+            if not present[2] else None
+        )
+        style_zeros = (
+            conditions.style.new_zeros((*conditions.style.shape[:2], *head_shape))
+            if not present[3] else None
+        )
+        prefix_kvs = prefix_layers(conditions.prefix, conditions.prefix_positions)
+        result = []
+        for layer, (kp, vp) in zip(static_layers, prefix_kvs):
+            kt, vt = layer[0][:, :t_len], layer[1][:, :t_len]
+            ks, vs = (layer[2], layer[3]) if present[1] else (spk_zeros, spk_zeros)
+            kv_c, vv_c = (
+                (layer[4][:, :v_len], layer[5][:, :v_len]) if present[2] else (voice_zeros, voice_zeros)
+            )
+            kst, vst = (
+                (layer[6][:, :s_len], layer[7][:, :s_len]) if present[3] else (style_zeros, style_zeros)
+            )
+            result.append((kt, vt, ks, vs, kv_c, vv_c, kst, vst, kp, vp))
+        return result
+
+    project_context_with_prefix_graph._v5_cont_graph_wrapped = True
+    project_context_with_prefix_graph._original = original
+    model.project_context = project_context_with_prefix_graph
+    return prefix_wrap
+
+
+def prewarm_v5(
+    model,
+    buckets: tuple[int, ...] = (32,),
+    speaker_tokens: tuple[int, ...] = (),
+    log=None,
+) -> float:
+    """Pre-capture lightweight v5 CUDA graphs (speaker-independent text & duration
+    encoders for common short/medium text buckets) so the first line skips the main
+    capture stall without pinning extra VRAM for unused buckets or speaker widths.
+    """
+    if not (hasattr(model, '_encode_text_bucketed') and getattr(model, 'device', None) is not None):
+        return 0.0
+    if model.device.type != 'cuda':
+        return 0.0
+    from irodori_tts_v5.conditions import Conditions
+
+    t0 = time.perf_counter()
+    dev = model.device
+    dtype = model.dtype
+    cfg = model.cfg
+    empty_cap = torch.zeros((1, 1, cfg.caption_dim), device=dev, dtype=dtype)
+    empty_mask = torch.zeros((1, 1), dtype=torch.bool, device=dev)
+    empty_pref = torch.zeros((1, 1, cfg.prefix_dim), device=dev, dtype=dtype)
+    empty_pos = torch.zeros((1, 1), dtype=torch.long, device=dev)
+    target_start = torch.zeros((1,), dtype=torch.long, device=dev)
+    zero_spk_vec = torch.zeros((1, cfg.speaker_dim), device=dev, dtype=dtype)
+    zero_cap_vec = torch.zeros((1, cfg.caption_dim), device=dev, dtype=dtype)
+    dp = getattr(model, 'duration_predictor', None)
+    speakers = [
+        (
+            torch.zeros((1, n, cfg.speaker_dim), device=dev, dtype=dtype),
+            torch.ones((1, n), dtype=torch.bool, device=dev),
+        )
+        for n in speaker_tokens
+        if n > 0
+    ]
+
+    with torch.inference_mode():
+        for b in buckets:
+            ids = torch.ones((1, b), dtype=torch.long, device=dev)
+            mask = torch.ones((1, b), dtype=torch.bool, device=dev)
+            text_state = model._encode_text_bucketed(ids, mask)
+            if dp is not None and hasattr(dp, '_encode_duration_tokens'):
+                dp._encode_duration_tokens(text_state, zero_spk_vec, zero_cap_vec, zero_cap_vec)
+            if speakers and hasattr(model, '_project_context_static'):
+                for spk, spk_mask in speakers:
+                    cond = Conditions(
+                        text=text_state, text_mask=mask,
+                        speaker=spk, speaker_mask=spk_mask,
+                        voice=empty_cap, voice_mask=empty_mask,
+                        style=empty_cap, style_mask=empty_mask,
+                        prefix=empty_pref, prefix_mask=empty_mask,
+                        prefix_positions=empty_pos, target_start=target_start,
+                    )
+                    model.project_context(cond)
+        torch.cuda.synchronize()
+    del empty_cap, empty_mask, empty_pref, empty_pos, target_start, zero_spk_vec, zero_cap_vec, speakers
+    torch.cuda.empty_cache()
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if log is not None:
+        log(f'[cuda-graph] prewarmed v5 buckets {buckets} ({elapsed_ms:.0f} ms)')
+    return elapsed_ms
+
+
 def install(model, log=None):
     """Graph the text/caption encoders, the duration predictor and the context
     KV projection of ``model``.
@@ -221,18 +551,29 @@ def install(model, log=None):
     if hasattr(model, 'project_context'):
         # Irodori-TTS v5: bucketed text encoder, duration SwiGLU blocks, and 12-layer static KV projections.
         if hasattr(model, '_encode_text_bucketed'):
-            text_wrap = GraphedCall(model._encode_text_bucketed, 'v5_text_encoder', max_graphs=12, log=log)
+            text_wrap = GraphedCall(model._encode_text_bucketed, 'v5_text_encoder', max_graphs=8, log=log)
             model._encode_text_bucketed = text_wrap
             wrappers['text_encoder'] = text_wrap
         predictor = getattr(model, 'duration_predictor', None)
         if predictor is not None and hasattr(predictor, '_encode_duration_tokens'):
-            dp_wrap = GraphedCall(predictor._encode_duration_tokens, 'v5_duration_tokens', max_graphs=12, log=log)
+            dp_wrap = GraphedCall(predictor._encode_duration_tokens, 'v5_duration_tokens', max_graphs=8, log=log)
             predictor._encode_duration_tokens = dp_wrap
             wrappers['duration_predictor'] = dp_wrap
+            if hasattr(predictor, 'sum_token_frames') and hasattr(predictor, '_frames'):
+                tail_wrap = _install_v5_duration_tail(predictor, log=log)
+                if tail_wrap is not None:
+                    wrappers['duration_tail'] = tail_wrap
         if hasattr(model, '_project_context_static'):
-            kv_wrap = GraphedCall(model._project_context_static, 'v5_context_kv', max_graphs=12, log=log)
+            kv_wrap = GraphedCall(model._project_context_static, 'v5_context_kv', max_graphs=8, log=log)
             model._project_context_static = kv_wrap
+            prefix_kv_wrap = _install_v5_continuation_project_context(model, kv_wrap, log=log)
             wrappers['context_kv'] = kv_wrap
+            if prefix_kv_wrap is not None:
+                wrappers['prefix_kv'] = prefix_kv_wrap
+        if hasattr(model, 'encode_prefix') and hasattr(model, 'prefix_encoder'):
+            prefix_wrap = _install_v5_prefix_encoder(model, log=log)
+            if prefix_wrap is not None:
+                wrappers['prefix_encoder'] = prefix_wrap
         return wrappers
 
     predictor = getattr(model, 'duration_predictor', None)

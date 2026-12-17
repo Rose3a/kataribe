@@ -934,6 +934,22 @@ class TrtBackend:
                 unload_after=vram_trim.unload_after_seconds(low_vram) or None)
             print(f"[trt] moved {moved / 2**20:.0f} MB of plan-duplicated weights to CPU RAM",
                   file=sys.stderr, flush=True)
+        if (
+            self.generation == "v5"
+            and self.graphs
+            and os.environ.get("IRODORI_CUDA_GRAPH_PREWARM", "1") != "0"
+        ):
+            import cuda_graphs
+            def _prewarm():
+                with torch.cuda.stream(self.stream):
+                    return cuda_graphs.prewarm_v5(self.runtime.model)
+            try:
+                prewarm_ms = self._worker.run(_prewarm)
+                print(f"[trt] v5 CUDA graph prewarm: {prewarm_ms:.0f} ms",
+                      file=sys.stderr, flush=True)
+            except Exception as exc:  # noqa: BLE001 - lazy capture still works
+                print(f"[trt] v5 CUDA graph prewarm skipped: {exc}",
+                      file=sys.stderr, flush=True)
 
     def _synthesize_on_stream(self, request, log_fn, length_check="off"):
         with torch.cuda.stream(self.stream):
