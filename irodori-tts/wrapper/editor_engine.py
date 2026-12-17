@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -134,6 +135,9 @@ class EditorAdapter:
         self._prewarm_scheduled = False
         self.logs = deque(maxlen=80)
         self._phase_marks = []
+        self._runtime_phase_ms = []
+        self._timing_history = deque(maxlen=12)
+        self._timing_seq = 0
         # 口パクのタイムラインを ASR で作るための生成音声キャッシュ（直近数件）
         self._wav_cache = deque(maxlen=6)
         self.timeline_reader = AsrTimeline()
@@ -583,6 +587,8 @@ class EditorAdapter:
             self.logs = deque(maxlen=80)
         if not hasattr(self, "_phase_marks"):
             self._phase_marks = []
+        if not hasattr(self, "_runtime_phase_ms"):
+            self._runtime_phase_ms = []
         phase_percent = {
             "start synthesize": 76,
             "prepare_lora": 77,
@@ -603,13 +609,88 @@ class EditorAdapter:
         matched = next((phase for phase in phase_percent if phase in message), None)
         if matched is None and "total_to_decode" in message:
             matched = "total_to_decode"
+        rt_match = re.search(r"\[runtime\]\s+([a-z_]+)(?:\s*\([^)]*\))?:\s*([0-9.]+)\s*(ms|s)\b", message)
         with self.progress_lock:
             self.logs.append(message)
             current = self.progress["percent"]
             self._phase_marks.append((matched, stamped))
+            if rt_match:
+                stage_name = rt_match.group(1)
+                stage_val = float(rt_match.group(2)) * (1000.0 if rt_match.group(3) == "s" else 1.0)
+                if stage_name != "total_to_decode":
+                    self._runtime_phase_ms.append((stage_name, stage_val))
         percent = next((value for phase, value in phase_percent.items() if phase in message), current)
         console_ui.stage(message)
         self._set_progress(message, percent)
+
+    @staticmethod
+    def _vram_snapshot():
+        torch = sys.modules.get("torch")
+        try:
+            if torch is None or not torch.cuda.is_available():
+                return None
+            free, total = torch.cuda.mem_get_info()
+            mb = 1024 * 1024
+            return {
+                "usedMb": int((total - free) // mb),
+                "totalMb": int(total // mb),
+                "reservedMb": int(torch.cuda.memory_reserved() // mb),
+                "peakMb": int(torch.cuda.max_memory_allocated() // mb),
+                "allocMb": int(torch.cuda.memory_allocated() // mb),
+            }
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _group_phase_ms(raw_phases, total_ms):
+        """フェーズ計測を 前処理 / 言語予測 / 生成 / デコード の4カテゴリに集約する。"""
+        buckets = {
+            "preprocess": {"key": "preprocess", "label": "前処理", "ms": 0.0, "details": []},
+            "duration": {"key": "duration", "label": "言語予測", "ms": 0.0, "details": []},
+            "generate": {"key": "generate", "label": "生成", "ms": 0.0, "details": []},
+            "decode": {"key": "decode", "label": "デコード", "ms": 0.0, "details": []},
+        }
+        mapping = {
+            "start synthesize": "preprocess",
+            "start_synthesize": "preprocess",
+            "prepare_lora": "preprocess",
+            "tokenize_text": "preprocess",
+            "tokenize": "preprocess",
+            "prepare_reference": "preprocess",
+            "prepare_continuation": "preprocess",
+            "encode_prefix": "preprocess",
+            "predict_duration": "duration",
+            "sample_rf": "generate",
+            "sample_meanflow": "generate",
+            "sample_pdd": "generate",
+            "unpatchify_latent": "generate",
+            "decode_latent": "decode",
+            "silentcipher_watermark": "decode",
+            "done synthesize": "decode",
+            "done_synthesize": "decode",
+        }
+        for name, ms in raw_phases:
+            if name in ("total_to_decode",):
+                continue
+            key = mapping.get(name, "preprocess")
+            buckets[key]["ms"] += float(ms)
+            buckets[key]["details"].append({"name": name, "ms": round(float(ms), 1)})
+        # ランタイム計測合計と壁時計合計の差（WAV書出・前後処理など）は前処理へ補正する
+        summed = sum(b["ms"] for b in buckets.values())
+        if total_ms > summed + 0.5:
+            diff = total_ms - summed
+            buckets["preprocess"]["ms"] += diff
+            buckets["preprocess"]["details"].append({"name": "overhead", "ms": round(diff, 1)})
+        result = []
+        for key in ("preprocess", "duration", "generate", "decode"):
+            entry = buckets[key]
+            result.append({
+                "key": entry["key"],
+                "label": entry["label"],
+                "ms": round(entry["ms"], 1),
+                "details": entry["details"],
+            })
+        return result
 
     def _report_synthesis(self, speaker_name, query, wav, started):
         """生成の計測値を1行にまとめる（デバッグ時はコンソールにも流れる）。"""
@@ -617,12 +698,16 @@ class EditorAdapter:
         audio_seconds = _wav_seconds(wav)
         with self.progress_lock:
             marks = list(self._phase_marks)
+            runtime_ms = list(getattr(self, "_runtime_phase_ms", []))
         phases = []
+        wall_phase_ms = []
         previous = started
         for label, stamped in marks:
             if label is None:
                 continue
-            phases.append(f"{label}={max(0.0, stamped - previous):.2f}s")
+            delta_s = max(0.0, stamped - previous)
+            phases.append(f"{label}={delta_s:.2f}s")
+            wall_phase_ms.append((label, delta_s * 1000.0))
             previous = stamped
         text = str(query.get("irodori_text") or query.get("kana") or "")
         if wav:
@@ -630,6 +715,7 @@ class EditorAdapter:
         with self.state_lock:
             backend = self.settings.get("backend")
             model = self.settings.get("model")
+            codec_decoder = self.settings.get("codec_decoder")
         audio_text = f"{audio_seconds:.2f}s" if audio_seconds else "unknown"
         rtf = f"{elapsed / audio_seconds:.2f}x" if audio_seconds else "-"
         speaker_label = speaker_name or "話者なし"
@@ -661,8 +747,46 @@ class EditorAdapter:
             audio=audio_seconds or None, rtf=(elapsed / audio_seconds if audio_seconds else None),
             chars=len(text), steps=query.get("irodori_steps"), backend=backend, model=model,
             seed=query.get("irodori_seed"), phases=phases)
+        total_ms = round(elapsed * 1000.0, 1)
+        raw_phases = runtime_ms if runtime_ms else wall_phase_ms
+        groups = self._group_phase_ms(raw_phases, total_ms)
         with self.progress_lock:
             self.logs.append(line)
+            if not hasattr(self, "_timing_history"):
+                self._timing_history = deque(maxlen=12)
+                self._timing_seq = 0
+            self._timing_seq += 1
+            self._timing_history.appendleft({
+                "id": self._timing_seq,
+                "timestamp": time.time(),
+                "text": text,
+                "speaker": speaker_label,
+                "backend": backend,
+                "model": model,
+                "codecDecoder": codec_decoder,
+                "steps": query.get("irodori_steps"),
+                "continuation": bool(query.get("irodori_context_audio")),
+                "totalMs": total_ms,
+                "audioSec": round(audio_seconds, 3) if audio_seconds else None,
+                "rtf": round(elapsed / audio_seconds, 4) if audio_seconds else None,
+                "groups": groups,
+                "rawPhases": [{"name": n, "ms": round(float(m), 1)} for n, m in raw_phases],
+                "vram": self._vram_snapshot(),
+            })
+
+    def timings(self):
+        """直近の生成計測履歴（速度検証パネル用）。"""
+        with self.progress_lock:
+            items = list(getattr(self, "_timing_history", ()))
+        with self.state_lock:
+            settings = dict(self.settings)
+        return {
+            "items": items,
+            "backend": settings.get("backend"),
+            "model": settings.get("model"),
+            "codecDecoder": settings.get("codec_decoder"),
+            "vram": self._vram_snapshot(),
+        }
 
     # ------------------------------------------------------------------
     # 口パク用タイムライン（ASR）
@@ -1322,8 +1446,15 @@ class EditorAdapter:
                         self.logs = deque(maxlen=80)
                     self.logs.clear()
                     self._phase_marks = []
+                    self._runtime_phase_ms = []
                 self._set_progress("validating synthesis", 0)
                 debug_metrics.vram_begin()
+                torch_mod = sys.modules.get("torch")
+                if torch_mod is not None and torch_mod.cuda.is_available():
+                    try:
+                        torch_mod.cuda.reset_peak_memory_stats()
+                    except Exception:  # noqa: BLE001
+                        pass
                 wav = self._synthesize(query, speaker_id)
                 self._remember_take(take_key, query, speaker_id, wav)
                 return wav
@@ -1576,6 +1707,10 @@ class EditorHandler(Handler):
             if not self._authorized():
                 return self._json(403, {"detail": "invalid local origin/session"})
             self._json(200, self.adapter.status())
+        elif path == "/irodori/timings":
+            if not self._authorized():
+                return self._json(403, {"detail": "invalid local origin/session"})
+            self._json(200, self.adapter.timings())
         elif path == "/irodori/storage":
             if not self._authorized():
                 return self._json(403, {"detail": "invalid local origin/session"})

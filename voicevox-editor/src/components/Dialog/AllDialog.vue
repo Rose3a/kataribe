@@ -38,6 +38,7 @@
   <PresetManageDialog v-model:dialogOpened="isPresetManageDialogOpenComputed" />
   <HelpDialog v-model:dialogOpened="isHelpDialogOpenComputed" />
   <SpeakerTrainDialog v-model:dialogOpened="isSpeakerTrainDialogOpenComputed" />
+  <IrodoriInspectDialog />
 </template>
 
 <script setup lang="ts">
@@ -59,6 +60,7 @@ import ExportSongAudioDialog from "@/components/Dialog/ExportSongAudioDialog/Con
 import PresetManageDialog from "@/components/Dialog/PresetManageDialog.vue";
 import HelpDialog from "@/components/Dialog/HelpDialog/HelpDialog.vue";
 import SpeakerTrainDialog from "@/components/Dialog/SpeakerTrainDialog.vue";
+import IrodoriInspectDialog from "@/components/Dialog/IrodoriInspectDialog.vue";
 import { useStore } from "@/store";
 import { filterCharacterInfosByStyleType } from "@/store/utility";
 

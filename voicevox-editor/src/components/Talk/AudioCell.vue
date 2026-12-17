@@ -238,6 +238,7 @@ import {
   clampAutoRetakeCount,
   IRODORI_MAX_AUTO_RETAKE_COUNT,
   irodoriV5,
+  openIrodoriInspectDialog,
 } from "@/domain/irodori";
 import {
   applyV5BracketTag,
@@ -1009,6 +1010,17 @@ const contextMenudata = computed<MenuItemData[]>(() => [
   ...(irodoriV5.value ? v5TagMenuItems : [emojiMenuItem]),
   { type: "separator" },
   ...baseContextMenuActions.value,
+  { type: "separator" },
+  {
+    type: "button",
+    label: "速度検証・語彙確認...",
+    disableWhenUiLocked: false,
+    onClick: () => {
+      contextMenu.value?.hide();
+      void pushAudioTextIfNeeded();
+      openIrodoriInspectDialog(props.audioKey);
+    },
+  },
 ]);
 /**
  * コンテキストメニューの開閉によりFocusやBlurが発生する可能性のある間は`true`。

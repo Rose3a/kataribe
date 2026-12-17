@@ -637,3 +637,100 @@ export type IrodoriSpeakerTrainStatus = {
   /** 「保存して終える」を押した。 */
   stopRequested: boolean;
 };
+
+/** 速度検証・語彙確認ダイアログの対象 AudioKey（null で非表示）。 */
+export const irodoriInspectAudioKey = ref<string | null>(null);
+
+export function openIrodoriInspectDialog(audioKey: string): void {
+  irodoriInspectAudioKey.value = audioKey;
+}
+
+export function closeIrodoriInspectDialog(): void {
+  irodoriInspectAudioKey.value = null;
+}
+
+export type IrodoriTimingPhaseDetail = {
+  name: string;
+  ms: number;
+};
+
+export type IrodoriTimingGroup = {
+  key: "preprocess" | "duration" | "generate" | "decode";
+  label: string;
+  ms: number;
+  details: IrodoriTimingPhaseDetail[];
+};
+
+export type IrodoriTimingVram = {
+  usedMb: number;
+  totalMb: number;
+  reservedMb: number;
+  peakMb: number;
+  allocMb: number;
+};
+
+export type IrodoriTimingRecord = {
+  id: number;
+  timestamp: number;
+  text: string;
+  speaker: string;
+  backend: string | null;
+  model: string | null;
+  codecDecoder?: string | null;
+  steps?: number | null;
+  continuation?: boolean;
+  totalMs: number;
+  audioSec: number | null;
+  rtf: number | null;
+  groups: IrodoriTimingGroup[];
+  rawPhases: IrodoriTimingPhaseDetail[];
+  vram: IrodoriTimingVram | null;
+};
+
+export type IrodoriTimingsResponse = {
+  items: IrodoriTimingRecord[];
+  backend: string | null;
+  model: string | null;
+  codecDecoder?: string | null;
+  vram: IrodoriTimingVram | null;
+};
+
+export type IrodoriTokenItem =
+  | { split: true }
+  | {
+      split?: false;
+      text: string;
+      id: number;
+      score: number;
+      low: boolean;
+      tag?: boolean;
+      changed?: boolean;
+      from?: string;
+    };
+
+export type IrodoriTokenizeResultItem = {
+  text: string;
+  original: IrodoriTokenItem[];
+  tokens: IrodoriTokenItem[];
+};
+
+export type IrodoriTokenizeResponse = {
+  available: boolean;
+  source: string;
+  threshold: number | null;
+  applies: boolean;
+  listed: boolean;
+  bunsetsu: boolean;
+  results: IrodoriTokenizeResultItem[];
+  preparedTexts?: string[];
+};
+
+export type IrodoriTokenizeRequest = {
+  texts: string[];
+  apply_reading?: boolean;
+  english_reading?: IrodoriEnglishReading;
+  english_spacing?: IrodoriEnglishSpacing;
+  kana_style?: IrodoriKanaStyle;
+  token_split?: IrodoriTokenSplit;
+  acting_tags?: boolean;
+};

@@ -17,6 +17,9 @@ import type {
   IrodoriSpeakerTrainStatus,
   IrodoriStatus,
   IrodoriStorageStatus,
+  IrodoriTimingsResponse,
+  IrodoriTokenizeRequest,
+  IrodoriTokenizeResponse,
 } from "@/domain/irodori";
 
 const SESSION_TIMEOUT_MS = 5000;
@@ -369,4 +372,39 @@ export async function cancelSpeakerTrain(
       body: {},
     }),
   );
+}
+
+/** 直近の生成速度計測（フェーズ別タイムライン・VRAM）を取る。 */
+export async function fetchIrodoriTimings(
+  endpoint: string,
+): Promise<IrodoriTimingsResponse> {
+  const response = await irodoriRequest(endpoint, "/irodori/timings", {
+    timeoutMs: 10000,
+  });
+  if (!response.ok) {
+    throw new Error(`計測履歴の取得に失敗しました (${response.status})`);
+  }
+  return (await response.json()) as IrodoriTimingsResponse;
+}
+
+/** セリフのトークン分割・語彙分割結果を取る。 */
+export async function fetchIrodoriTokens(
+  endpoint: string,
+  request: IrodoriTokenizeRequest,
+): Promise<IrodoriTokenizeResponse> {
+  const response = await irodoriRequest(endpoint, "/irodori/tokenize", {
+    method: "POST",
+    body: request,
+    timeoutMs: 15000,
+  });
+  if (!response.ok) {
+    let detail = await response.text();
+    try {
+      detail = (JSON.parse(detail) as { detail?: string }).detail ?? detail;
+    } catch {
+      /* keep raw text */
+    }
+    throw new Error(detail || `語彙確認に失敗しました (${response.status})`);
+  }
+  return (await response.json()) as IrodoriTokenizeResponse;
 }

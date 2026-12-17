@@ -1590,19 +1590,46 @@ class Handler(BaseHTTPRequestHandler):
                 texts = body.get("texts") if isinstance(body, dict) else None
                 adapter = getattr(self, "adapter", None)
                 model_gen = getattr(adapter, "model_generation", None)
-                max_chars = MAX_TEXT_CHARS_V5 if model_gen == "v5" else MAX_TEXT_CHARS
+                is_v5 = model_gen == "v5"
+                max_chars = MAX_TEXT_CHARS_V5 if is_v5 else MAX_TEXT_CHARS
                 if (not isinstance(texts, list) or len(texts) > 20
                         or not all(isinstance(t, str) and len(t) <= max_chars for t in texts)):
                     raise ValueError(f"texts は {max_chars} 文字以内の文字列の配列（20件まで）で指定してください")
+                apply_reading = bool(body.get("apply_reading", False)) if isinstance(body, dict) else False
+                effective_texts = list(texts)
+                if apply_reading:
+                    default_eng = "off" if is_v5 else "katakana"
+                    reading_opts = {
+                        "english": str(body.get("english_reading") or default_eng),
+                        "spacing": str(body.get("english_spacing") or "keep"),
+                        "kana_style": str(body.get("kana_style") or "katakana"),
+                    }
+                    acting_flag = bool(body.get("acting_tags", getattr(adapter, "acting_tags", True))) and not is_v5
+                    convert_kwargs = {**reading_opts, "preserve_tags": True} if is_v5 else reading_opts
+                    effective_texts = [
+                        READING_DICTIONARY.convert(
+                            clean_pasted_text(str(t), acting_flag, preserve_tags=is_v5),
+                            **convert_kwargs,
+                        )
+                        for t in texts
+                    ]
                 # アダプタが無い（テストなど）・モデル未読み込みなら既定のトークナイザで分ける
                 tokenizer = getattr(adapter, "text_tokenizer", lambda: None)()
                 # 合成と同じ境目で分ける（モデル未読み込みなら既定のトークナイザで表示する）
-                threshold = threshold_value(getattr(adapter, "token_split_threshold",
-                                                    DEFAULT_TOKEN_SPLIT_THRESHOLD))
+                line_token_split = str(body.get("token_split") or "on") if isinstance(body, dict) else "on"
+                if line_token_split == "off":
+                    threshold = None
+                    bunsetsu = False
+                else:
+                    threshold = threshold_value(getattr(adapter, "token_split_threshold",
+                                                        DEFAULT_TOKEN_SPLIT_THRESHOLD))
+                    bunsetsu = bool(getattr(adapter, "token_split_bunsetsu", False))
                 repo = getattr(adapter, "text_tokenizer_repo", None) if tokenizer is not None else None
-                bunsetsu = bool(getattr(adapter, "token_split_bunsetsu", False))
-                self._json(200, describe_tokens(texts, tokenizer, threshold, repo,
-                                                bunsetsu=bunsetsu, model_generation=model_gen))
+                payload = describe_tokens(effective_texts, tokenizer, threshold, repo,
+                                          bunsetsu=bunsetsu, model_generation=model_gen)
+                if apply_reading:
+                    payload["preparedTexts"] = effective_texts
+                self._json(200, payload)
                 return
             self._json(404, {"detail": "Not Found"})
         except RequestBodyError as exc:

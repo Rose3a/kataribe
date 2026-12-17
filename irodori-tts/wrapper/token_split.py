@@ -695,6 +695,7 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
 
     def pieces(text, encoder, by_bunsetsu=False):
         tokens = []
+        cursor = 0
         for index, part in enumerate(text.split(SPLIT_MARK)):
             if index:
                 tokens.append({"split": True})
@@ -720,8 +721,39 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
                         is_low = not is_tagged and token_id in listed[1]
                     else:
                         is_low = low is not None and not is_tagged and _splits(piece, score, threshold)
-                    tokens.append({"text": piece, "id": token_id, "score": round(score, 2), "low": is_low})
+                    tokens.append({
+                        "text": piece,
+                        "id": token_id,
+                        "score": round(score, 2),
+                        "low": is_low,
+                        "tag": is_tagged,
+                        "_span": (cursor + start, cursor + end),
+                    })
+                cursor += len(sub)
         return tokens
+
+    def finalize(orig_tokens, split_tokens):
+        orig_exact = {}
+        orig_ranges = []
+        for tok in orig_tokens:
+            span = tok.pop("_span", None)
+            if span is not None:
+                orig_exact[span] = tok["text"]
+                orig_ranges.append((span[0], span[1], tok["text"]))
+        if split_tokens is orig_tokens:
+            return orig_tokens, orig_tokens
+        for tok in split_tokens:
+            span = tok.pop("_span", None)
+            if span is None:
+                continue
+            if span not in orig_exact:
+                tok["changed"] = True
+                s, e = span
+                for os_, oe_, otext in orig_ranges:
+                    if os_ <= s and e <= oe_:
+                        tok["from"] = otext
+                        break
+        return orig_tokens, split_tokens
 
     results = []
     for text in texts:
@@ -729,8 +761,9 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
         original = pieces(text, tokenizer)
         split = low is not None or listed is not None or bunsetsu
         encoder = low if low is not None else "listed" if listed is not None else tokenizer
-        results.append({"text": text, "original": original,
-                        "tokens": pieces(text, encoder, bunsetsu) if split else original})
+        split_tokens = pieces(text, encoder, bunsetsu) if split else original
+        original, split_tokens = finalize(original, split_tokens)
+        results.append({"text": text, "original": original, "tokens": split_tokens})
     return {"available": True, "source": source, "threshold": threshold,
             "applies": low is not None or listed is not None, "listed": listed is not None,
             "bunsetsu": bool(bunsetsu), "results": results}

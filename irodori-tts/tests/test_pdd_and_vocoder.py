@@ -177,5 +177,36 @@ class VocoderAndEditorDefaultsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 adapter.configure({"codec_decoder": "bogus"})
 
+    def test_timing_grouping_and_history_endpoint_shape(self):
+        groups = editor_engine.EditorAdapter._group_phase_ms(
+            [
+                ("tokenize_text", 5.0),
+                ("prepare_reference", 2.0),
+                ("predict_duration", 15.0),
+                ("sample_rf", 80.0),
+                ("decode_latent", 70.0),
+            ],
+            total_ms=190.0,
+        )
+        by_key = {g["key"]: g for g in groups}
+        self.assertEqual([g["key"] for g in groups], ["preprocess", "duration", "generate", "decode"])
+        # preprocess gets 5 + 2 + 18ms overhead = 25ms
+        self.assertAlmostEqual(by_key["preprocess"]["ms"], 25.0, places=1)
+        self.assertAlmostEqual(by_key["duration"]["ms"], 15.0, places=1)
+        self.assertAlmostEqual(by_key["generate"]["ms"], 80.0, places=1)
+        self.assertAlmostEqual(by_key["decode"]["ms"], 70.0, places=1)
+        # _vram_snapshot() must work without NameError even when torch is or isn't loaded.
+        snap = editor_engine.EditorAdapter._vram_snapshot()
+        self.assertTrue(snap is None or "allocMb" in snap)
+
+        # v5 defaults english_reading to off, v4 keeps katakana; READING_DICTIONARY.convert accepts those kwargs.
+        opts_v5, _ = voicevox_engine._reading_options({}, is_v5=True)
+        opts_v4, _ = voicevox_engine._reading_options({}, is_v5=False)
+        self.assertEqual(opts_v5["english"], "off")
+        self.assertEqual(opts_v4["english"], "katakana")
+        converted = voicevox_engine.READING_DICTIONARY.convert("Hello World", **opts_v5, preserve_tags=True)
+        self.assertEqual(converted, "Hello World")
+
+
 if __name__ == "__main__":
     unittest.main()
