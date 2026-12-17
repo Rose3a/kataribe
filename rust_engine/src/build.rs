@@ -52,9 +52,10 @@ fn spec(stem: &str) -> Option<(bool, bool, i32, fn(&str, &[i64]) -> Option<Profi
         }),
         "watermark" => (true, true, 3, |n, d| p(n, &[1, 1, d[2], 1], &[1, 1, d[2], 220], &[1, 1, d[2], 700])),
         "codec_encoder" => (false, false, 3, |n, _| p(n, &[1, 1, 1920], &[1, 1, 1920 * 250], &[1, 1, 1920 * 780])),
-        // Distilled 2D FP16 codec (w768-48k): level 5 fuses Snake into a single kernel (~2.5x faster).
-        "codec_decoder_w768_48k" => (true, true, 5, |n, _| p(n, &[1, 1, 32], &[1, 200, 32], &[1, 750, 32])),
-        "codec_decoder_w384_48k" | "codec_decoder" => (true, true, 3, |n, _| p(n, &[1, 1, 32], &[1, 200, 32], &[1, 750, 32])),
+        // 2D FP16 codecs (w768-48k, and the full one since trt_codec.FULL_PRECISION): level 5 fuses the Snake ops
+        // into single kernels (w768 ~2.5x, full ~1.3x faster). A 1-D full ONNX from an older export also builds fine.
+        "codec_decoder_w768_48k" | "codec_decoder" => (true, true, 5, |n, _| p(n, &[1, 1, 32], &[1, 200, 32], &[1, 750, 32])),
+        "codec_decoder_w384_48k" => (true, true, 3, |n, _| p(n, &[1, 1, 32], &[1, 200, 32], &[1, 750, 32])),
         "dit" | "dit_fp8" => (true, true, 3, dit_profile),
         // Irodori-TTS v5 (tools/export_v5_model.py): everything around the DiT, whose plan is the Python engine's.
         "v5_text" => (true, true, 3, |n, _| p(n, &[1, 2], &[1, 64], &[1, 1024])),
@@ -195,7 +196,8 @@ mod fp8_build_tests {
         assert!(s768 && t768 && opt768 == 5);
         let (s384, t384, opt384, _) = spec("codec_decoder_w384_48k").expect("w384 spec");
         assert!(s384 && t384 && opt384 == 3);
+        // the full codec is exported in 2-D too (trt_codec.FULL_PRECISION): level 5
         let (sf, tf, optf, _) = spec("codec_decoder").expect("full spec");
-        assert!(sf && tf && optf == 3);
+        assert!(sf && tf && optf == 5);
     }
 }

@@ -159,8 +159,14 @@ pub fn codec_plan_stem(variant: &str) -> &'static str {
 }
 
 /// Inspect `<cache>/trt-codec/*/ready.json` and return the best cached `codec_fp16.plan` for `variant`.
-/// For distilled variants like `w768-48k`, prefers `precision == "fp16_2d_o5"` over 1D FP32 Snake, then newest mtime.
+/// Prefers `precision == "fp16_2d_o5"` (the 2-D level-5 export) over the older 1-D plans, then newest mtime.
+/// Plans of another TensorRT version than this engine's are skipped.
 fn search_python_trt_codec_cache(cache_dir: &std::path::Path, variant: &str) -> Option<PathBuf> {
+    search_python_trt_codec_cache_ranked(cache_dir, variant).map(|(_, p)| p)
+}
+
+/// `search_python_trt_codec_cache` with the rank of the plan found (2 = the 2-D level-5 export).
+fn search_python_trt_codec_cache_ranked(cache_dir: &std::path::Path, variant: &str) -> Option<(u8, PathBuf)> {
     let rd = std::fs::read_dir(cache_dir).ok()?;
     let mut best: Option<(u8, std::time::SystemTime, PathBuf)> = None;
     for entry in rd.flatten() {
@@ -178,6 +184,9 @@ fn search_python_trt_codec_cache(cache_dir: &std::path::Path, variant: &str) -> 
         if entry_variant != variant {
             continue;
         }
+        if id.get("trt").and_then(|v| v.as_str()).is_some_and(|t| t != fetch_trt::TRT_VERSION) {
+            continue; // a plan of another TensorRT does not load here
+        }
         let precision = id.get("precision").and_then(|v| v.as_str()).unwrap_or("");
         let rank: u8 = if precision == "fp16_2d_o5" { 2 } else { 1 };
         let mtime = std::fs::metadata(&plan).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
@@ -189,7 +198,7 @@ fn search_python_trt_codec_cache(cache_dir: &std::path::Path, variant: &str) -> 
             best = Some((rank, mtime, plan));
         }
     }
-    best.map(|(_, _, p)| p)
+    best.map(|(r, _, p)| (r, p))
 }
 
 /// The codec decoder plan for `variant` ("w768-48k" | "w384-48k" | "full"):
@@ -203,6 +212,14 @@ pub fn codec_search_variant(plans: Option<&std::path::Path>, variant: &str) -> P
     }
     let variant = normalize_codec_decoder(Some(variant)).unwrap_or(DEFAULT_CODEC_DECODER);
     let stem = codec_plan_stem(variant);
+    let cache = std::env::var_os("KATARIBE_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| kataribe_home().join(".cache")).join("trt-codec");
+    // The full codec plan of an install made before the 2-D export (trt_codec.FULL_PRECISION) is 1-D and ~1.3x
+    // slower; the 2-D one the Python engine built for this GPU gives the same audio, so it goes first.
+    if variant == "full" {
+        if let Some((2, found)) = search_python_trt_codec_cache_ranked(&cache, variant) {
+            return found;
+        }
+    }
     let mut c: Vec<PathBuf> = Vec::new();
     if let Some(p) = plans {
         c.push(p.join(format!("{stem}.plan")));
@@ -211,7 +228,6 @@ pub fn codec_search_variant(plans: Option<&std::path::Path>, variant: &str) -> P
     if let Some(found) = c.iter().find(|p| p.exists()) {
         return found.clone();
     }
-    let cache = std::env::var_os("KATARIBE_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| kataribe_home().join(".cache")).join("trt-codec");
     if let Some(found) = search_python_trt_codec_cache(&cache, variant) {
         return found;
     }
@@ -641,6 +657,19 @@ mod codec_decoder_tests {
 
         assert_eq!(search_python_trt_codec_cache(&root, "w768-48k"), Some(d_2d.join("codec_fp16.plan")));
         assert_eq!(search_python_trt_codec_cache(&root, "full"), Some(d_full.join("codec_fp16.plan")));
+        assert_eq!(search_python_trt_codec_cache(&root, "w384-48k"), None);
+
+        // the full codec: the 2-D level-5 plan ranks above the older 1-D one; another TensorRT's plan is skipped
+        let d_full2d = root.join("dddd");
+        let d_other_trt = root.join("eeee");
+        std::fs::create_dir_all(&d_full2d).unwrap();
+        std::fs::create_dir_all(&d_other_trt).unwrap();
+        std::fs::write(d_full2d.join("codec_fp16.plan"), b"full2d").unwrap();
+        std::fs::write(d_full2d.join("ready.json"),
+                       format!(r#"{{"identity":{{"precision":"fp16_2d_o5","trt":"{}"}}}}"#, fetch_trt::TRT_VERSION)).unwrap();
+        std::fs::write(d_other_trt.join("codec_fp16.plan"), b"other").unwrap();
+        std::fs::write(d_other_trt.join("ready.json"), r#"{"identity":{"variant":"w384-48k","precision":"fp16_2d_o5","trt":"10.0.0"}}"#).unwrap();
+        assert_eq!(search_python_trt_codec_cache_ranked(&root, "full"), Some((2, d_full2d.join("codec_fp16.plan"))));
         assert_eq!(search_python_trt_codec_cache(&root, "w384-48k"), None);
         let _ = std::fs::remove_dir_all(&root);
     }

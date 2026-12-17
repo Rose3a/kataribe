@@ -66,21 +66,16 @@ else:
 if "--dit-only" in flags:
     sys.exit(0)
 
-# codec decoder, as trt_codec.build exports it (FP16 module, weight norm removed)
+# codec decoder, as trt_codec.build exports it (2-D FP16 module, weight norm removed; built at level 5)
 sys.path.insert(0, str(box / "irodori-tts" / "wrapper"))
 import torch  # noqa: E402
 import trt_codec  # noqa: E402
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
-weights = trt_codec.codec_weights()
-codec = trt_codec._load_codec(weights, None)
-for module in codec.model.modules():
-    if hasattr(module, "weight_g"):
-        torch.nn.utils.remove_weight_norm(module)
-model = codec.model.half()
+module, latent_dim = trt_codec.full_decoder_export_module(trt_codec.codec_weights())
 with torch.inference_mode():
-    torch.onnx.export(trt_codec._decoder_module(model), torch.zeros(1, 64, codec.latent_dim, device="cuda", dtype=torch.float16),
+    torch.onnx.export(module, torch.zeros(1, 64, latent_dim, device="cuda", dtype=torch.float16),
                       str(out / "codec_decoder.onnx"), dynamo=False, input_names=["latent"], output_names=["audio"],
                       opset_version=18, do_constant_folding=True,
                       dynamic_axes={"latent": {1: "frames"}, "audio": {2: "samples"}})
