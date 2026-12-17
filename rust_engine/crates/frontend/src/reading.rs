@@ -229,6 +229,14 @@ impl BuiltinReadings {
                 words.push((surface, reading));
             }
         }
+        // keep: forms left as written (a kanji-final headword must not match inside a word with okurigana)
+        for k in data.get("keep").and_then(|v| v.as_array()).into_iter().flatten() {
+            let surface = normalize_width(k.as_str().unwrap_or_default());
+            if !surface.is_empty() && !table.contains_key(&surface) {
+                table.insert(surface.clone(), surface.clone());
+                words.push((surface.clone(), surface));
+            }
+        }
         let mut units: Vec<String> = Vec::new();
         let mut unit_table = HashMap::new();
         for e in data.get("units").and_then(|v| v.as_array()).into_iter().flatten() {
