@@ -540,6 +540,18 @@ class V5AdalnPrecompute:
             "count": int(table.shape[0]),
         }
 
+    def begin_times(self, t_values, *, independent: bool = True):
+        steps = t_values.to(device=self.device, dtype=self.dtype)
+        table = self.table(steps)
+        self.state = {
+            "table": table,
+            "steps": steps if self.check else None,
+            "by_batch": {},
+            "n": 0,
+            "independent": bool(independent),
+            "count": int(table.shape[0]),
+        }
+
     def end(self):
         self.state = None
 
@@ -584,14 +596,37 @@ def _install_scale_kv_hook() -> None:
 
 
 def install_v5_sample_hook(model, precompute: V5AdalnPrecompute) -> None:
-    """irodori_tts_v5.rf / generation の sample_euler_rf_cfg をフックし、合成ごとに表を作る。"""
+    """irodori_tts_v5.rf / pdd / generation のサンプラーをフックし、合成ごとに adaLN 表を作る。"""
     if str(V5_RUNTIME_DIR) not in sys.path:
         sys.path.insert(0, str(V5_RUNTIME_DIR))
     from irodori_tts_v5 import generation as v5_gen
+    from irodori_tts_v5 import pdd as v5_pdd
     from irodori_tts_v5 import rf as v5_rf
 
     _install_scale_kv_hook()
     _V5_PRECOMPUTES[id(model)] = precompute
+    if not getattr(v5_pdd.sample_pdd, "_v5_adaln_hooked", False):
+        orig_pdd = v5_pdd.sample_pdd
+
+        def hooked_pdd(m, *args, **kwargs):
+            pre = _V5_PRECOMPUTES.get(id(m))
+            if pre is None:
+                return orig_pdd(m, *args, **kwargs)
+            pdd_steps = int(kwargs.get("steps") or getattr(m, "pdd_steps", 0) or 0)
+            if pdd_steps <= 0:
+                return orig_pdd(m, *args, **kwargs)
+            t_all = v5_pdd.pdd_schedule(pdd_steps, device=pre.device)[:-1].to(m.dtype)
+            pre.begin_times(t_all, independent=True)
+            try:
+                return orig_pdd(m, *args, **kwargs)
+            finally:
+                pre.end()
+
+        hooked_pdd._v5_adaln_hooked = True  # type: ignore[attr-defined]
+        hooked_pdd._original = orig_pdd  # type: ignore[attr-defined]
+        v5_pdd.sample_pdd = hooked_pdd
+        v5_gen.sample_pdd = hooked_pdd
+
     if getattr(v5_rf.sample_euler_rf_cfg, "_v5_adaln_hooked", False):
         return
     original = v5_rf.sample_euler_rf_cfg

@@ -516,22 +516,59 @@ def _read_safetensors_config(path: str | Path) -> dict:
     return json.loads(metadata.get("config_json") or "{}")
 
 
+def _pdd_steps_from_safetensors(path: Path) -> int | None:
+    """Return PDD step count if ``out_proj.weight`` holds multiple velocity heads, else None."""
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(8)
+            if len(raw) != 8:
+                return None
+            header_len = int.from_bytes(raw, "little")
+            if not 0 < header_len <= 64 * 1024 * 1024:
+                return None
+            header = json.loads(handle.read(header_len).decode("utf-8", "replace"))
+    except (OSError, ValueError, TypeError):
+        return None
+    meta = header.get("__metadata__") or {}
+    try:
+        cfg = json.loads(meta.get("config_json") or "{}")
+    except (ValueError, TypeError):
+        cfg = {}
+    latent_dim = int(cfg.get("latent_dim") or 32)
+    entry = header.get("out_proj.weight")
+    if not isinstance(entry, dict) or not entry.get("shape") or latent_dim <= 0:
+        return None
+    out_features = int(entry["shape"][0])
+    if out_features > latent_dim and out_features % latent_dim == 0:
+        return out_features // latent_dim
+    return None
+
+
+def _pdd_steps_from_flow(flow_parameterization: str) -> int | None:
+    raw = str(flow_parameterization or "").strip().lower()
+    if raw.startswith("pdd_") and raw.endswith("step"):
+        body = raw[len("pdd_") : -len("step")]
+        if body.isdigit() and int(body) > 0:
+            return int(body)
+    return None
+
+
 def _resolve_flow_parameterization(checkpoint: str | Path | None) -> tuple[str, str]:
     """(flow_parameterization, 判定元) を返す。
 
     1. 環境変数 ``IRODORI_FLOW_PARAMETERIZATION`` の明示指定
-    2. チェックポイントの safetensors ヘッダ ``config_json``（重みは読まない）
+    2. チェックポイントの safetensors ヘッダ（PDD 多頭 out_proj / ``config_json``）
     3. 判定できない場合は RF とみなす
-
-    MeanFlow 蒸留モデルだけが ``config_json`` に ``meanflow`` を持ち、RF モデルは
-    鍵そのものが無い（= ``rf_velocity``）。
     """
     override = os.environ.get("IRODORI_FLOW_PARAMETERIZATION", "").strip().lower()
-    if override in {"meanflow", "rf_velocity"}:
+    if override in {"meanflow", "rf_velocity"} or _pdd_steps_from_flow(override):
         return override, "env"
     if checkpoint:
         path = Path(checkpoint)
         if path.is_file():
+            pdd_steps = _pdd_steps_from_safetensors(path)
+            if pdd_steps:
+                return f"pdd_{pdd_steps}step", "metadata"
             try:
                 config = _read_safetensors_config(path)
             except Exception:
@@ -593,6 +630,19 @@ def _sampling_settings(
             raise ValueError("irodori_steps must be an integer") from exc
     if num_steps <= 0:
         raise ValueError("irodori_steps must be >= 1")
+    pdd_steps = _pdd_steps_from_flow(flow_parameterization)
+    if pdd_steps is not None:
+        return {
+            "num_steps": pdd_steps,
+            "cfg_scale_text": 0.0,
+            "cfg_scale_speaker": 0.0,
+            "cfg_scale_caption": 0.0,
+            "cfg_scale_voice": 0.0,
+            "cfg_scale_style": 0.0,
+            "cfg_scale_tag": 0.0,
+            "t_schedule_mode": "cosine",
+            "sway_coeff": -1.0,
+        }
     if str(flow_parameterization).strip().lower() == "meanflow":
         return {
             "num_steps": num_steps,
@@ -900,9 +950,11 @@ class VoicevoxAdapter:
         self.checkpoint = os.environ.get("IRODORI_CHECKPOINT", "")
         self.flow_parameterization, self.flow_parameterization_source = (
             _resolve_flow_parameterization(self.checkpoint))
+        self.pdd_steps = _pdd_steps_from_flow(self.flow_parameterization)
         self.is_meanflow = self.flow_parameterization == "meanflow"
         self.default_steps = (
-            DEFAULT_STEPS_MEANFLOW if self.is_meanflow else DEFAULT_STEPS_RF)
+            self.pdd_steps if self.pdd_steps
+            else (DEFAULT_STEPS_MEANFLOW if self.is_meanflow else DEFAULT_STEPS_RF))
         # 語彙分割の境目（全体の設定。エディタが合成のたびに渡す）と、読み込み中のモデルの
         # トークナイザ（境目の尺度の modernbert-ja と同じか比べる）。
         self.token_split_threshold = DEFAULT_TOKEN_SPLIT_THRESHOLD

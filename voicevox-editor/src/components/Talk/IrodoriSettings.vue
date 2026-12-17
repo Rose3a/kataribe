@@ -958,7 +958,7 @@ watch(
     const modelInfo = status.modelInfo;
     if (modelInfo == undefined) return;
     irodoriDefaultSteps.value = modelInfo.defaultSteps;
-    irodoriMeanflow.value = modelInfo.meanflow;
+    irodoriMeanflow.value = modelInfo.meanflow || modelInfo.pdd === true;
     irodoriV5.value = modelInfo.v5 === true;
     irodoriMaxTextChars.value =
       modelInfo.maxTextChars ?? (modelInfo.v5 ? 1024 : 256);

@@ -19,7 +19,9 @@ BOX = Path(__file__).resolve().parents[2]
 
 # Labels for Hugging Face repos this app downloads.
 KNOWN_REPOS = {
-    "Aratako/Irodori-TTS-v5-Small": "Irodori-TTS v5 Small",
+    "dena-ai/Irodori-TTS-v5-Small-PDD-2step": "Irodori-TTS v5 Small PDD（2ステップ蒸留）",
+    "dena-ai/Irodori-TTS-v5-Small-PDD-4step": "Irodori-TTS v5 Small PDD（4ステップ蒸留）",
+    "Aratako/Irodori-TTS-v5-Small": "Irodori-TTS v5 Small（フル）",
     "Aratako/Irodori-TTS-v5-Small-Quantized": "Irodori-TTS v5 Small 量子化版",
     "Aratako/Irodori-TTS-v5-Small-MF": "Irodori-TTS v5 Small MF（MeanFlow）",
     "Aratako/Irodori-TTS-v4.1-Small": "Irodori-TTS v4.1 Small",

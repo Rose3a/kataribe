@@ -109,7 +109,11 @@
       <div v-if="selectedModelOption?.note" class="text-caption q-mb-sm">
         {{ selectedModelOption.note }}
       </div>
-      <div v-if="modelInfo?.meanflow" class="text-caption q-mb-sm">
+      <div v-if="modelInfo?.pdd" class="text-caption q-mb-sm">
+        PDD 蒸留モデル: 学習済みの {{ modelInfo.pddSteps ?? 2 }}
+        ステップ固定で生成されます（Schedule と CFG は蒸留済み・未使用）。下の既定ステップ数は他のモデル用に保持されます。
+      </div>
+      <div v-else-if="modelInfo?.meanflow" class="text-caption q-mb-sm">
         MeanFlow モデル: ScheduleとCFGは未使用。ステップ数はモデル自身の既定が{{
           modelInfo.modelDefaultSteps ?? 4
         }}ですが、下の既定ステップ数に従います。
@@ -473,7 +477,7 @@ watch(defaultSteps, (value) => {
 });
 watch(modelInfo, (value) => {
   if (!value) return;
-  irodoriMeanflow.value = value.meanflow;
+  irodoriMeanflow.value = value.meanflow || value.pdd === true;
   irodoriV5.value = value.v5 === true;
   irodoriMaxTextChars.value = value.maxTextChars ?? (value.v5 ? 1024 : 256);
   irodoriBlockwiseLookaheadSupported.value =

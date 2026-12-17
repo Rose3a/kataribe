@@ -293,6 +293,17 @@ class EditorAdapter:
         return config
 
     @staticmethod
+    def _config_from_header(header):
+        config = EditorAdapter._config_from_metadata(header.get("__metadata__") or {})
+        latent_dim = int(config.get("latent_dim") or 32)
+        out_proj = header.get("out_proj.weight")
+        if isinstance(out_proj, dict) and out_proj.get("shape") and latent_dim > 0:
+            out_features = int(out_proj["shape"][0])
+            if out_features > latent_dim and out_features % latent_dim == 0:
+                config["_pdd_steps"] = out_features // latent_dim
+        return config
+
+    @staticmethod
     def _read_safetensors_config(path):
         """safetensors ヘッダの config_json だけを読む（重みは読まない）。"""
         with open(path, "rb") as handle:
@@ -303,7 +314,7 @@ class EditorAdapter:
             if not 0 < header_len <= 64 * 1024 * 1024:
                 return {}
             header = json.loads(handle.read(header_len).decode("utf-8", "replace"))
-        return EditorAdapter._config_from_metadata(header.get("__metadata__") or {})
+        return EditorAdapter._config_from_header(header)
 
     @staticmethod
     def _read_hf_config(source):
@@ -324,7 +335,7 @@ class EditorAdapter:
         if not 0 < header_len <= 64 * 1024 * 1024:
             return {}
         header = json.loads(fetch(8, 8 + header_len - 1).decode("utf-8", "replace"))
-        return EditorAdapter._config_from_metadata(header.get("__metadata__") or {})
+        return EditorAdapter._config_from_header(header)
 
     def model_info(self, source=None, refresh=False):
         """選択中モデルの種類と既定ステップ数（MeanFlow は4ステップ）。"""
@@ -353,9 +364,21 @@ class EditorAdapter:
         except Exception as exc:
             self._runtime_log(f"model metadata unavailable: {exc}")
             config = {}
+        known_pdd = {
+            "dena-ai/Irodori-TTS-v5-Small-PDD-2step": 2,
+            "dena-ai/Irodori-TTS-v5-Small-PDD-4step": 4,
+        }
+        repo_key = self._split_hf_source(model)[0] if self._is_hf_model_source(model) else model
+        pdd_steps = config.get("_pdd_steps") or known_pdd.get(repo_key)
         flow = str(config.get("flow_parameterization") or "rf_velocity").strip().lower()
-        is_v5 = "prefix_dim" in config
+        if pdd_steps:
+            flow = f"pdd_{int(pdd_steps)}step"
+        is_v5 = ("prefix_dim" in config) or (repo_key in known_pdd)
         use_latent_prefix = bool(config.get("use_latent_prefix"))
+        model_default_steps = (
+            int(pdd_steps) if pdd_steps
+            else (DEFAULT_STEPS_MEANFLOW if flow == "meanflow" else DEFAULT_STEPS_RF)
+        )
         info = dict(
             source=model,
             kind="hf" if self._is_hf_model_source(model) else "local",
@@ -368,7 +391,9 @@ class EditorAdapter:
             continuation=is_v5,
             flowParameterization=flow,
             meanflow=flow == "meanflow",
-            defaultSteps=DEFAULT_STEPS_MEANFLOW if flow == "meanflow" else DEFAULT_STEPS_RF,
+            pdd=bool(pdd_steps),
+            pddSteps=int(pdd_steps) if pdd_steps else None,
+            defaultSteps=model_default_steps,
             metadataAvailable=bool(config),
             speakerDim=int(config["speaker_dim"]) if config.get("speaker_dim") else None,
             quantization=config.get("_quantization"),
@@ -380,6 +405,8 @@ class EditorAdapter:
             maxTextChars=MAX_TEXT_CHARS_V5 if is_v5 else MAX_TEXT_CHARS,
         )
         known = {
+            "dena-ai/Irodori-TTS-v5-Small-PDD-2step": ("MIT", "https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step"),
+            "dena-ai/Irodori-TTS-v5-Small-PDD-4step": ("MIT", "https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-4step"),
             "Aratako/Irodori-TTS-v5-Small": ("MIT", "https://huggingface.co/Aratako/Irodori-TTS-v5-Small"),
             "Aratako/Irodori-TTS-v5-Small-Quantized": ("MIT", "https://huggingface.co/Aratako/Irodori-TTS-v5-Small-Quantized"),
             "Aratako/Irodori-TTS-v5-Small-MF": ("MIT", "https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF"),
@@ -777,7 +804,7 @@ class EditorAdapter:
             progress = dict(self.progress)
             logs = list(self.logs)
         model_info = self.model_info(settings.get("model", ""))
-        # 画面の「既定ステップ数」は共通設定に従う。モデル自身の既定は modelDefaultSteps。
+        # 画面の「既定ステップ数」は共通設定に従う（MeanFlow / PDD のモデル本来の推奨は modelDefaultSteps に残す）。
         model_info = dict(model_info, modelDefaultSteps=model_info.get("defaultSteps"),
                           defaultSteps=settings["default_steps"])
         return dict(settings=settings, models=self.models(), loaded=loaded,
@@ -1352,7 +1379,8 @@ class EditorAdapter:
                 secondary_style_id = query.get("irodori_secondary_speaker_style_id")
                 if secondary_style_id is not None:
                     query["irodori_secondary_speaker_style_id"] = delegate_style_id(secondary_style_id)
-            line_steps = self._line_steps(query)
+            pdd_steps = self.model_info().get("pddSteps")
+            line_steps = int(pdd_steps) if pdd_steps else self._line_steps(query)
             line_schedule = self._line_schedule(query)
             line_seconds = self._line_seconds(query)
             is_v5 = getattr(self.delegate, "model_generation", "v4") == "v5"

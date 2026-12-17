@@ -14,6 +14,7 @@ from .dataset import pad_latents
 from .guidance import CfgGuidance
 from .meanflow import sample_euler_meanflow
 from .model import TextToLatentRFDiT
+from .pdd import sample_pdd
 from .rf import draw_initial_noise, sample_euler_rf_cfg
 
 
@@ -90,6 +91,8 @@ def generate_latents(
         )
     device = model.device
     meanflow = model.cfg.flow_parameterization == "meanflow"
+    pdd_steps = getattr(model, "pdd_steps", None)
+    cfg_free = meanflow or bool(pdd_steps)
     guidance = CfgGuidance() if guidance is None else guidance
     with torch.inference_mode():
         untagged_mask = batch.get("untagged_mask")
@@ -102,7 +105,7 @@ def generate_latents(
             # A row without text has no tags to guide either.
             tag_rows = tag_rows & ~batch["text_drop"].to(tag_rows.device)
         need_tag_branch = bool(
-            tag_rows is not None and tag_rows.any() and not meanflow and guidance.needs_tag_branch
+            tag_rows is not None and tag_rows.any() and not cfg_free and guidance.needs_tag_branch
         )
 
         untagged = None
@@ -197,7 +200,7 @@ def generate_latents(
         }
         if step_callback is not None:
             common["step_callback"] = step_callback
-        if str(speaker_uncond_mode).strip().lower() == "noise" and not meanflow:
+        if str(speaker_uncond_mode).strip().lower() == "noise" and not cfg_free:
             # The speaker noise comes from the same stream as the initial noise, so the
             # sampler draws both, from the first row's seed.
             common["seed"] = seeds[0]
@@ -210,7 +213,10 @@ def generate_latents(
                     for i, n in enumerate(lengths)
                 ]
             )[0]
-        if meanflow:
+        if pdd_steps:
+            pdd_common = {k: v for k, v in common.items() if k != "num_steps"}
+            x = sample_pdd(model, conditions, latent_mask, steps=int(pdd_steps), **pdd_common)
+        elif meanflow:
             x = sample_euler_meanflow(model, conditions, latent_mask, **common)
         else:
             x = sample_euler_rf_cfg(

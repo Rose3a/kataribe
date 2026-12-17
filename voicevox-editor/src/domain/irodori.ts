@@ -287,6 +287,10 @@ export type IrodoriModelInfo = {
   continuation?: boolean;
   flowParameterization: string;
   meanflow: boolean;
+  /** DeNA PDD 蒸留モデル（2step / 4step 固定、CFG 蒸留済み）か。 */
+  pdd?: boolean;
+  /** PDD 蒸留モデルの固定ステップ数（2 または 4）。PDD 以外は null。 */
+  pddSteps?: number | null;
   /** 全行共通の既定ステップ数（設定の default_steps）。 */
   defaultSteps: number;
   /** モデル自身の既定（MeanFlow なら4、RF なら8）。古いエンジンは返さない。 */

@@ -37,6 +37,7 @@ from .config import (
 )
 from .lora import checkpoint_state_uses_lora
 from .model import TextToLatentRFDiT
+from .pdd import pdd_steps_from_state
 from .quantization import parse_quantization_metadata, unflatten_quantized_state_dict
 from .tokenizer import PretrainedTextTokenizer
 
@@ -268,6 +269,11 @@ def build_model(checkpoint: LoadedCheckpoint) -> TextToLatentRFDiT:
         pretrained_backbone_config=checkpoint.text_encoder_config,
         load_pretrained_backbone_weights=False,
     )
+    pdd_steps = pdd_steps_from_state(checkpoint.state, int(model.cfg.latent_dim))
+    if pdd_steps is not None:
+        out_proj = model.out_proj
+        model.out_proj = torch.nn.Linear(out_proj.in_features, pdd_steps * out_proj.out_features)
+    model.pdd_steps = pdd_steps
     model.load_state_dict(checkpoint.state, assign=True)
     return model
 
