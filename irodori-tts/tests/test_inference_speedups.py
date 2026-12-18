@@ -9,6 +9,7 @@
 The real-model A/B check (bit-identical WAVs, timings) is
 ``tools/bench_trt_pipeline.py``; see docs/TESTING.md.
 """
+import gc
 import io
 import json
 import os
@@ -208,6 +209,97 @@ class CudaGraphTests(unittest.TestCase):
             self.assertTrue(torch.equal(got[1][0], expected[1][0]))
             self.assertIsInstance(got[1], list)
 
+    def test_graphs_sharing_the_pool_do_not_overwrite_each_other(self):
+        self.assertIsNotNone(cuda_graphs._graph_pool())
+        self.assertEqual(cuda_graphs._graph_pool(), cuda_graphs._graph_pool())
+        other_weight = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16)
+
+        def other(x):
+            return torch.tanh(x @ other_weight) * 3
+
+        first = cuda_graphs.GraphedCall(self.fn, "first")
+        second = cuda_graphs.GraphedCall(other, "second")
+        results = []
+        with torch.inference_mode():
+            for length in (8, 16, 8, 16, 8):
+                x = torch.randn(1, length, 64, device="cuda", dtype=torch.bfloat16)
+                mask = torch.rand(1, length, device="cuda") > 0.3
+                results.append((first(x, mask), self.fn(x, mask), second(x), other(x)))
+        self.assertEqual((first.captures, second.captures), (2, 2))
+        self.assertEqual((first.replays, second.replays), (5, 5))
+        # Every earlier result survives the later replays of both graphs.
+        for got, expected, got_other, expected_other in results:
+            self.assertTrue(torch.equal(got[0], expected[0]))
+            self.assertTrue(torch.equal(got[1][0], expected[1][0]))
+            self.assertTrue(torch.equal(got_other, expected_other))
+
+    def test_the_next_capture_reuses_the_output_memory(self):
+        n = 8 * 2**20  # 32 MB of float32 per output
+
+        def ones(x):
+            return x.expand(n) * 1
+
+        def twos(x):
+            return x.expand(n) * 2
+
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        before = torch.cuda.memory_reserved()
+        first = cuda_graphs.GraphedCall(ones, "ones")
+        second = cuda_graphs.GraphedCall(twos, "twos")
+        x = torch.ones(1, device="cuda")
+        with torch.inference_mode():
+            first(x)
+            second(x)
+            got = [first(x), second(x), first(x * 3)]
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        grown = torch.cuda.memory_reserved() - before - sum(t.numel() * 4 for t in got)
+        # Two graphs with their own output memory would keep 64 MB.
+        self.assertLess(grown, 48 * 2**20)
+        self.assertTrue(torch.equal(got[0], torch.ones(n, device="cuda")))
+        self.assertTrue(torch.equal(got[1], torch.full((n,), 2.0, device="cuda")))
+        self.assertTrue(torch.equal(got[2], torch.full((n,), 3.0, device="cuda")))
+
+    def test_the_pool_is_freed_with_its_last_graph_and_a_new_one_follows(self):
+        n = 8 * 2**20
+        x = torch.ones(1, device="cuda")
+        gc.collect()  # graphs of earlier tests (installed wrappers form cycles)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        before = torch.cuda.memory_reserved()
+        for factor in (2.0, 3.0):  # the second capture must not reuse the freed pool
+            graphed = cuda_graphs.GraphedCall(lambda a: a.expand(n) * factor, "short-lived")
+            with torch.inference_mode():
+                self.assertEqual(float(graphed(x)[-1]), factor)
+            self.assertEqual(graphed.captures, 1)
+            del graphed
+            gc.collect()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            # Nothing stays reserved once the graphs are gone (unloading a model).
+            self.assertLessEqual(torch.cuda.memory_reserved(), before)
+
+    def test_captures_do_not_keep_a_cublas_workspace_each(self):
+        weight = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
+
+        def default_pool_mb():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            return sum(s["total_size"] for s in torch.cuda.memory_snapshot()
+                       if s["segment_pool_id"] == (0, 0)) / 2**20
+
+        calls = [cuda_graphs.GraphedCall(lambda x, i=i: (x @ weight) * (i + 1), f"mm{i}")
+                 for i in range(5)]
+        with torch.inference_mode():
+            calls[0](torch.randn(32, 512, device="cuda", dtype=torch.bfloat16))
+            before = default_pool_mb()
+            for i, call in enumerate(calls[1:], 1):
+                call(torch.randn(32 * (i + 1), 512, device="cuda", dtype=torch.bfloat16))
+        # A new side stream per capture kept a cuBLAS workspace (~20 MB) each.
+        self.assertLess(default_pool_mb() - before, 16)
+        self.assertIs(cuda_graphs._warmup_stream(), cuda_graphs._warmup_stream())
+
     def test_a_longer_input_does_not_free_the_rotary_table_of_a_graph(self):
         class Encoder(torch.nn.Module):  # the cache of the v4/v5 encoders
             def __init__(self):
@@ -278,6 +370,11 @@ class CudaGraphTests(unittest.TestCase):
         torch.randn(4, device="cuda")
         self.assertTrue(torch.equal(noise(), expected_noise))
         torch.cuda.synchronize()
+        # Nor the shared memory pool: the next capture still works.
+        later = cuda_graphs.GraphedCall(lambda a: a * 2, "later", log=logs.append)
+        with torch.inference_mode():
+            self.assertTrue(torch.equal(later(x), x * 2))
+        self.assertEqual((later.captures, later.replays), (1, 1))
 
     def test_cpu_inputs_and_autograd_run_eagerly(self):
         graphed = cuda_graphs.GraphedCall(self.fn, "test")

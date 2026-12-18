@@ -19,12 +19,22 @@ The runtime's own ``_safe_attention_mask`` (used by the duration predictor)
 gets the same treatment from ``install``: while capturing it applies its
 empty-row fix unconditionally instead of asking the host whether any row is
 empty, which gives the same values.
+
+All captures share one memory pool per device (``KATARIBE_CUDA_GRAPH_SHARED_POOL=0``
+gives each capture its own pool again).  This is safe because the graphs run one
+at a time on one stream, read only their own static inputs, which live outside
+the pool, and every replay clones its outputs before the next graph can
+overwrite them.  So a capture's output memory is handed back to the pool as
+well (the graph keeps views that do not own it): the next capture reuses all of
+it, and the pool grows to the largest working set instead of the sum of them.
 """
 from __future__ import annotations
 
 from collections import OrderedDict
+import os
 import sys
 import time
+import weakref
 
 import torch
 
@@ -41,8 +51,38 @@ def _flatten(value, out):
     return out
 
 
+_SLOT = object()  # where a returned tensor goes when the template no longer holds it
+
+
+def _strip(value):
+    """The output structure with its tensors replaced by ``_SLOT``."""
+    if isinstance(value, torch.Tensor):
+        return _SLOT
+    if isinstance(value, (tuple, list)):
+        return type(value)(_strip(item) for item in value)
+    return value
+
+
+class _Borrowed:
+    """Device memory handed to ``torch.as_tensor`` without owning it."""
+
+    def __init__(self, pointer, nbytes):
+        self.__cuda_array_interface__ = {
+            'shape': (nbytes,), 'typestr': '|u1', 'data': (pointer, False), 'version': 2}
+
+
+def _borrow(tensor):
+    """A view of ``tensor``'s memory that does not keep that memory allocated."""
+    if tensor.numel() == 0:
+        return torch.empty_strided(tensor.shape, tensor.stride(), dtype=tensor.dtype,
+                                   device=tensor.device)
+    span = 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+    raw = torch.as_tensor(_Borrowed(tensor.data_ptr(), span * tensor.element_size()))
+    return raw.view(tensor.dtype).as_strided(tensor.shape, tensor.stride())
+
+
 def _rebuild(template, tensors):
-    if isinstance(template, torch.Tensor):
+    if template is _SLOT or isinstance(template, torch.Tensor):
         return next(tensors)
     if isinstance(template, (tuple, list)):
         return type(template)(_rebuild(item, tensors) for item in template)
@@ -59,6 +99,93 @@ def _non_tensor_key(value):
         except TypeError:
             pass
     return ('obj', id(value))
+
+
+_SHARED_POOL = os.environ.get('KATARIBE_CUDA_GRAPH_SHARED_POOL', '1') != '0'
+# device -> [pool id, graphs alive in it].  Once the last graph of a pool is
+# gone, torch frees the pool and refuses the id for a new capture (an internal
+# assert on its use count), so the next capture starts a new pool.
+_POOLS = {}
+
+
+def _graph_pool():
+    """The memory pool shared by every capture on the current device (None: own pool)."""
+    if not _SHARED_POOL:
+        return None
+    device = torch.cuda.current_device()
+    entry = _POOLS.get(device)
+    if entry is None:
+        entry = _POOLS[device] = [torch.cuda.graph_pool_handle(), 0]
+    return entry[0]
+
+
+_WARMUP_STREAMS = {}
+
+
+def _warmup_stream():
+    """The side stream for the eager runs before a capture (one per device).
+
+    cuBLAS keeps a workspace (about 20 MB) for every stream it has run on, for
+    the life of the process: a new stream per capture kept 20 MB per graph.
+    """
+    device = torch.cuda.current_device()
+    stream = _WARMUP_STREAMS.get(device)
+    if stream is None:
+        stream = _WARMUP_STREAMS[device] = torch.cuda.Stream()
+    return stream
+
+
+def _track_graph(graph, pool):
+    """Count ``graph`` as alive in ``pool`` until it is garbage."""
+    if pool is None:
+        return
+    device = torch.cuda.current_device()
+    entry = _POOLS.get(device)
+    if entry is None or entry[0] != pool:
+        return
+    entry[1] += 1
+    weakref.finalize(graph, _untrack_graph, device, pool)
+
+
+def _untrack_graph(device, pool):
+    entry = _POOLS.get(device)
+    if entry is not None and entry[0] == pool:
+        entry[1] -= 1
+        if entry[1] <= 0:
+            del _POOLS[device]
+
+
+def _forget_unused_pool(device, pool):
+    entry = _POOLS.get(device)
+    if entry is not None and entry[0] == pool and entry[1] <= 0:
+        del _POOLS[device]
+
+
+def _release_failed_capture(pool):
+    """Finish what a failed capture into the shared ``pool`` left open.
+
+    The capture never told the allocator that it stopped recording into the
+    pool: later captures into it are refused ("already recording to
+    mempool_id") and its memory is not reused.  Nor did it drop its use of the
+    pool, which would keep the memory of every graph after they are released.
+    Graphs captured earlier keep their memory and stay valid.
+    """
+    if pool is None:
+        return
+    device = torch.cuda.current_device()
+    end = getattr(torch._C, '_cuda_endAllocateToPool', None)
+    release = getattr(torch._C, '_cuda_releasePool', None)
+    if end is None or release is None:
+        _POOLS.pop(device, None)  # older torch: start a new pool instead
+        return
+    try:
+        end(device, pool)
+    except RuntimeError:
+        # The capture got as far as ending it; torch releases the pool itself.
+        _forget_unused_pool(device, pool)
+        return
+    release(device, pool)
+    _forget_unused_pool(device, pool)
 
 
 class GraphedCall:
@@ -130,7 +257,7 @@ class GraphedCall:
             return self.fn(*static[:positional], **dict(zip(names, static[positional:])))
 
         stream = torch.cuda.current_stream()
-        side = torch.cuda.Stream()
+        side = _warmup_stream()
         side.wait_stream(stream)
         with torch.cuda.stream(side):
             # Warm up outside the capture: lazy initialisation, cuBLAS handles.
@@ -138,14 +265,23 @@ class GraphedCall:
                 run()
         stream.wait_stream(side)
         graph = torch.cuda.CUDAGraph()
+        pool = _graph_pool()
         try:
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, pool=pool):
                 template = run()
         except Exception:
             _recover_from_failed_capture(stream)
+            _release_failed_capture(pool)
             raise
         self.captures += 1
-        return static, graph, template, _flatten(template, [])
+        _track_graph(graph, pool)
+        outputs = _flatten(template, [])
+        if _SHARED_POOL:
+            # Each replay clones its outputs before any other graph runs, so the
+            # next capture may reuse their memory too; keep only views of it.
+            outputs = [_borrow(tensor) for tensor in outputs]
+            template = _strip(template)
+        return static, graph, template, outputs
 
     def clear(self) -> None:
         """Release captured CUDA graphs, static buffers, and target reference."""
