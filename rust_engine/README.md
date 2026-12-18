@@ -13,13 +13,14 @@ kataribe の音声合成エンジン（Python の `irodori-tts/wrapper/editor_en
   キャプション、声のデザイン、参照音声（codec エンコーダ）、透かし、省VRAM モード。
 - **エンジンの API**：`/speakers`・`/audio_query`・`/synthesis`・`/irodori/synthesis_stream`・ユーザー辞書・設定・tokenize・声づくりの一覧など、
   エディタが使うものは Python と同じ答え（話者 ID も同じ作り方）。ブラウザ版エディタで 1 行生成・連続再生まで確認。
-- **エンジンの種類と機能**：`GET /irodori/backend` が `{"backend":"rust","version":…,"features":{"speaker_train":false,"timeline":false,"model_storage":true,"model_switch":true}}` を返す。
+- **エンジンの種類と機能**：`GET /irodori/backend` が `{"backend":"rust","version":…,"features":{"speaker_train":false,"timeline":true,"model_storage":true,"model_switch":true}}` を返す。
   エディタはこれで画面の出し分けをする（Python 版は `backend:"python"`、全部 true）。
 - **モデルの切り替え・保存場所の管理**：`POST /irodori/settings` の `model` で plan のあるモデルへ切り替え（plan を読み直す）、
   `GET /irodori/storage`・`POST /irodori/storage/delete`（モデル・TensorRT plan の一覧と削除）、`POST /irodori/open-models`・`open-speakers`、
   `POST /irodori/shutdown`（VRAM を返してプロセスを終える）、`GET /openapi.json`。
 - **声づくりの保存**：`POST /irodori/voices/save`・`update`・`delete`（エンジンが作った音声から声を保存。latent は plan 側に safetensors で持つ）。
-- **使えない機能**：話者の学習（`/irodori/speaker-train*`・`/irodori/pick-folder`）と ASR のタイムライン（`/irodori/timeline`）は 501 と理由を返す。
+- **使えない機能**：話者の学習（`/irodori/speaker-train*`・`/irodori/pick-folder`）は 501 と理由を返す。
+- **口パク・文字ごとの表示の時刻**（`/irodori/timeline`）：Python 版と同じ Haas-ja-v1.5（ONNX int8）を CPU で動かす（`src/asr_timeline.rs`）。モデルは Python 版と同じ `models\asr`（無ければ初回に取得）、onnxruntime は TensorRT 版では Python 版の venv のものを読む。リサンプル・特徴量・TDT 探索・文字の置き方まで Python 版に合わせてあり、同じ音声なら同じ時刻になる（`kataribe-rs asr-timeline <list.tsv>` で確かめられる）。
 - **話者**：マージ 2 種類（Python とビット一致）、音声から話者ファイルを作る API（学習の 0 ステップ目と一致）。
 - **CPU / DirectML**：onnxruntime で TensorRT なしでも合成できる（`--backend cpu|dml`）。
 - **堅牢さ**：問い合わせの検査は Python と同じ（422）。壊れた WAV・止まった通信・大量の同時接続で落ちない・止まらない。
@@ -40,7 +41,7 @@ kataribe の音声合成エンジン（Python の `irodori-tts/wrapper/editor_en
 ## まだできていないこと
 - **エディタ側**：Rust 版エンジンを選ぶ仕組み、話者マージ・音声から話者を作る画面、配布物（bat・インストーラ）への組み込み。
 - **話者の学習**：勾配が要るので torch なしでは無理と判断（Python に残す前提）。
-- **未移植の機能**：ASR のタイムライン（口パク）、v4.1 Small 系統以外のモデル（Large・500M v3・MeanFlow の v4.1 Small MF）。
+- **未移植の機能**：v4.1 Small 系統以外のモデル（Large・500M v3・MeanFlow の v4.1 Small MF）。
   モデルの取得（Hugging Face からのダウンロード）はしない（plan だけで動く。重みは plan を作る開発側にだけ要る）。
 - **CPU / DirectML の速さ**：DirectML は 1 行 1.6〜3.6 秒、CPU は 4〜30 秒（TensorRT の 10〜100 倍）。DirectML は待機中も VRAM 3.2 GB を持ったまま。
   Radeon の実機では未確認。

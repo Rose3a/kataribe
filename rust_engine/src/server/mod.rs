@@ -1,6 +1,6 @@
 //! VOICEVOX-compatible HTTP engine (the subset kataribe's editor uses for synthesis), mirroring
 //! wrapper/voicevox_engine.py + the synthesis parts of tts_cli.py / editor_engine.py.
-//! Not ported: model download/storage, the ASR lip-sync timeline, speaker training (gradient steps), voice design
+//! Not ported: model download/storage, speaker training (gradient steps), voice design
 //! recording. Speakers without Python: /irodori/mix/*, /irodori/line-mix/save and /irodori/speaker/from-audio
 //! (speaker_make.rs).
 pub mod catalog;
@@ -83,6 +83,8 @@ pub struct App {
     v5_tok: Mutex<Option<(PathBuf, Option<std::time::SystemTime>, Arc<kataribe_frontend::v5::V5Tokenizer>)>>,
     /// the inspect dialog's speed view: (last id, the newest lines first), as editor_engine keeps them
     timings: Mutex<(u64, std::collections::VecDeque<Value>)>,
+    /// the lip-sync timeline (POST /irodori/timeline): Haas on the CPU, loaded on first use
+    asr: crate::asr_timeline::Timeline,
 }
 
 /// The editor's name of the backend this process runs (trt / cpu / radeon for DirectML).
@@ -185,8 +187,8 @@ fn query_schema(key: &str) -> Option<Value> {
 
 /// The editor's feature flags (GET /irodori/backend) say these are missing; a client that asks anyway gets 501.
 fn unsupported_message(path: &str) -> String {
-    let what = if path.contains("speaker-train") || path.contains("pick-folder") { "話者学習" } else { "ASR タイムライン（口パク）" };
-    format!("{what}は、この Rust 版エンジンでは未対応です（GET /irodori/backend の features を確認してください）")
+    let _ = path;
+    "話者学習は、この Rust 版エンジンでは未対応です（GET /irodori/backend の features を確認してください）".to_string()
 }
 
 fn field_error(loc: &str, msg: String, kind: &str, input: Option<&Value>) -> Value {
@@ -479,6 +481,7 @@ impl App {
         ).unwrap_or(crate::DEFAULT_CODEC_DECODER);
         settings["codec_decoder"] = json!(codec_variant);
         let codec = resolve_codec_path(&cfg.plans, &cfg.codec, codec_variant)?;
+        let asr = crate::asr_timeline::Timeline::new(&cfg.box_dir);
         Ok(Arc::new(App {
             cfg,
             token: random_token(),
@@ -497,6 +500,7 @@ impl App {
             takes: Mutex::new(Vec::new()),
             v5_tok: Mutex::new(None),
             timings: Mutex::new((0, std::collections::VecDeque::new())),
+            asr,
         }))
     }
 
@@ -1690,12 +1694,77 @@ impl App {
     }
 
     /// GET /irodori/storage
+    /// POST /irodori/timeline, as editor_engine.asr_timeline: {text, wav (base64), speaker} -> the time of each
+    /// character; {available: false, ...} while the model is missing or downloading (the first use fetches it)
+    fn timeline_reply(&self, body: &Value) -> Reply {
+        let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if text.is_empty() {
+            return Reply::json(400, &json!({"detail": "text is required"}));
+        }
+        let chars = text.chars().count();
+        if chars > MAX_TEXT_CHARS {
+            return Reply::json(400, &json!({"detail": format!("text is too long: {chars} > {MAX_TEXT_CHARS}")}));
+        }
+        let folder = self.asr.folder.to_string_lossy().to_string();
+        if !self.asr.available() {
+            if std::env::var("IRODORI_ASR_AUTO_DOWNLOAD").ok().as_deref() == Some("0") {
+                return Reply::json(200, &json!({"available": false, "reason": "ASR model is not installed", "modelFolder": folder, "text": text}));
+            }
+            let wait = std::env::var("IRODORI_ASR_WAIT_SECONDS").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(45.0).max(0.0);
+            let logs = self.logs_handle();
+            let state = self.asr.fetcher.ensure(&self.asr.folder, std::time::Duration::from_secs_f64(wait),
+                                                std::sync::Arc::new(move |m: String| logs(m)));
+            if !state.ready {
+                let reason = if state.pending {
+                    self.log("asr timeline: waiting for the ASR model download");
+                    "ASR model is downloading".to_string()
+                } else {
+                    format!("ASR model is not installed ({})", state.error.as_deref().unwrap_or("download failed"))
+                };
+                return Reply::json(200, &json!({"available": false, "reason": reason, "downloading": state.pending,
+                                                "modelFolder": folder, "text": text}));
+            }
+        }
+        let Some(payload) = body.get("wav").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            return Reply::json(409, &json!({"detail": "no cached audio for this text; send the line's audio as wav"}));
+        };
+        let raw = match base64::engine::general_purpose::STANDARD.decode(payload.trim()) {
+            Ok(b) => b,
+            Err(e) => return Reply::json(400, &json!({"detail": format!("wav is not base64: {e}")})),
+        };
+        let samples = match crate::asr_timeline::decode_wav(&raw) {
+            Ok(s) => s,
+            Err(e) => return Reply::json(400, &json!({"detail": format!("{e:#}")})),
+        };
+        let result = self.asr.model().and_then(|m| m.anchors(&text, &samples));
+        match result {
+            Ok(mut v) => {
+                v["available"] = json!(true);
+                v["speaker"] = body.get("speaker").cloned().unwrap_or(Value::Null);
+                v["source"] = json!("request");
+                let n = v["anchors"].as_array().map(|a| a.len()).unwrap_or(0);
+                self.log(format!("asr timeline: {n} chars audio={}s asr={}s", v["audioSeconds"], v["asrSeconds"]));
+                Reply::json(200, &v)
+            }
+            Err(e) => {
+                self.log(format!("asr timeline failed: {e:#}"));
+                Reply::json(500, &json!({"detail": format!("{e:#}")}))
+            }
+        }
+    }
+
+    /// a log function for threads that outlive the request (the model download)
+    fn logs_handle(&self) -> impl Fn(String) + Send + Sync + 'static {
+        |msg: String| eprintln!("[rust-engine] {msg}")
+    }
+
     fn storage_status(&self) -> Value {
         let busy = matches!(self.engine.try_lock(), Err(std::sync::TryLockError::WouldBlock));
         let source = self.settings.lock().unwrap().get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let model = self.current_model();
         let codec_path = self.codec.read().unwrap().clone();
-        let usage = storage::Usage { selected_model: &source, current: Some(&model), active_plans: vec![&model.dit, &codec_path], busy };
+        let usage = storage::Usage { selected_model: &source, current: Some(&model), active_plans: vec![&model.dit, &codec_path], busy,
+                                     asr_loaded: self.asr.loaded(), asr_folder: &self.asr.folder };
         let reg = self.registry.read().unwrap();
         self.storage.scan(&self.roots, &reg.entries, &usage)
     }
@@ -1949,16 +2018,21 @@ impl App {
                 }
                 (Method::Get, "/irodori/backend") => Reply::json(200, &json!({
                     "backend": "rust", "version": ENGINE_VERSION, "compat": crate::ENGINE_COMPAT,
-                    "features": {"speaker_train": false, "timeline": false, "model_storage": true, "model_switch": true},
+                    "features": {"speaker_train": false, "timeline": true, "model_storage": true, "model_switch": true},
                 })),
                 (Method::Get, "/irodori/storage") => {
                     if !authorized { return Ok(Reply::json(403, &json!({"detail": "invalid local origin/session"}))); }
                     Reply::json(200, &self.storage_status())
                 }
                 (Method::Get, "/irodori/speaker-train") | (Method::Get, "/irodori/speaker-train/options")
-                | (Method::Get, "/irodori/speaker-train/record") | (Method::Get, "/irodori/timeline") => {
+                | (Method::Get, "/irodori/speaker-train/record") => {
                     if !authorized { return Ok(Reply::json(403, &json!({"detail": "invalid local origin/session"}))); }
                     Reply::json(501, &json!({"detail": unsupported_message(&path)}))
+                }
+                (Method::Get, "/irodori/timeline") => {
+                    // as editor_engine: GET only names the text (no audio), so it reports the model state or 409
+                    if !authorized { return Ok(Reply::json(403, &json!({"detail": "invalid local origin/session"}))); }
+                    self.timeline_reply(&json!({"text": param(&params, "text").unwrap_or("")}))
                 }
                 (Method::Get, _) => Reply::json(404, &json!({"detail": "Not Found"})),
                 (_, _) if !authorized => Reply::json(403, &json!({"detail": "invalid local origin/session"})),
@@ -2010,8 +2084,13 @@ impl App {
                     Reply::json(200, &json!({"shutdown": true}))
                 }
                 (Method::Post, "/irodori/speaker-train/start") | (Method::Post, "/irodori/speaker-train/cancel")
-                | (Method::Post, "/irodori/speaker-train/stop") | (Method::Post, "/irodori/pick-folder")
-                | (Method::Post, "/irodori/timeline") => Reply::json(501, &json!({"detail": unsupported_message(&path)})),
+                | (Method::Post, "/irodori/speaker-train/stop") | (Method::Post, "/irodori/pick-folder") => {
+                    Reply::json(501, &json!({"detail": unsupported_message(&path)}))
+                }
+                (Method::Post, "/irodori/timeline") => {
+                    let body: Value = serde_json::from_slice(&read_body(req, 256 * 1024 * 1024)?)?;
+                    self.timeline_reply(&body)
+                }
                 (Method::Post, "/irodori/settings") => {
                     let body: Value = serde_json::from_slice(&read_body(req, MAX_BODY_BYTES)?)?;
                     self.configure(&body)?;

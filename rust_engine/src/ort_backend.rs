@@ -89,7 +89,7 @@ pub struct OrtModel {
 
 static ENV: OnceLock<std::result::Result<ort::environment::Environment, String>> = OnceLock::new();
 
-fn environment() -> Result<&'static ort::environment::Environment> {
+pub(crate) fn environment() -> Result<&'static ort::environment::Environment> {
     let r = ENV.get_or_init(|| {
         let dll = backend::ort_dll();
         if !dll.exists() {

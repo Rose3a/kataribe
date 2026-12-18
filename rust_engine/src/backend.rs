@@ -2,7 +2,8 @@
 //! DirectML execution provider (any DirectX 12 GPU: AMD Radeon, Intel, NVIDIA without TensorRT).
 //!
 //! KATARIBE_BACKEND = trt | cpu | dml   (or `--backend` on the command line, which sets it)
-//! KATARIBE_ORT_DLL  = path of onnxruntime.dll (default: next to the exe, then the development copy)
+//! KATARIBE_ORT_DLL  = path of onnxruntime.dll (default: next to the exe; with the TensorRT backend the Python
+//!                    engine's venv first; then the development copy, then the venv)
 //! KATARIBE_ORT_THREADS = CPU threads per model (default: ONNX Runtime's choice, the physical cores)
 //! KATARIBE_DML_DEVICE = DirectML adapter index (default: the high-performance GPU)
 use std::path::{Path, PathBuf};
@@ -86,5 +87,16 @@ pub fn ort_dll() -> PathBuf {
             return p;
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"third_party\ort-dml-1.24.4\onnxruntime\capi\onnxruntime.dll")
+    // the Python engine's onnxruntime (its setup installs it): CPU only. With the TensorRT backend only the
+    // lip-sync timeline runs on ONNX Runtime, and with the Python engine's build it gives the Python engine's
+    // results (int8 kernels differ between versions).
+    let venv = crate::kataribe_home().join(r".local\venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll");
+    if current() == Backend::Trt && venv.exists() {
+        return venv;
+    }
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"third_party\ort-dml-1.24.4\onnxruntime\capi\onnxruntime.dll");
+    if dev.exists() {
+        return dev;
+    }
+    venv
 }

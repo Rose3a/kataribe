@@ -1,3 +1,4 @@
+mod asr_timeline;
 mod audio;
 mod backend;
 mod bench;
@@ -373,6 +374,10 @@ fn main() -> Result<()> {
             let texts = PathBuf::from(args.get(3).expect("texts file"));
             let plans = model_dir.parent().and_then(|p| p.parent()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("plans"));
             v5_front::run(&model_dir, &texts, args.get(4).map(PathBuf::from).as_deref(), tokenizer_search(&plans)?)?;
+        }
+        Some("asr-timeline") => {
+            // kataribe-rs asr-timeline <list.tsv> [model_folder]: the lip-sync timeline of each "wav<TAB>text" line, as JSON lines
+            asr_timeline::run_cli(&args[2..])?;
         }
         Some("v5-check") => {
             let dir = PathBuf::from(args.get(2).expect("v5-check <capture_dir> <model_dir> [--replay]"));

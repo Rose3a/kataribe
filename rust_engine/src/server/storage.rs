@@ -43,6 +43,10 @@ pub struct Usage<'a> {
     /// plan files the selected model reads from outside its own folder (DiT, codec)
     pub active_plans: Vec<&'a Path>,
     pub busy: bool,
+    /// the lip-sync timeline's model is loaded (its files are open)
+    pub asr_loaded: bool,
+    /// the lip-sync timeline's model folder (models\asr, or IRODORI_ASR_DIR)
+    pub asr_folder: &'a Path,
 }
 
 #[derive(Default)]
@@ -176,7 +180,7 @@ impl Storage {
         let mut entries: Vec<Value> = Vec::new();
         entries.extend(self.hf_entries(roots, usage));
         entries.extend(self.local_entries(roots, usage));
-        entries.extend(self.asr_entries(roots));
+        entries.extend(self.asr_entries(roots, usage));
         entries.extend(self.plan_entries(roots, models, usage));
         entries.extend(self.python_plan_entries(roots, usage));
         entries.extend(self.legacy_entries(roots));
@@ -250,12 +254,13 @@ impl Storage {
         }).collect()
     }
 
-    fn asr_entries(&self, roots: &StorageRoots) -> Vec<Value> {
-        let asr = roots.models_dir.join("asr");
+    fn asr_entries(&self, roots: &StorageRoots, usage: &Usage) -> Vec<Value> {
+        let asr = usage.asr_folder;
         if !asr.is_dir() {
             return vec![];
         }
-        vec![entry(&roots.box_dir, "asr", &asr, "口パク用 音声認識（ASR）", &rel(&asr, &roots.box_dir), "unused", true,
+        vec![entry(&roots.box_dir, "asr", asr, "口パク用 音声認識（ASR）", &rel(asr, &roots.box_dir),
+                   if usage.asr_loaded { "in_use" } else { "unused" }, !usage.asr_loaded,
                    "削除しても口パクを使うと自動で再取得します")]
     }
 
@@ -396,7 +401,9 @@ mod tests {
             prefix_seconds: 0.0, flow: "rf_velocity".into(), tokenizer_repo: String::new(), license: None, license_url: None,
             dit: PathBuf::new(), legacy: false, generation: "v5".into(), pdd_steps: None,
         };
-        let usage = Usage { selected_model: r"Irodori-TTS-v5-Small-W8A8\model.safetensors", current: Some(&model), active_plans: vec![], busy: false };
+        let asr_folder = models_dir.join("asr");
+        let usage = Usage { selected_model: r"Irodori-TTS-v5-Small-W8A8\model.safetensors", current: Some(&model), active_plans: vec![], busy: false,
+                            asr_loaded: false, asr_folder: &asr_folder };
         let found = Storage::default().local_entries(&roots, &usage);
         let status = |name: &str| found.iter().find(|e| e.to_string().contains(name)).map(|e| (e["status"].clone(), e["deletable"].clone()));
         assert_eq!(status("Irodori-TTS-v5-Small-W8A8"), Some((json!("in_use"), json!(false))));
