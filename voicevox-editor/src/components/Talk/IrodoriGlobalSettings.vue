@@ -111,7 +111,8 @@
       </div>
       <div v-if="modelInfo?.pdd" class="text-caption q-mb-sm">
         PDD 蒸留モデル: 学習済みの {{ modelInfo.pddSteps ?? 2 }}
-        ステップ固定で生成されます（Schedule と CFG は蒸留済み・未使用）。下の既定ステップ数は他のモデル用に保持されます。
+        ステップ固定で生成されます（Schedule と CFG
+        は蒸留済み・未使用）。下の既定ステップ数は他のモデル用に保持されます。
       </div>
       <div v-else-if="modelInfo?.meanflow" class="text-caption q-mb-sm">
         MeanFlow モデル: ScheduleとCFGは未使用。ステップ数はモデル自身の既定が{{
@@ -178,7 +179,8 @@
         文字以上で出現度（トークナイザーのスコア）が境目以下のまとまりトークン（浦和レッズ
         など）を使わず、細かいトークンに分けて読ませます。-10
         に近いほど分割する語が増え、誤読は減りますが、間が増えて発話が少し長くなります。出現度は
-        v4 Small 系（modernbert-ja）のものなので、それらのモデルにのみ適用されます。{{
+        v4 Small
+        系（modernbert-ja）のものなので、それらのモデルにのみ適用されます。{{
           tokenSplitNote
         }}
       </div>
@@ -226,6 +228,21 @@
         長いセリフで再生が始まるまでの待ち時間が短くなります（切り替え時にすぐ保存されます）。
         参照音声を使うセリフは、電子透かしを入れるため生成後にまとめて再生します。ストリーミング中はクリック位置からの再生や口パクは使えず、再生終了後に通常の再生へ戻ります。
       </div>
+      <template v-if="settings.auto_warmup != undefined">
+        <QToggle
+          v-model="autoWarmup"
+          dense
+          label="自動でウォーミングアップ（読み込み直後と、操作が 1 分間ないとき）"
+          :disable="locked"
+          data-testid="irodori-auto-warmup"
+        />
+        <div class="text-caption q-mb-sm">
+          TensorRT
+          版で、プロジェクトの話者の短い・中くらい・長い文を裏で生成して CUDA
+          Graph を先に記録し、その長さの最初の生成を速くします（1
+          回あたり数秒）。生成を始めると自動で止まり、タイトルバーの「中止」でも止められます。タイトルバーの炎のボタンでいつでも手動で行えます（切り替え時にすぐ保存されます）。
+        </div>
+      </template>
       <QToggle
         v-model="blockwise"
         dense
@@ -251,7 +268,8 @@
       />
       <div class="text-caption q-mb-sm q-ml-md">
         <template v-if="modelInfo?.v5">
-          v5 モデルでは「前のセリフから続けて生成」のみ対応し、次のセリフの先読みは使われません。
+          v5
+          モデルでは「前のセリフから続けて生成」のみ対応し、次のセリフの先読みは使われません。
         </template>
         <template v-else>
           次のセリフが同じ話者なら、その文も合わせて生成し、このセリフの話し終わりで切り出します。続きを意識した抑揚になるため、行末が毎回言い切りになりにくくなります。生成時間は約
@@ -383,7 +401,8 @@
           <p>
             v5 用の話者は、同じ話者のフォルダに 名前.v5.speaker.safetensors（例:
             tsukuyomi.v5.speaker.safetensors）として置くと、同じ話者・同じ画像のまま
-            v5 選択時に自動で切り替わります。未用意の既存 v4.1 話者もそのまま互換利用できます。
+            v5 選択時に自動で切り替わります。未用意の既存 v4.1
+            話者もそのまま互換利用できます。
           </p>
           <p>
             v4-Large 用の話者は、同じ話者のフォルダに
@@ -530,6 +549,26 @@ const streamPlayback = computed<boolean>({
     irodoriRequest(endpoint.value, "/irodori/settings", {
       method: "POST",
       body: { stream_playback: value },
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(await response.text());
+      })
+      .catch((cause: unknown) => {
+        error.value = cause instanceof Error ? cause.message : String(cause);
+      });
+  },
+});
+// 自動ウォーミングアップ（CUDA Graph の先回りの記録）。切り替えるとすぐエンジンへ保存する。
+// 実際に始めるのはタイトルバーの IrodoriWarmupIndicator（エンジンの状態から設定を読む）。
+const autoWarmup = computed<boolean>({
+  get: () => settings.value?.auto_warmup !== false,
+  set: (value) => {
+    if (!settings.value) return;
+    settings.value.auto_warmup = value;
+    if (appliedSettings.value) appliedSettings.value.auto_warmup = value;
+    irodoriRequest(endpoint.value, "/irodori/settings", {
+      method: "POST",
+      body: { auto_warmup: value },
     })
       .then(async (response) => {
         if (!response.ok) throw new Error(await response.text());
@@ -873,8 +912,7 @@ const modelOptions = ref<ModelOption[]>([
     unsupportedBackends: ["radeon"],
   },
   {
-    label:
-      "Irodori-TTS v4.1 Small Blockwise bf16（前のセリフから続けて生成）",
+    label: "Irodori-TTS v4.1 Small Blockwise bf16（前のセリフから続けて生成）",
     value: "rose3/Irodori-TTS-v4.1-Small-Blockwise/bf16",
     group: "Small 系（軽量・おすすめ）",
     description:

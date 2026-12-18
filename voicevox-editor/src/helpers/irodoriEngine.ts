@@ -20,6 +20,7 @@ import type {
   IrodoriTimingsResponse,
   IrodoriTokenizeRequest,
   IrodoriTokenizeResponse,
+  IrodoriWarmupStatus,
 } from "@/domain/irodori";
 
 const SESSION_TIMEOUT_MS = 5000;
@@ -385,6 +386,55 @@ export async function fetchIrodoriTimings(
     throw new Error(`計測履歴の取得に失敗しました (${response.status})`);
   }
   return (await response.json()) as IrodoriTimingsResponse;
+}
+
+/**
+ * CUDA Graph のウォーミングアップの状態。この口が無いエンジン（Rust 版・古い版）は undefined。
+ */
+export async function fetchIrodoriWarmup(
+  endpoint: string,
+): Promise<IrodoriWarmupStatus | undefined> {
+  const response = await irodoriRequest(endpoint, "/irodori/warmup", {
+    timeoutMs: 5000,
+  });
+  if (!response.ok) return undefined;
+  return (await response.json()) as IrodoriWarmupStatus;
+}
+
+/** ウォーミングアップを始める（済んでいる段は飛ばす）。auto は放置・読み込み直後に自動で始めるとき。 */
+export async function startIrodoriWarmup(
+  endpoint: string,
+  speakers: number[],
+  auto: boolean,
+): Promise<IrodoriWarmupStatus> {
+  const response = await irodoriRequest(endpoint, "/irodori/warmup", {
+    method: "POST",
+    body: { speakers, auto },
+    timeoutMs: 10000,
+  });
+  if (!response.ok) {
+    throw new Error(
+      `ウォーミングアップを始められませんでした (${response.status})`,
+    );
+  }
+  return (await response.json()) as IrodoriWarmupStatus;
+}
+
+/** ウォーミングアップを止める（いまの段が終わったところで止まる）。 */
+export async function cancelIrodoriWarmup(
+  endpoint: string,
+): Promise<IrodoriWarmupStatus> {
+  const response = await irodoriRequest(endpoint, "/irodori/warmup/cancel", {
+    method: "POST",
+    body: {},
+    timeoutMs: 10000,
+  });
+  if (!response.ok) {
+    throw new Error(
+      `ウォーミングアップを止められませんでした (${response.status})`,
+    );
+  }
+  return (await response.json()) as IrodoriWarmupStatus;
 }
 
 /** セリフのトークン分割・語彙分割結果を取る。 */

@@ -76,6 +76,8 @@ class GraphedCall:
         self.disabled = False
         self.log = log or (lambda message: print(message, file=sys.stderr, flush=True))
         self.replays = self.captures = self.eager = 0
+        # 直近の呼び出しの形の鍵（ウォーミングアップが、話者ごとの形が記録済みかを見るのに使う）
+        self.last_key = None
 
     @staticmethod
     def _key(names, values):
@@ -89,8 +91,10 @@ class GraphedCall:
         if (self.disabled or not tensors or not all(t.is_cuda for t in tensors)
                 or torch.is_grad_enabled()):
             self.eager += 1
+            self.last_key = None
             return self.fn(*args, **kwargs)
         key = self._key(names, values)
+        self.last_key = key
         entry = self.graphs.get(key)
         if entry is None:
             try:
@@ -104,6 +108,7 @@ class GraphedCall:
                 self.log(f'[cuda-graph] {self.name}: not capturable, running eagerly '
                          f'(harmless): {reason}')
                 self.eager += 1
+                self.last_key = None
                 return self.fn(*args, **kwargs)
             self.graphs[key] = entry
             if len(self.graphs) > self.max_graphs:

@@ -283,6 +283,8 @@ export type IrodoriSettings = {
   low_vram?: boolean;
   /** 他の TTS の演技タグ（[laughing]・<sigh>・(laughs) など）を絵文字にする。既定オン。古いエンジンは返さない。 */
   acting_tags?: boolean;
+  /** 操作が 1 分間ないときに CUDA Graph のウォーミングアップを自動でする。既定オン。Rust 版・古いエンジンは返さない。 */
+  auto_warmup?: boolean;
 };
 
 /** 選択中モデルの情報。 */
@@ -929,6 +931,94 @@ export function irodoriCudaGraphPartView(
     icon: "remove",
     tooltip: `${counts}（リプレイできる形でなかった）`,
   };
+}
+
+/** CUDA Graph のウォーミングアップの状態（/irodori/warmup）。Rust 版・古いエンジンには無い。 */
+export type IrodoriWarmupStatus = {
+  /** いま始められるか（TensorRT 版で CUDA Graph を使っていて、モデルを読み込み済み） */
+  supported: boolean;
+  /** 始められない理由 */
+  reason: string | null;
+  /** 待てば始められる理由（モデルの読み込み前・話者学習中）か */
+  waiting?: boolean;
+  /** 設定「操作が 1 分間ないときに自動でウォーミングアップ」 */
+  autoEnabled: boolean;
+  running: boolean;
+  /** 済んだ段の数 / 全部の段の数 */
+  done: number;
+  total: number;
+  /** いま動いている段（「話者名・中くらいの文」など） */
+  current: string | null;
+  /** 自動で始めた回か */
+  auto: boolean;
+  result: "done" | "nothing" | "cancelled" | "preempted" | "error" | null;
+  message: string | null;
+  /** エンジンが確保している VRAM（MB）の、ウォーミングアップの前と後。差が記録したグラフの分 */
+  vramBeforeMb?: number | null;
+  vramAfterMb?: number | null;
+  /** 開始の要求に答えたとき: 始めたか・始めなかった理由 */
+  started?: boolean;
+  skipped?: string;
+  /** 読み込んだモデルの番号（モデルを入れ替えるたびに増える） */
+  loadId?: number;
+};
+
+/** 何も操作しない時間がこれだけ続いたら、自動でウォーミングアップする。 */
+export const IRODORI_WARMUP_IDLE_MS = 60_000;
+
+/**
+ * ウォーミングアップする話者（スタイル ID）。プロジェクトのセリフで、そのエンジンの話者を上から順に重複なしで。
+ */
+export function irodoriWarmupSpeakers(
+  audioKeys: readonly string[],
+  audioItems: Record<
+    string,
+    { voice: { engineId: string; styleId: number } } | undefined
+  >,
+  engineId: string,
+  limit = 8,
+): number[] {
+  const speakers: number[] = [];
+  for (const key of audioKeys) {
+    const voice = audioItems[key]?.voice;
+    if (voice == undefined || voice.engineId !== engineId) continue;
+    if (speakers.includes(voice.styleId)) continue;
+    speakers.push(voice.styleId);
+    if (speakers.length >= limit) break;
+  }
+  return speakers;
+}
+
+/** 自動でウォーミングアップを始めてよいか（設定オン・始められる・動いていない・放置が続いた・生成や再生をしていない）。 */
+/**
+ * モデルを読み込んだ直後か。始められない状態から始められる状態になったときと、
+ * モデルの番号が変わったとき（設定での入れ替えは「読み込み前」が見えないことがある）。
+ */
+export function isNewIrodoriWarmupLoad(
+  prev: IrodoriWarmupStatus | undefined,
+  next: IrodoriWarmupStatus,
+): boolean {
+  if (!next.supported) return false;
+  if (prev?.supported !== true) return true;
+  return (
+    next.loadId != undefined &&
+    prev.loadId != undefined &&
+    next.loadId !== prev.loadId
+  );
+}
+
+export function shouldAutoWarmup(params: {
+  status: IrodoriWarmupStatus | undefined;
+  idleMs: number;
+  busy: boolean;
+  /** 最後の操作のあと、もう自動で頼んだか */
+  triedSinceActivity: boolean;
+  idleThresholdMs?: number;
+}): boolean {
+  const { status, idleMs, busy, triedSinceActivity } = params;
+  if (status == undefined || busy || triedSinceActivity) return false;
+  if (!status.autoEnabled || !status.supported || status.running) return false;
+  return idleMs >= (params.idleThresholdMs ?? IRODORI_WARMUP_IDLE_MS);
 }
 
 export type IrodoriTimingRecord = {

@@ -44,6 +44,7 @@ from speaker_mix import compose_speaker_mix
 from synthesis_queue import SynthesisQueue
 import voice_design
 from speaker_train_job import SpeakerTrainJob
+import warmup as warmup_mod
 from process_job import open_folder, tie_children_to_this_process
 from model_storage import ModelStorage
 from token_split import (DEFAULT_TOKEN_SPLIT_THRESHOLD, TOKEN_SPLIT_THRESHOLDS,
@@ -113,7 +114,21 @@ class EditorAdapter:
                             token_split_bunsetsu=False,
                             stream_playback=False, blockwise=False, blockwise_lookahead=False,
                             default_steps=DEFAULT_STEPS_RF,
-                            audio_cache_mb=DEFAULT_AUDIO_CACHE_MB, low_vram=False, acting_tags=True)
+                            audio_cache_mb=DEFAULT_AUDIO_CACHE_MB, low_vram=False, acting_tags=True,
+                            auto_warmup=True)
+
+    @property
+    def delegate(self):
+        return getattr(self, "_delegate", None)
+
+    @delegate.setter
+    def delegate(self, value):
+        # 読み込んだモデルの番号。モデルを入れ替えるたびに増え、エディタはこれが変わったら
+        # 読み込み直後として自動ウォーミングアップを始める（入れ替えの合間に「読み込み前」が
+        # 見えないことがあるため）。ウォーミングアップの済んだ範囲もこの番号で分ける。
+        if value is not None and value is not getattr(self, "_delegate", None):
+            self.load_serial = getattr(self, "load_serial", 0) + 1
+        self._delegate = value
 
     def __init__(self):
         self.backend_name = "editor"
@@ -129,6 +144,9 @@ class EditorAdapter:
         self.voices = voice_design.VoiceLibrary(SPEAKER_DIR)
         # 話者学習（speakers/学習した話者/）。終わったら話者一覧を作り直す
         self.speaker_train = SpeakerTrainJob(on_finished=self._speaker_train_finished)
+        # CUDA Graph のウォーミングアップ（warmup.py）。合成が来たら段の合間で止める
+        self.warmup = warmup_mod.WarmupJob()
+        self._warmup_quiet = False
         self.progress = dict(active=False, percent=0, stage="idle")
         self._progress_percent = 0
         self._prewarm_lock = threading.Lock()
@@ -500,6 +518,8 @@ class EditorAdapter:
             raise ValueError("low_vram は true か false を指定してください")
         if not isinstance(value.get("acting_tags", True), bool):
             raise ValueError("acting_tags は true か false を指定してください")
+        if not isinstance(value.get("auto_warmup", True), bool):
+            raise ValueError("auto_warmup は true か false を指定してください")
         cache_mb = value.get("audio_cache_mb", DEFAULT_AUDIO_CACHE_MB)
         if isinstance(cache_mb, bool) or not isinstance(cache_mb, int) or not 0 <= cache_mb <= 1024:
             raise ValueError("audio_cache_mb は0〜1024の整数で指定してください")
@@ -573,6 +593,8 @@ class EditorAdapter:
             self.progress = dict(active=active, percent=percent, stage=str(stage))
 
     def _progress_event(self, message, percent=None):
+        if getattr(self, "_warmup_quiet", False):
+            return
         if percent is not None:
             self._runtime_log(message)
             self._set_progress(message, percent)
@@ -581,7 +603,7 @@ class EditorAdapter:
 
     def _runtime_log(self, message):
         message = str(message).strip()
-        if not message:
+        if not message or getattr(self, "_warmup_quiet", False):
             return
         if not hasattr(self, "logs"):
             self.logs = deque(maxlen=80)
@@ -1006,6 +1028,8 @@ class EditorAdapter:
         # {"seed": 1} だけ送った外部クライアントの backend が cpu に戻ってしまう。
         with self.state_lock:
             current = dict(self.settings)
+        if any(key != "auto_warmup" and current.get(key) != item for key, item in value.items()):
+            self._cancel_warmup()
         value = {**self.DEFAULT_SETTINGS, **current, **value}
         value.pop("caption", None)
         value.pop("cfg", None)
@@ -1488,6 +1512,8 @@ class EditorAdapter:
             alias(wav, sent_digest)
 
     def synthesize(self, query, speaker_id):
+        # ウォーミングアップ中なら、いまの段が終わったところで止めて合成を先にする
+        self._cancel_warmup()
         # 声づくりで「このセリフの声」を保存するときの照合キー（合成で書き換わる前の条件から作る）
         try:
             take_key = voice_design.take_key(query, speaker_id) if isinstance(query, dict) else None
@@ -1535,6 +1561,69 @@ class EditorAdapter:
         )
         return any(marker in text for marker in markers)
 
+    def _prepare_line(self, query, speaker_id):
+        """合成の前に、話者を引き、セリフの既定値（ステップ数・CFG など）と語彙分割を当てる。
+
+        query を書き換え、(話者名, エンジン内の話者 ID) を返す。ウォーミングアップも同じ形で合成するために使う。
+        """
+        name = self.id_to_name[speaker_id] or "話者なし"
+        sid = self.delegate.name_to_id.get(name)
+        if sid is None:
+            raise ValueError("話者一覧を更新してください")
+        def delegate_style_id(style_id):
+            if (isinstance(style_id, bool) or not isinstance(style_id, int)
+                    or style_id not in self.id_to_name):
+                raise ValueError("追加話者が見つかりません。話者一覧を更新してください")
+            secondary_name = self.id_to_name[style_id]
+            if not secondary_name:
+                raise ValueError("追加話者に『話者なし』は選べません")
+            delegate_id = self.delegate.name_to_id.get(secondary_name)
+            if delegate_id is None:
+                raise ValueError("追加話者が見つかりません。話者一覧を更新してください")
+            return delegate_id
+
+        additions = query.get("irodori_additional_speakers")
+        if additions is not None:
+            if not isinstance(additions, list) or len(additions) > 3:
+                raise ValueError("追加話者は最大3人までです")
+            translated = []
+            for entry in additions:
+                if not isinstance(entry, dict):
+                    raise ValueError("追加話者の指定が正しくありません")
+                translated.append({**entry, "style_id": delegate_style_id(entry.get("style_id"))})
+            query["irodori_additional_speakers"] = translated
+        else:
+            secondary_style_id = query.get("irodori_secondary_speaker_style_id")
+            if secondary_style_id is not None:
+                query["irodori_secondary_speaker_style_id"] = delegate_style_id(secondary_style_id)
+        pdd_steps = self.model_info().get("pddSteps")
+        line_steps = int(pdd_steps) if pdd_steps else self._line_steps(query)
+        line_schedule = self._line_schedule(query)
+        line_seconds = self._line_seconds(query)
+        is_v5 = getattr(self.delegate, "model_generation", "v4") == "v5"
+        query.update(irodori_steps=line_steps,
+                     irodori_seconds=line_seconds,
+                     irodori_cfg_text=self._line_cfg(query, "irodori_cfg_text", 3.0),
+                     irodori_cfg_speaker=self._line_cfg(query, "irodori_cfg_speaker", 5.0 if is_v5 else 3.0),
+                     irodori_cfg_caption=self._line_cfg(query, "irodori_cfg_caption", 3.0),
+                     irodori_cfg_range=self._line_cfg_range(query, default=(1.0 if is_v5 else 0.75)),
+                     irodori_schedule=line_schedule,
+                     irodori_sway_coeff=float(self.settings["sway_coeff"]))
+        if "irodori_seed" not in query:
+            query["irodori_seed"] = self.settings["seed"]
+        if not self.settings.get("blockwise", False):
+            # 「前のセリフから続けて生成」がオフなら、前のセリフの音声は使わない
+            query.pop("irodori_context_audio", None)
+        if not (self.settings.get("blockwise", False) and self.settings.get("blockwise_lookahead", False)):
+            # 「次のセリフも読んで生成」がオフなら、次のセリフの文は使わない
+            query.pop("irodori_next_text", None)
+        self.delegate.token_split_threshold = self.settings.get(
+            "token_split_threshold", DEFAULT_TOKEN_SPLIT_THRESHOLD)
+        self.delegate.token_split_bunsetsu = bool(self.settings.get("token_split_bunsetsu", False))
+        # 他の TTS の演技タグ（[laughing] など）を絵文字にするか（acting_tags.py）
+        self.delegate.acting_tags = bool(self.settings.get("acting_tags", True))
+        return name, sid
+
     def _synthesize(self, query, speaker_id):
         self.validate(self.settings)
         if True:
@@ -1547,62 +1636,7 @@ class EditorAdapter:
                     self._set_progress("error", 100, active=False)
                     raise
             self._set_progress("generating audio", 76)
-            name = self.id_to_name[speaker_id] or "話者なし"
-            sid = self.delegate.name_to_id.get(name)
-            if sid is None:
-                raise ValueError("話者一覧を更新してください")
-            def delegate_style_id(style_id):
-                if (isinstance(style_id, bool) or not isinstance(style_id, int)
-                        or style_id not in self.id_to_name):
-                    raise ValueError("追加話者が見つかりません。話者一覧を更新してください")
-                secondary_name = self.id_to_name[style_id]
-                if not secondary_name:
-                    raise ValueError("追加話者に『話者なし』は選べません")
-                delegate_id = self.delegate.name_to_id.get(secondary_name)
-                if delegate_id is None:
-                    raise ValueError("追加話者が見つかりません。話者一覧を更新してください")
-                return delegate_id
-
-            additions = query.get("irodori_additional_speakers")
-            if additions is not None:
-                if not isinstance(additions, list) or len(additions) > 3:
-                    raise ValueError("追加話者は最大3人までです")
-                translated = []
-                for entry in additions:
-                    if not isinstance(entry, dict):
-                        raise ValueError("追加話者の指定が正しくありません")
-                    translated.append({**entry, "style_id": delegate_style_id(entry.get("style_id"))})
-                query["irodori_additional_speakers"] = translated
-            else:
-                secondary_style_id = query.get("irodori_secondary_speaker_style_id")
-                if secondary_style_id is not None:
-                    query["irodori_secondary_speaker_style_id"] = delegate_style_id(secondary_style_id)
-            pdd_steps = self.model_info().get("pddSteps")
-            line_steps = int(pdd_steps) if pdd_steps else self._line_steps(query)
-            line_schedule = self._line_schedule(query)
-            line_seconds = self._line_seconds(query)
-            is_v5 = getattr(self.delegate, "model_generation", "v4") == "v5"
-            query.update(irodori_steps=line_steps,
-                         irodori_seconds=line_seconds,
-                         irodori_cfg_text=self._line_cfg(query, "irodori_cfg_text", 3.0),
-                         irodori_cfg_speaker=self._line_cfg(query, "irodori_cfg_speaker", 5.0 if is_v5 else 3.0),
-                         irodori_cfg_caption=self._line_cfg(query, "irodori_cfg_caption", 3.0),
-                         irodori_cfg_range=self._line_cfg_range(query, default=(1.0 if is_v5 else 0.75)),
-                         irodori_schedule=line_schedule,
-                         irodori_sway_coeff=float(self.settings["sway_coeff"]))
-            if "irodori_seed" not in query:
-                query["irodori_seed"] = self.settings["seed"]
-            if not self.settings.get("blockwise", False):
-                # 「前のセリフから続けて生成」がオフなら、前のセリフの音声は使わない
-                query.pop("irodori_context_audio", None)
-            if not (self.settings.get("blockwise", False) and self.settings.get("blockwise_lookahead", False)):
-                # 「次のセリフも読んで生成」がオフなら、次のセリフの文は使わない
-                query.pop("irodori_next_text", None)
-            self.delegate.token_split_threshold = self.settings.get(
-                "token_split_threshold", DEFAULT_TOKEN_SPLIT_THRESHOLD)
-            self.delegate.token_split_bunsetsu = bool(self.settings.get("token_split_bunsetsu", False))
-            # 他の TTS の演技タグ（[laughing] など）を絵文字にするか（acting_tags.py）
-            self.delegate.acting_tags = bool(self.settings.get("acting_tags", True))
+            name, sid = self._prepare_line(query, speaker_id)
             graph_before = self._cuda_graph_counters()
             started = time.perf_counter()
             try:
@@ -1613,6 +1647,131 @@ class EditorAdapter:
             self._report_synthesis(name, query, result, started, graph_before=graph_before)
         self._set_progress("complete", 100, active=False)
         return result
+
+    # ---- CUDA Graph のウォーミングアップ ----
+    def _warmup_support(self):
+        """(使えるか, 使えない理由)。CUDA Graph を使っている TensorRT 版だけが対象。"""
+        delegate = self.delegate
+        if delegate is None:
+            return False, "モデルの読み込み前"
+        backend = getattr(getattr(delegate, "tts", None), "backend", None)
+        graphs = getattr(backend, "graphs", None)
+        if graphs is None:
+            return False, "このバックエンドでは使わない（TensorRT 版のみ）"
+        if not graphs:
+            return False, "CUDA Graph を使っていない（省VRAM など）"
+        if self.speaker_train.running():
+            return False, "話者学習中"
+        return True, None
+
+    def _graphs(self):
+        backend = getattr(getattr(self.delegate, "tts", None), "backend", None)
+        return getattr(backend, "graphs", None) or {}
+
+    def _graph_captures(self):
+        return sum(int(getattr(w, "captures", 0)) for w in self._graphs().values())
+
+    def _context_kv_recorded(self, key):
+        """その形の文脈 K/V のグラフが記録済みか（話者ごとに変わるのはここだけ）。"""
+        wrap = self._graphs().get("context_kv")
+        return wrap is not None and key in getattr(wrap, "graphs", {})
+
+    def _warmup_continuation(self):
+        return (bool(self.settings.get("blockwise", False))
+                and bool(getattr(self.delegate, "supports_prefix", False)))
+
+    def warmup_status(self):
+        supported, reason = self._warmup_support()
+        # 待てば始められる理由（読み込みが済めば・学習が終われば）。それ以外はこのバックエンドでは使えない
+        waiting = reason in ("モデルの読み込み前", "話者学習中")
+        return dict(self.warmup.status(), supported=supported, reason=reason, waiting=waiting,
+                    autoEnabled=bool(self.settings.get("auto_warmup", True)),
+                    loadId=getattr(self, "load_serial", 0))
+
+    def warmup_start(self, payload):
+        """{"speakers": [style_id, ...], "auto": bool} の話者で、済んでいない段を始める。"""
+        payload = payload if isinstance(payload, dict) else {}
+        auto = bool(payload.get("auto", False))
+        status = self.warmup_status()
+        if auto and not status["autoEnabled"]:
+            return dict(status, started=False, skipped="自動ウォーミングアップはオフ")
+        if not status["supported"]:
+            return dict(status, started=False, skipped=status["reason"])
+        raw = payload.get("speakers") or []
+        if not isinstance(raw, list):
+            raise ValueError("speakers は話者 ID の配列で指定してください")
+        speakers, seen = [], set()
+        for style_id in raw:
+            if isinstance(style_id, bool) or not isinstance(style_id, int) or style_id in seen:
+                continue
+            if style_id not in self.id_to_name:
+                continue
+            seen.add(style_id)
+            speakers.append((style_id, self.id_to_name[style_id] or "話者なし"))
+        if not speakers:
+            return dict(status, started=False, skipped="ウォーミングアップする話者がいません")
+        steps = warmup_mod.plan_steps(speakers, self._warmup_continuation())
+        # id(delegate) だと、作り直したモデルが同じ番地に来たとき「済み」と取り違える
+        scope = (getattr(self, "load_serial", 0), self.settings.get("token_split_threshold"),
+                 bool(self.settings.get("token_split_bunsetsu", False)))
+        started = self.warmup.start(scope, steps, self._warmup_step, auto=auto,
+                                    log=lambda message: console_ui.stage(message),
+                                    has_graph=self._context_kv_recorded,
+                                    vram_mb=self._warmup_vram_mb)
+        return dict(self.warmup_status(), started=started)
+
+    def _cancel_warmup(self, reason="preempted"):
+        """合成・設定の変更・モデルを外すときに、ウォーミングアップを段の合間で止める。"""
+        job = getattr(self, "warmup", None)
+        if job is not None:
+            job.cancel(reason)
+
+    def warmup_cancel(self, _payload=None):
+        self.warmup.cancel("cancelled")
+        return self.warmup_status()
+
+    def _warmup_vram_mb(self):
+        """エンジン（PyTorch）が確保している VRAM（MB）。使い終わった一時的な分は返してから測るので、
+        前後の差は記録したグラフ（とその置き場）の分になる。"""
+        torch = sys.modules.get("torch")
+        if torch is None or not torch.cuda.is_available():
+            return None
+        with self.operation_lock:
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            return torch.cuda.memory_reserved() / 2**20
+
+    def _warmup_step(self, step, context_wav):
+        """1 段分を合成する。(音声, 新しく記録した数, 文脈 K/V の形の鍵)。止められていたら (None, 0, None)。"""
+        with self.operation_lock:
+            if self.warmup.cancelled() or self.delegate is None:
+                return None, 0, None
+            text = warmup_mod.text_of(step.text_key)
+            query = {
+                "accent_phrases": [], "speedScale": 1.0, "pitchScale": 0.0, "intonationScale": 1.0,
+                "volumeScale": 1.0, "prePhonemeLength": 0.1, "postPhonemeLength": 0.1,
+                "outputSamplingRate": 48000, "outputStereo": False,
+                "kana": text, "irodori_text": text,
+                # グラフの形はステップ数によらない（DiT は TensorRT で、グラフの外）。短く済ませる
+                "irodori_steps": min(4, int(self.settings.get("default_steps", DEFAULT_STEPS_RF))),
+            }
+            if context_wav is not None:
+                query["irodori_context_audio"] = warmup_mod.wav_data_url(context_wav)
+                # v5 の続き生成は前の行の文も要る（無いと続きにならず、ふつうの生成になる）
+                query["irodori_prev_text"] = warmup_mod.text_of(step.context_key)
+            if not self.settings.get("blockwise", False):
+                query.pop("irodori_context_audio", None)
+            _, sid = self._prepare_line(query, step.speaker_id)
+            before = self._graph_captures()
+            kv = self._graphs().get("context_kv")
+            if kv is not None:
+                kv.last_key = None
+            self._warmup_quiet = True
+            try:
+                wav = self.delegate.synthesize(query, sid)
+            finally:
+                self._warmup_quiet = False
+            return wav, self._graph_captures() - before, getattr(kv, "last_key", None)
 
     def storage_status(self):
         """ダウンロード済みモデルと TensorRT キャッシュの一覧。"""
@@ -1699,6 +1858,7 @@ class EditorAdapter:
         return True
 
     def _close_locked(self):
+        self._cancel_warmup()
         with self.state_lock:
             delegate = self.delegate
             self.delegate = None
@@ -1717,6 +1877,20 @@ class EditorAdapter:
 
 
 class EditorHandler(Handler):
+    # エディタが数秒ごとに読む口。アクセスログに出すと埋まるので出さない
+    QUIET_PATHS = ("/irodori/warmup",)
+
+    def log_message(self, fmt, *args):
+        message = fmt % args
+        request = message.split('"')[1] if message.count('"') >= 2 else ""
+        method, _, rest = request.partition(" ")
+        path = rest.split(" ", 1)[0].split("?", 1)[0]
+        status = message.rsplit('" ', 1)[-1].split(" ", 1)[0] if '" ' in message else ""
+        if (method in ("GET", "OPTIONS") and path in self.QUIET_PATHS
+                and status.startswith("2")):
+            return
+        super().log_message(fmt, *args)
+
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/irodori/backend":
@@ -1724,7 +1898,8 @@ class EditorHandler(Handler):
                 return self._json(403, {"detail": "invalid local origin/session"})
             # エディタが UI を出し分けるための、エンジン種別と機能の約束。
             return self._json(200, {"backend": "python", "version": "python", "compat": 1, "features": {
-                "speaker_train": True, "timeline": True, "model_storage": True, "model_switch": True}})
+                "speaker_train": True, "timeline": True, "model_storage": True, "model_switch": True,
+                "warmup": True}})
         if path == "/irodori/mix/speakers":
             if not self._authorized():
                 return self._json(403, {"detail": "invalid local origin/session"})
@@ -1766,6 +1941,10 @@ class EditorHandler(Handler):
             if not self._authorized():
                 return self._json(403, {"detail": "invalid local origin/session"})
             self._json(200, self.adapter.status())
+        elif path == "/irodori/warmup":
+            if not self._authorized():
+                return self._json(403, {"detail": "invalid local origin/session"})
+            self._json(200, self.adapter.warmup_status())
         elif path == "/irodori/timings":
             if not self._authorized():
                 return self._json(403, {"detail": "invalid local origin/session"})
@@ -1810,7 +1989,9 @@ class EditorHandler(Handler):
         train_actions = {"/irodori/speaker-train/start": self.adapter.speaker_train_start,
                          "/irodori/speaker-train/cancel": self.adapter.speaker_train_cancel,
                          "/irodori/speaker-train/stop": self.adapter.speaker_train_stop,
-                         "/irodori/pick-folder": self.adapter.pick_folder}
+                         "/irodori/pick-folder": self.adapter.pick_folder,
+                         "/irodori/warmup": self.adapter.warmup_start,
+                         "/irodori/warmup/cancel": self.adapter.warmup_cancel}
         action = train_actions.get(urlparse(self.path).path)
         if action is not None:
             try:

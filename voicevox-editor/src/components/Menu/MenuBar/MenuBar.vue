@@ -23,6 +23,7 @@
       {{ titleText }}
     </div>
     <QSpace />
+    <IrodoriWarmupIndicator v-if="isIrodori && editor === 'talk'" />
     <TitleBarEditorSwitcher />
     <TitleBarButtons />
   </QBar>
@@ -36,6 +37,7 @@ import MenuButton from "../MenuButton.vue";
 import type { MenuBarCategory } from "./menuBarData";
 import TitleBarButtons from "./TitleBarButtons.vue";
 import TitleBarEditorSwitcher from "./TitleBarEditorSwitcher.vue";
+import IrodoriWarmupIndicator from "./IrodoriWarmupIndicator.vue";
 import { useStore } from "@/store";
 import { getAppInfos } from "@/domain/appInfo";
 
@@ -48,6 +50,7 @@ const props = defineProps<{
 
 const $q = useQuasar();
 const store = useStore();
+const isIrodori = import.meta.env.VITE_APP_NAME === "voicevox-irodori";
 
 /** 追加のバージョン情報。コミットハッシュなどを書ける。 */
 const extraVersionInfo = import.meta.env.VITE_EXTRA_VERSION_INFO;
