@@ -20,7 +20,7 @@ kataribe の音声合成エンジン（Python の `irodori-tts/wrapper/editor_en
   `POST /irodori/shutdown`（VRAM を返してプロセスを終える）、`GET /openapi.json`。
 - **声づくりの保存**：`POST /irodori/voices/save`・`update`・`delete`（エンジンが作った音声から声を保存。latent は plan 側に safetensors で持つ）。
 - **使えない機能**：話者の学習（`/irodori/speaker-train*`・`/irodori/pick-folder`）は 501 と理由を返す。
-- **口パク・文字ごとの表示の時刻**（`/irodori/timeline`）：Python 版と同じ Haas-ja-v1.5（ONNX int8）を CPU で動かす（`src/asr_timeline.rs`）。モデルは Python 版と同じ `models\asr`（無ければ初回に取得）、onnxruntime は TensorRT 版では Python 版の venv のものを読む。リサンプル・特徴量・TDT 探索・文字の置き方まで Python 版に合わせてあり、同じ音声なら同じ時刻になる（`kataribe-rs asr-timeline <list.tsv>` で確かめられる）。
+- **口パク・文字ごとの表示の時刻**（`/irodori/timeline`）：Python 版と同じ Haas-ja-v1.5（ONNX int8）を CPU で動かす（`src/asr_timeline.rs`）。モデルは Python 版と同じ `models\asr`（無ければ初回に取得）、onnxruntime は TensorRT 版では Python 版の venv のものを読む。リサンプル・特徴量・TDT 探索・文字の置き方まで Python 版に合わせてあり、同じ音声なら同じ時刻になる（`kataribe-rs asr-timeline <list.tsv>` で確かめられる）。スレッド数（`asr_threads`）と、使わないときに手放すまでの分（`asr_idle_minutes`）も Python 版と同じ設定で効く。
 - **話者**：マージ 2 種類（Python とビット一致）、音声から話者ファイルを作る API（学習の 0 ステップ目と一致）。
 - **CPU / DirectML**：onnxruntime で TensorRT なしでも合成できる（`--backend cpu|dml`）。
 - **堅牢さ**：問い合わせの検査は Python と同じ（422）。壊れた WAV・止まった通信・大量の同時接続で落ちない・止まらない。

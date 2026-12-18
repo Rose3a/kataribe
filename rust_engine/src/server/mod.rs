@@ -103,7 +103,16 @@ fn default_settings() -> Value {
         "sway_coeff": -1.0, "token_split_threshold": "-13", "token_split_bunsetsu": true,
         "stream_playback": true, "blockwise": true, "blockwise_lookahead": false, "default_steps": 16,
         "audio_cache_mb": 25, "low_vram": false, "acting_tags": true,
+        "asr_threads": 0, "asr_idle_minutes": crate::asr_timeline::DEFAULT_IDLE_MINUTES,
     })
+}
+
+/// The settings asr_threads (0: automatic) and asr_idle_minutes (0: keep the model), as the editor sends them.
+fn asr_knobs(settings: &Value) -> (usize, u64) {
+    let threads = settings.get("asr_threads").and_then(|v| v.as_u64()).unwrap_or(0).min(64) as usize;
+    let idle = settings.get("asr_idle_minutes").and_then(|v| v.as_u64())
+        .unwrap_or(crate::asr_timeline::DEFAULT_IDLE_MINUTES).min(1440);
+    (threads, idle)
 }
 
 fn random_token() -> String {
@@ -482,6 +491,8 @@ impl App {
         settings["codec_decoder"] = json!(codec_variant);
         let codec = resolve_codec_path(&cfg.plans, &cfg.codec, codec_variant)?;
         let asr = crate::asr_timeline::Timeline::new(&cfg.box_dir);
+        let (threads, idle) = asr_knobs(&settings);
+        asr.configure(threads, idle);
         Ok(Arc::new(App {
             cfg,
             token: random_token(),
@@ -645,6 +656,9 @@ impl App {
     fn idle_loop(self: Arc<Self>) {
         loop {
             std::thread::sleep(Duration::from_millis(500));
+            if self.asr.release_if_idle() {
+                self.log(format!("idle: released the ASR model after {} idle minutes", self.asr.idle_minutes()));
+            }
             let low = self.setting_bool("low_vram");
             let Ok(mut st) = self.engine.try_lock() else { continue };
             let idle = st.last_used.elapsed();
@@ -1681,7 +1695,7 @@ impl App {
             "speakerFolder": self.speaker_folder().to_string_lossy(),
             // this engine's own list: every model it has plans for, and the strings that select each
             "engineModels": self.registry.read().unwrap().entries.iter().map(|m| m.summary()).collect::<Vec<_>>(),
-            "asr": {"available": false, "reason": "Rust 版エンジンでは口パクの ASR は未対応です"},
+            "asr": self.asr.status(),
             "modelInfo": info,
             "tokenSplit": {"threshold": threshold, "applies": threshold != "none", "modelTokenizer": model.tokenizer_repo,
                            "bunsetsu": settings.get("token_split_bunsetsu").cloned().unwrap_or(json!(false)),
@@ -1736,7 +1750,7 @@ impl App {
             Ok(s) => s,
             Err(e) => return Reply::json(400, &json!({"detail": format!("{e:#}")})),
         };
-        let result = self.asr.model().and_then(|m| m.anchors(&text, &samples));
+        let result = self.asr.anchors(&text, &samples);
         match result {
             Ok(mut v) => {
                 v["available"] = json!(true);
@@ -1863,6 +1877,12 @@ impl App {
             if k == "seed" && !v.as_i64().map(|n| (0..1i64 << 31).contains(&n)).unwrap_or(false) {
                 bail!("seed は 0 以上 2^31 未満の整数で指定してください");
             }
+            if k == "asr_threads" && !v.as_u64().map(|n| n <= 64).unwrap_or(false) {
+                bail!("asr_threads は0〜64の整数で指定してください（0 は自動）");
+            }
+            if k == "asr_idle_minutes" && !v.as_u64().map(|n| n <= 1440).unwrap_or(false) {
+                bail!("asr_idle_minutes は0〜1440の整数で指定してください（0 は手放さない）");
+            }
             next[k.as_str()] = v.clone();
         }
         let low = next.get("low_vram").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1887,7 +1907,11 @@ impl App {
         let tmp = self.settings_path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
         std::fs::rename(&tmp, &self.settings_path)?;
+        let (threads, idle) = asr_knobs(&next);
         *self.settings.lock().unwrap() = next;
+        if self.asr.configure(threads, idle) {
+            self.log(format!("asr timeline: released the ASR model (threads -> {threads})"));
+        }
         if let Some(path) = new_codec_path {
             *self.codec.write().unwrap() = path;
             st.pipeline = None;

@@ -1309,15 +1309,45 @@ fn split_at_quiet_points(audio: &[f32], chunk: usize, search: usize, window: usi
 
 // ------------------------------------------------------------------------------------------ the engine's side
 /// What the server keeps: the model, loaded on first use, and the download.
+/// Minutes without use before the model is dropped (about 1 GB of RAM); 0 keeps it. Setting asr_idle_minutes.
+pub const DEFAULT_IDLE_MINUTES: u64 = 10;
+
+/// The settings asr_threads / asr_idle_minutes and the use of the loaded model.
+struct Knobs {
+    threads: usize,
+    idle: Duration,
+    last_used: Instant,
+    busy: usize,
+    last_seconds: Option<f64>,
+}
+
+/// Whether a model unused since `last_used` is to be dropped at `now` (never while a line is measured).
+fn idle_expired(idle: Duration, last_used: Instant, busy: usize, now: Instant) -> bool {
+    busy == 0 && !idle.is_zero() && now.saturating_duration_since(last_used) >= idle
+}
+
 pub struct Timeline {
     pub folder: PathBuf,
+    // lock order: model, then knobs
     model: Mutex<Option<Arc<Model>>>,
+    knobs: Mutex<Knobs>,
     pub fetcher: Fetcher,
 }
 
 impl Timeline {
     pub fn new(box_dir: &Path) -> Self {
-        Timeline { folder: model_folder(box_dir), model: Mutex::new(None), fetcher: Fetcher::default() }
+        Timeline {
+            folder: model_folder(box_dir),
+            model: Mutex::new(None),
+            knobs: Mutex::new(Knobs {
+                threads: default_threads(),
+                idle: Duration::from_secs(DEFAULT_IDLE_MINUTES * 60),
+                last_used: Instant::now(),
+                busy: 0,
+                last_seconds: None,
+            }),
+            fetcher: Fetcher::default(),
+        }
     }
 
     pub fn available(&self) -> bool {
@@ -1328,6 +1358,53 @@ impl Timeline {
         self.model.lock().unwrap().is_some()
     }
 
+    /// asr_threads (0: a quarter of the CPUs) and asr_idle_minutes (0: keep the model). The encoder's threads
+    /// are fixed when it is loaded, so a new count drops the loaded model and the next line loads it again.
+    /// Returns whether the model was dropped.
+    pub fn configure(&self, threads: usize, idle_minutes: u64) -> bool {
+        let mut slot = self.model.lock().unwrap();
+        let mut k = self.knobs.lock().unwrap();
+        let wanted = if threads == 0 { default_threads() } else { threads };
+        let mut dropped = false;
+        if wanted != k.threads {
+            k.threads = wanted;
+            dropped = slot.take().is_some();
+        }
+        k.idle = Duration::from_secs(idle_minutes * 60);
+        dropped
+    }
+
+    /// Drop the model when it has not been used for asr_idle_minutes (called from the server's idle loop;
+    /// never waits for a model being loaded). Returns whether it was dropped.
+    pub fn release_if_idle(&self) -> bool {
+        let Ok(mut slot) = self.model.try_lock() else { return false };
+        if slot.is_none() {
+            return false;
+        }
+        let k = self.knobs.lock().unwrap();
+        if !idle_expired(k.idle, k.last_used, k.busy, Instant::now()) {
+            return false;
+        }
+        drop(k);
+        slot.take();
+        true
+    }
+
+    pub fn idle_minutes(&self) -> u64 {
+        self.knobs.lock().unwrap().idle.as_secs() / 60
+    }
+
+    pub fn status(&self) -> Value {
+        let loaded = self.loaded();
+        let k = self.knobs.lock().unwrap();
+        json!({
+            "available": self.available(), "loaded": loaded, "model": MODEL_NAME,
+            "sampleRate": SAMPLE_RATE, "resolution": FRAME_SECONDS, "timeShift": time_shift(),
+            "threads": k.threads, "idleMinutes": k.idle.as_secs_f64() / 60.0,
+            "lastSeconds": k.last_seconds, "error": Value::Null,
+        })
+    }
+
     pub fn model(&self) -> Result<Arc<Model>> {
         let mut slot = self.model.lock().unwrap();
         if let Some(m) = slot.as_ref() {
@@ -1336,9 +1413,25 @@ impl Timeline {
         if !self.available() {
             bail!("ASR model not found: {}", self.folder.join(MODEL_NAME).display());
         }
-        let m = Arc::new(Model::load(&self.folder, default_threads())?);
+        let threads = self.knobs.lock().unwrap().threads;
+        let m = Arc::new(Model::load(&self.folder, threads)?);
         *slot = Some(m.clone());
+        self.knobs.lock().unwrap().last_used = Instant::now();
         Ok(m)
+    }
+
+    /// Model::anchors on the shared model (loaded on first use); counts as use for asr_idle_minutes.
+    pub fn anchors(&self, text: &str, samples: &[f32]) -> Result<Value> {
+        self.knobs.lock().unwrap().busy += 1;
+        let started = Instant::now();
+        let result = self.model().and_then(|m| m.anchors(text, samples));
+        let mut k = self.knobs.lock().unwrap();
+        k.busy -= 1;
+        k.last_used = Instant::now();
+        if result.is_ok() {
+            k.last_seconds = Some((started.elapsed().as_secs_f64() * 100.0).round() / 100.0);
+        }
+        result
     }
 }
 
@@ -1368,6 +1461,26 @@ pub fn run_cli(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_release_waits_for_the_minutes_and_for_the_line() {
+        let start = Instant::now();
+        let ten = Duration::from_secs(600);
+        assert!(!idle_expired(ten, start, 0, start + Duration::from_secs(599)));
+        assert!(idle_expired(ten, start, 0, start + Duration::from_secs(601)));
+        assert!(!idle_expired(ten, start, 1, start + Duration::from_secs(10_000)), "busy");
+        assert!(!idle_expired(Duration::ZERO, start, 0, start + Duration::from_secs(10_000)), "0 keeps it");
+    }
+
+    #[test]
+    fn zero_threads_is_a_quarter_of_the_cpus() {
+        let t = Timeline::new(Path::new("."));
+        assert!(!t.configure(0, 10));
+        assert_eq!(t.status()["threads"], json!(default_threads()));
+        assert!(!t.configure(7, 0), "nothing loaded to drop");
+        assert_eq!(t.status()["threads"], json!(7));
+        assert_eq!(t.idle_minutes(), 0);
+    }
 
     fn tone(seconds: f64) -> Vec<f32> {
         (0..(seconds * SAMPLE_RATE as f64) as usize).map(|i| 0.3 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16000.0).sin()).collect()
