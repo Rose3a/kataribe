@@ -207,6 +207,47 @@ class VocoderAndEditorDefaultsTests(unittest.TestCase):
         converted = voicevox_engine.READING_DICTIONARY.convert("Hello World", **opts_v5, preserve_tags=True)
         self.assertEqual(converted, "Hello World")
 
+    def test_timing_record_tells_which_steps_replayed_a_cuda_graph(self):
+        import threading
+        from types import SimpleNamespace
+
+        def wrapper(replays=0, captures=0, eager=0):
+            return SimpleNamespace(replays=replays, captures=captures, eager=eager)
+
+        text, dp, kv = wrapper(3, 1), wrapper(2, 1), wrapper(eager=4)
+        backend = SimpleNamespace(graphs={"text_encoder": text, "duration_predictor": dp, "context_kv": kv})
+        adapter = editor_engine.EditorAdapter.__new__(editor_engine.EditorAdapter)
+        adapter.delegate = SimpleNamespace(tts=SimpleNamespace(backend=backend))
+        adapter.settings = {"low_vram": False}
+        adapter.state_lock = threading.Lock()
+
+        before = adapter._cuda_graph_counters()
+        text.replays += 1                         # 撮影済み: リプレイだけ
+        dp.replays += 1; dp.captures += 1         # 新しい形: 撮影して流した
+        kv.eager += 1                             # 撮れない: 普通に実行
+        report = adapter._cuda_graph_report(before)
+        self.assertTrue(report["enabled"])
+        parts = {p["name"]: p for p in report["parts"]}
+        self.assertEqual((parts["text_encoder"]["replays"], parts["text_encoder"]["captures"]), (1, 0))
+        self.assertEqual(parts["text_encoder"]["label"], "テキスト")
+        self.assertEqual((parts["duration_predictor"]["replays"], parts["duration_predictor"]["captures"]), (0, 1))
+        self.assertEqual((parts["context_kv"]["replays"], parts["context_kv"]["eager"]), (0, 1))
+
+        # 呼ばれなかった処理は載せない
+        before = adapter._cuda_graph_counters()
+        text.replays += 1
+        self.assertEqual([p["name"] for p in adapter._cuda_graph_report(before)["parts"]], ["text_encoder"])
+
+        # 省VRAM でグラフを撮らない / CUDA（PyTorch）版のように graphs を持たない / 未読み込み
+        backend.graphs = {}
+        adapter.settings["low_vram"] = True
+        off = adapter._cuda_graph_report(adapter._cuda_graph_counters())
+        self.assertEqual((off["enabled"], off["reason"]), (False, "省VRAM のため無効"))
+        adapter.delegate.tts.backend = SimpleNamespace()
+        self.assertFalse(adapter._cuda_graph_report(None)["enabled"])
+        adapter.delegate = SimpleNamespace()
+        self.assertEqual(adapter._cuda_graph_report(None)["reason"], "エンジン未読み込み")
+
 
 if __name__ == "__main__":
     unittest.main()

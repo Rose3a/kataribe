@@ -11,12 +11,7 @@
       <QBar class="inspect-header row items-center no-wrap">
         <QIcon name="speed" size="20px" class="q-mr-xs" />
         <span class="text-weight-bold">速度検証・語彙確認</span>
-        <QBadge
-          v-if="speakerLabel"
-          outline
-          color="primary"
-          class="q-ml-sm"
-        >
+        <QBadge v-if="speakerLabel" outline color="primary" class="q-ml-sm">
           {{ speakerLabel }}
         </QBadge>
         <QBadge
@@ -93,7 +88,9 @@
             placeholder="検証するセリフを入力（| で手動区切りも試せます）"
             hideBottomSpace
           />
-          <div class="row items-center q-gutter-sm q-mt-xs text-caption muted-text">
+          <div
+            class="row items-center q-gutter-sm q-mt-xs text-caption muted-text"
+          >
             <span>文字数: {{ draftText.length }}</span>
             <span>ステップ数: {{ effectiveSteps }}</span>
             <span v-if="effectiveTokenSplit === 'off'">語彙分割: 使わない</span>
@@ -130,7 +127,11 @@
               <QBadge v-if="activeTiming.backend" color="primary" outline>
                 {{ activeTiming.backend }}
               </QBadge>
-              <QBadge v-if="activeTiming.codecDecoder" color="secondary" outline>
+              <QBadge
+                v-if="activeTiming.codecDecoder"
+                color="secondary"
+                outline
+              >
                 {{ activeTiming.codecDecoder }}
               </QBadge>
               <QBadge v-if="activeTiming.steps != null" color="info" outline>
@@ -138,6 +139,20 @@
               </QBadge>
               <QBadge v-if="activeTiming.continuation" color="purple" outline>
                 続き生成
+              </QBadge>
+              <QBadge
+                v-if="cudaGraphSummary"
+                :color="cudaGraphSummary.color"
+                :outline="cudaGraphSummary.state !== 'replay'"
+                data-testid="irodori-cuda-graph-badge"
+              >
+                <QIcon
+                  :name="cudaGraphSummary.icon"
+                  size="13px"
+                  class="q-mr-xs"
+                />
+                {{ cudaGraphSummary.label }}
+                <QTooltip>{{ cudaGraphSummary.tooltip }}</QTooltip>
               </QBadge>
             </div>
           </div>
@@ -175,6 +190,14 @@
                   <div class="row items-center no-wrap q-gutter-xs">
                     <span class="phase-dot" :class="`phase-${seg.key}`" />
                     <span class="phase-card-name">{{ seg.label }}</span>
+                    <QIcon
+                      v-if="seg.graphMark"
+                      :name="seg.graphMark.icon"
+                      :class="`graph-mark-${seg.graphMark.state}`"
+                      size="16px"
+                    >
+                      <QTooltip>{{ seg.graphMark.text }}</QTooltip>
+                    </QIcon>
                   </div>
                   <span class="phase-card-pct">{{ seg.pct.toFixed(1) }}%</span>
                 </div>
@@ -182,7 +205,10 @@
                   <span class="phase-sec">{{ formatSec(seg.ms) }} s</span>
                   <span class="phase-ms">({{ seg.ms.toFixed(1) }} ms)</span>
                 </div>
-                <div v-if="seg.details.length > 0" class="phase-card-details q-mt-xs">
+                <div
+                  v-if="seg.details.length > 0"
+                  class="phase-card-details q-mt-xs"
+                >
                   <span
                     v-for="(d, idx) in seg.details"
                     :key="`${d.name}-${idx}`"
@@ -190,6 +216,24 @@
                   >
                     {{ d.name }}: {{ d.ms.toFixed(1) }}ms
                   </span>
+                </div>
+                <div
+                  v-if="cudaGraphParts[seg.key]?.length"
+                  class="phase-card-graph q-mt-xs"
+                  data-testid="irodori-cuda-graph-phase"
+                >
+                  <div class="phase-card-graph-title">CUDA Graph</div>
+                  <div
+                    v-for="part in cudaGraphParts[seg.key]"
+                    :key="part.name"
+                    class="graph-row"
+                    :class="`graph-row-${part.state}`"
+                  >
+                    <QIcon :name="part.icon" size="14px" />
+                    <span class="graph-row-label">{{ part.label }}</span>
+                    <span class="graph-row-status">{{ part.statusText }}</span>
+                    <QTooltip>{{ part.tooltip }}</QTooltip>
+                  </div>
                 </div>
               </div>
             </div>
@@ -218,6 +262,42 @@
                   </small>
                 </span>
               </div>
+              <div
+                v-if="cudaGraphSummary"
+                class="summary-item cuda-graph-summary"
+              >
+                <span class="summary-label">CUDA Graph</span>
+                <span class="summary-val row items-center no-wrap">
+                  <QIcon
+                    :name="cudaGraphSummary.icon"
+                    :class="`graph-mark-${cudaGraphSummary.state}`"
+                    size="18px"
+                    class="q-mr-xs"
+                  />
+                  {{ cudaGraphSummary.headline }}
+                </span>
+                <div
+                  v-if="cudaGraphParts.other?.length"
+                  class="phase-card-graph"
+                >
+                  <div
+                    v-for="part in cudaGraphParts.other"
+                    :key="part.name"
+                    class="graph-row"
+                    :class="`graph-row-${part.state}`"
+                  >
+                    <QIcon :name="part.icon" size="14px" />
+                    <span class="graph-row-label">{{ part.label }}</span>
+                    <span class="graph-row-status">{{ part.statusText }}</span>
+                  </div>
+                </div>
+                <small
+                  v-if="cudaGraphSummary.totalParts > 0"
+                  class="summary-note"
+                >
+                  {{ IRODORI_CUDA_GRAPH_LEGEND }}
+                </small>
+              </div>
               <div v-if="activeTiming.vram" class="summary-item">
                 <span class="summary-label">VRAM</span>
                 <span class="summary-val">
@@ -234,7 +314,7 @@
             <div v-if="timingItems.length > 1" class="history-strip q-mt-sm">
               <span class="history-label">履歴:</span>
               <button
-                v-for="item in timingItems"
+                v-for="{ item, graphMark } in timingHistory"
                 :key="item.id"
                 type="button"
                 class="history-pill"
@@ -242,6 +322,12 @@
                 :title="item.text"
                 @click="selectTimingItem(item)"
               >
+                <QIcon
+                  v-if="graphMark"
+                  :name="graphMark.icon"
+                  :class="`graph-mark-${graphMark.state}`"
+                  size="13px"
+                />
                 #{{ item.id }} {{ formatSec(item.totalMs) }}s ({{
                   Math.round(item.totalMs)
                 }}ms) · {{ item.text.length }}字
@@ -264,7 +350,11 @@
               <QBadge v-if="v5BucketSize != null" outline color="info">
                 v5 bucket {{ v5BucketSize }}
               </QBadge>
-              <QBadge v-if="changedTokenCount > 0" color="orange-8" textColor="white">
+              <QBadge
+                v-if="changedTokenCount > 0"
+                color="orange-8"
+                textColor="white"
+              >
                 分割 {{ changedTokenCount }} トークン
               </QBadge>
             </div>
@@ -308,9 +398,20 @@
               <span class="legend-swatch swatch-mark" />手動区切り (|)
             </span>
             <span v-if="tokenResponse" class="legend-meta">
-              トークナイザ: {{ tokenResponse.source === "model" ? "読み込み中モデル" : "既定フォールバック" }}
-              <template v-if="tokenResponse.listed"> · v5分け方辞書適用</template>
-              <template v-else-if="tokenResponse.applies && tokenResponse.threshold != null">
+              トークナイザ:
+              {{
+                tokenResponse.source === "model"
+                  ? "読み込み中モデル"
+                  : "既定フォールバック"
+              }}
+              <template v-if="tokenResponse.listed">
+                · v5分け方辞書適用</template
+              >
+              <template
+                v-else-if="
+                  tokenResponse.applies && tokenResponse.threshold != null
+                "
+              >
                 · 境目 {{ tokenResponse.threshold }}
               </template>
               <template v-if="tokenResponse.bunsetsu"> · 文節分割ON</template>
@@ -341,7 +442,9 @@
                   }"
                   :title="tokenTooltip(tok)"
                 >
-                  <span class="token-text">{{ formatTokenText(tok.text) }}</span>
+                  <span class="token-text">{{
+                    formatTokenText(tok.text)
+                  }}</span>
                   <span v-if="showScores" class="token-score">
                     {{ tok.score.toFixed(1) }}
                   </span>
@@ -376,7 +479,9 @@
                     }"
                     :title="tokenTooltip(tok)"
                   >
-                    <span class="token-text">{{ formatTokenText(tok.text) }}</span>
+                    <span class="token-text">{{
+                      formatTokenText(tok.text)
+                    }}</span>
                     <span v-if="showScores" class="token-score">
                       {{ tok.score.toFixed(1) }}
                     </span>
@@ -415,6 +520,10 @@ import {
   irodoriDefaultCfgSpeaker,
   irodoriDefaultEnglishReading,
   irodoriDefaultSteps,
+  IRODORI_CUDA_GRAPH_LEGEND,
+  irodoriCudaGraphPartView,
+  irodoriCudaGraphSummary,
+  type IrodoriCudaGraphPartView,
   irodoriInspectAudioKey,
   irodoriV5,
   type IrodoriTimingRecord,
@@ -472,8 +581,7 @@ const audioItem = computed(() =>
 const originalLineText = computed(() => audioItem.value?.text ?? "");
 
 const endpoint = computed(() => {
-  const engineId =
-    audioItem.value?.voice.engineId ?? store.state.engineIds[0];
+  const engineId = audioItem.value?.voice.engineId ?? store.state.engineIds[0];
   if (!engineId) return undefined;
   return engineEndpoint(store.state, engineId);
 });
@@ -505,11 +613,72 @@ const effectiveTokenSplit = computed(
 const activeTiming = computed<IrodoriTimingRecord | undefined>(() => {
   if (timingItems.value.length === 0) return undefined;
   if (selectedTimingId.value != null) {
-    const found = timingItems.value.find((x) => x.id === selectedTimingId.value);
+    const found = timingItems.value.find(
+      (x) => x.id === selectedTimingId.value,
+    );
     if (found) return found;
   }
   return timingItems.value[0];
 });
+
+const cudaGraphSummary = computed(() =>
+  irodoriCudaGraphSummary(activeTiming.value?.cudaGraph),
+);
+
+/** 段階（言語予測・生成など）ごとの CUDA Graph の処理。段階の分からないものは other。 */
+const cudaGraphParts = computed(() => {
+  const byPhase: Record<string, IrodoriCudaGraphPartView[]> = {};
+  const graph = activeTiming.value?.cudaGraph;
+  if (!graph?.enabled) return byPhase;
+  for (const part of graph.parts) {
+    const view = irodoriCudaGraphPartView(part);
+    const key = view.phase ?? "other";
+    (byPhase[key] ??= []).push(view);
+  }
+  return byPhase;
+});
+
+/** 段階の名前の横に出す印（1 つでも初回記録なら ●、全部リプレイなら ⚡）。 */
+function cudaGraphPhaseMark(
+  phase: string,
+): { icon: string; state: string; text: string } | undefined {
+  const parts = cudaGraphParts.value[phase];
+  if (!parts?.length) return undefined;
+  if (parts.some((p) => p.state === "capture")) {
+    return {
+      icon: "radio_button_checked",
+      state: "capture",
+      text: "この段階に初回記録あり（次からリプレイ）",
+    };
+  }
+  if (parts.every((p) => p.state === "replay")) {
+    return { icon: "bolt", state: "replay", text: "この段階はリプレイ" };
+  }
+  if (parts.some((p) => p.state === "mixed" || p.state === "replay")) {
+    return { icon: "bolt", state: "partial", text: "この段階は一部リプレイ" };
+  }
+  return undefined;
+}
+
+/** 履歴のボタンに出す印（リプレイ ⚡・初回記録 ●）。 */
+function historyGraphMark(
+  item: IrodoriTimingRecord,
+): { icon: string; state: string } | undefined {
+  const summary = irodoriCudaGraphSummary(item.cudaGraph);
+  if (!summary) return undefined;
+  if (summary.state === "capture" || summary.state === "replay") {
+    return { icon: summary.icon, state: summary.state };
+  }
+  if (summary.state === "partial") return { icon: "bolt", state: "partial" };
+  return undefined;
+}
+
+const timingHistory = computed(() =>
+  timingItems.value.map((item) => ({
+    item,
+    graphMark: historyGraphMark(item),
+  })),
+);
 
 const barSegments = computed(() => {
   const rec = activeTiming.value;
@@ -522,22 +691,27 @@ const barSegments = computed(() => {
   return rec.groups.map((g) => ({
     ...g,
     pct: Math.max(0, (g.ms / total) * 100),
+    graphMark: cudaGraphPhaseMark(g.key),
   }));
 });
 
 const tokenResult = computed(() => tokenResponse.value?.results[0]);
-const preparedText = computed(() => tokenResponse.value?.preparedTexts?.[0] ?? "");
-
-const finalTokenCount = computed(() =>
-  (tokenResult.value?.tokens ?? []).filter((t) => !t.split).length,
+const preparedText = computed(
+  () => tokenResponse.value?.preparedTexts?.[0] ?? "",
 );
 
-const originalTokenCount = computed(() =>
-  (tokenResult.value?.original ?? []).filter((t) => !t.split).length,
+const finalTokenCount = computed(
+  () => (tokenResult.value?.tokens ?? []).filter((t) => !t.split).length,
 );
 
-const changedTokenCount = computed(() =>
-  (tokenResult.value?.tokens ?? []).filter((t) => !t.split && t.changed).length,
+const originalTokenCount = computed(
+  () => (tokenResult.value?.original ?? []).filter((t) => !t.split).length,
+);
+
+const changedTokenCount = computed(
+  () =>
+    (tokenResult.value?.tokens ?? []).filter((t) => !t.split && t.changed)
+      .length,
 );
 
 const hasSplitDiff = computed(() => {
@@ -576,7 +750,9 @@ function formatTokenText(text: string): string {
   return text === " " ? "␣" : text.replace(/ /g, "␣");
 }
 
-function tokenTooltip(tok: Extract<IrodoriTokenItem, { split?: false }>): string {
+function tokenTooltip(
+  tok: Extract<IrodoriTokenItem, { split?: false }>,
+): string {
   const parts = [`ID: ${tok.id}`, `出現度: ${tok.score.toFixed(2)}`];
   if (tok.tag) parts.push("演技タグ");
   if (tok.changed) {
@@ -716,7 +892,9 @@ async function runBenchmark() {
       },
     );
     if (!response.ok) {
-      throw new Error(`合成に失敗しました (${response.status}): ${await response.text()}`);
+      throw new Error(
+        `合成に失敗しました (${response.status}): ${await response.text()}`,
+      );
     }
     const blob = await response.blob();
     if (lastBenchmarkUrl.value) {
@@ -932,6 +1110,90 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 
+.phase-card-graph {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.phase-card-graph-title {
+  font-size: 0.68rem;
+  opacity: 0.7;
+}
+
+.graph-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.74rem;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border-left: 3px solid transparent;
+}
+
+.graph-row-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.graph-row-status {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.graph-row-replay {
+  background: rgba(33, 186, 69, 0.16);
+  border-left-color: #21ba45;
+}
+
+.graph-row-replay .q-icon,
+.graph-row-mixed .q-icon,
+.graph-mark-replay {
+  color: #21ba45;
+}
+
+.graph-row-capture {
+  background: rgba(255, 152, 0, 0.18);
+  border-left-color: #ff9800;
+}
+
+.graph-row-capture .q-icon,
+.graph-mark-capture {
+  color: #ff9800;
+}
+
+.graph-row-mixed {
+  background: rgba(255, 179, 0, 0.16);
+  border-left-color: #ffb300;
+}
+
+.graph-mark-partial {
+  color: #ffb300;
+}
+
+.graph-row-eager {
+  background: rgba(128, 128, 128, 0.12);
+  border-left-color: rgba(128, 128, 128, 0.5);
+  opacity: 0.8;
+}
+
+.graph-mark-off,
+.graph-mark-none,
+.graph-mark-eager {
+  color: rgba(128, 128, 128, 0.9);
+}
+
+.cuda-graph-summary {
+  flex: 1 1 260px;
+  max-width: 520px;
+}
+
+.summary-note {
+  font-size: 0.68rem;
+  opacity: 0.7;
+  line-height: 1.35;
+}
+
 .summary-strip {
   display: flex;
   flex-wrap: wrap;
@@ -987,6 +1249,11 @@ onBeforeUnmount(() => {
   cursor: pointer;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+.history-pill .q-icon {
+  vertical-align: -2px;
+  margin-right: 2px;
 }
 
 .history-pill.active {

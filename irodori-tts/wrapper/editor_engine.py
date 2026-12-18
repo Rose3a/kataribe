@@ -692,7 +692,56 @@ class EditorAdapter:
             })
         return result
 
-    def _report_synthesis(self, speaker_name, query, wav, started):
+    # CUDA Graph でリプレイする処理の表示名（cuda_graphs.install の戻り値のキー）
+    CUDA_GRAPH_LABELS = {
+        "text_encoder": "テキスト",
+        "caption_encoder": "キャプション",
+        "duration_predictor": "時間予測",
+        "duration_tail": "時間予測（合計）",
+        "context_kv": "文脈 K/V",
+        "prefix_kv": "前の行 K/V",
+        "prefix_encoder": "前の行の符号化",
+    }
+
+    def _cuda_graph_counters(self):
+        """いま読み込まれている backend の CUDA Graph の回数（リプレイ・撮影・通常実行）。"""
+        backend = getattr(getattr(getattr(self, "delegate", None), "tts", None), "backend", None)
+        graphs = getattr(backend, "graphs", None)
+        counters = {}
+        for name, wrapper in (graphs or {}).items():
+            if hasattr(wrapper, "replays"):
+                counters[name] = (id(wrapper), wrapper.replays, wrapper.captures, wrapper.eager)
+        return {"backend": backend, "has_graphs": graphs is not None, "counters": counters}
+
+    def _cuda_graph_report(self, before):
+        """この 1 行で CUDA Graph をどう使ったか（速度検証パネル用）。
+
+        parts の replays は撮影済みのグラフを流した回数（撮影した回の 1 回は captures に数える）、
+        eager は撮れない・CPU 入力などで普通に実行した回数。
+        """
+        after = self._cuda_graph_counters()
+        if after["backend"] is None:
+            return {"enabled": False, "reason": "エンジン未読み込み", "parts": []}
+        if not after["has_graphs"]:
+            return {"enabled": False, "reason": "このバックエンドでは使わない（TensorRT 版のみ）", "parts": []}
+        if not after["counters"]:
+            with self.state_lock:
+                low_vram = bool(self.settings.get("low_vram", False))
+            reason = "省VRAM のため無効" if low_vram else "無効（量子化の重みなど）"
+            return {"enabled": False, "reason": reason, "parts": []}
+        previous = (before or {}).get("counters", {})
+        parts = []
+        for name, (ident, replays, captures, eager) in after["counters"].items():
+            old = previous.get(name)
+            if old is None or old[0] != ident:  # 生成中に読み込み直した
+                old = (ident, 0, 0, 0)
+            d_replays, d_captures, d_eager = replays - old[1], captures - old[2], eager - old[3]
+            if d_replays or d_captures or d_eager:
+                parts.append({"name": name, "label": self.CUDA_GRAPH_LABELS.get(name, name),
+                              "replays": max(0, d_replays - d_captures), "captures": d_captures, "eager": d_eager})
+        return {"enabled": True, "reason": None, "parts": parts}
+
+    def _report_synthesis(self, speaker_name, query, wav, started, graph_before=None):
         """生成の計測値を1行にまとめる（デバッグ時はコンソールにも流れる）。"""
         elapsed = max(0.0, time.perf_counter() - started)
         audio_seconds = _wav_seconds(wav)
@@ -748,6 +797,10 @@ class EditorAdapter:
             chars=len(text), steps=query.get("irodori_steps"), backend=backend, model=model,
             seed=query.get("irodori_seed"), phases=phases)
         total_ms = round(elapsed * 1000.0, 1)
+        try:
+            cuda_graph = self._cuda_graph_report(graph_before)
+        except Exception:  # noqa: BLE001 - 表示用なので生成は止めない
+            cuda_graph = None
         raw_phases = runtime_ms if runtime_ms else wall_phase_ms
         groups = self._group_phase_ms(raw_phases, total_ms)
         with self.progress_lock:
@@ -772,6 +825,7 @@ class EditorAdapter:
                 "groups": groups,
                 "rawPhases": [{"name": n, "ms": round(float(m), 1)} for n, m in raw_phases],
                 "vram": self._vram_snapshot(),
+                "cudaGraph": cuda_graph,
             })
 
     def timings(self):
@@ -1549,13 +1603,14 @@ class EditorAdapter:
             self.delegate.token_split_bunsetsu = bool(self.settings.get("token_split_bunsetsu", False))
             # 他の TTS の演技タグ（[laughing] など）を絵文字にするか（acting_tags.py）
             self.delegate.acting_tags = bool(self.settings.get("acting_tags", True))
+            graph_before = self._cuda_graph_counters()
             started = time.perf_counter()
             try:
                 result = self.delegate.synthesize(query, sid)
             except Exception:
                 self._set_progress("error", 100, active=False)
                 raise
-            self._report_synthesis(name, query, result, started)
+            self._report_synthesis(name, query, result, started, graph_before=graph_before)
         self._set_progress("complete", 100, active=False)
         return result
 

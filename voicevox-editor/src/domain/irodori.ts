@@ -734,6 +734,203 @@ export type IrodoriTimingVram = {
   allocMb: number;
 };
 
+/** CUDA Graph でリプレイする処理 1 つ分の、その行での回数。 */
+export type IrodoriTimingCudaGraphPart = {
+  name: string;
+  label: string;
+  /** 記録済みのグラフを流した回数 */
+  replays: number;
+  /** 初めての形なので記録した回数（記録した回は速くならない） */
+  captures: number;
+  /** 記録できない・対象外で普通に実行した回数 */
+  eager: number;
+};
+
+export type IrodoriTimingCudaGraph = {
+  enabled: boolean;
+  /** 使わないときの理由（省VRAM・Rust 版 v5 など） */
+  reason?: string | null;
+  parts: IrodoriTimingCudaGraphPart[];
+};
+
+export type IrodoriCudaGraphSummary = {
+  state: "replay" | "capture" | "partial" | "eager" | "none" | "off";
+  /** 上のバッジの文言 */
+  label: string;
+  /** 下の欄の見出し（「4 か所すべてリプレイ」など） */
+  headline: string;
+  color: string;
+  icon: string;
+  tooltip: string;
+  /** リプレイが 1 回でもあった処理の数 */
+  replayedParts: number;
+  totalParts: number;
+};
+
+/** 速度検証の言葉の説明（下の欄に添える） */
+export const IRODORI_CUDA_GRAPH_LEGEND =
+  "リプレイ＝前に記録した GPU の手順をまとめて流す（速い）。初回記録＝初めての長さなので手順を記録した回（この回は速くならず、次から速い）。通常実行＝記録せずに普通に計算。";
+
+/** 速度検証パネルのバッジ用に、その行で CUDA Graph をどう使ったかをまとめる（古いエンジンは undefined）。 */
+export function irodoriCudaGraphSummary(
+  graph: IrodoriTimingCudaGraph | null | undefined,
+): IrodoriCudaGraphSummary | undefined {
+  if (!graph) return undefined;
+  const parts = graph.enabled ? graph.parts : [];
+  const totalParts = parts.length;
+  const replayedParts = parts.filter((p) => p.replays > 0).length;
+  const base = { replayedParts, totalParts };
+  if (!graph.enabled) {
+    const reason = graph.reason ?? "CUDA Graph を使っていません";
+    return {
+      ...base,
+      state: "off",
+      label: "CUDA Graph なし",
+      headline: `使っていない（${reason}）`,
+      color: "grey",
+      icon: "block",
+      tooltip: reason,
+    };
+  }
+  if (totalParts === 0) {
+    return {
+      ...base,
+      state: "none",
+      label: "CUDA Graph 対象なし",
+      headline: "この行では対象の処理なし",
+      color: "grey",
+      icon: "remove",
+      tooltip: "この行ではリプレイの対象になる処理が呼ばれませんでした",
+    };
+  }
+  const capturedParts = parts.filter((p) => p.captures > 0).length;
+  const eagerParts = parts.filter((p) => p.eager > 0).length;
+  if (capturedParts > 0) {
+    return {
+      ...base,
+      state: "capture",
+      label: `CUDA Graph 初回記録あり（リプレイ ${replayedParts}/${totalParts} か所）`,
+      headline: `${totalParts} か所中 ${capturedParts} か所は初回記録（次からリプレイ）`,
+      color: "orange",
+      icon: "radio_button_checked",
+      tooltip:
+        "初めての長さの処理を記録しました。記録した回は速くなりません。同じ長さなら次からリプレイで速くなります。",
+    };
+  }
+  if (eagerParts === 0) {
+    return {
+      ...base,
+      state: "replay",
+      label: `CUDA Graph リプレイ ${replayedParts}/${totalParts} か所`,
+      headline: `${totalParts} か所すべてリプレイ`,
+      color: "positive",
+      icon: "bolt",
+      tooltip: "対象の処理はすべて記録済みの手順をリプレイしました",
+    };
+  }
+  if (replayedParts === 0) {
+    return {
+      ...base,
+      state: "eager",
+      label: "CUDA Graph 通常実行（リプレイなし）",
+      headline: `${totalParts} か所とも通常実行`,
+      color: "grey",
+      icon: "remove",
+      tooltip: "対象の処理はリプレイできず、普通に計算しました",
+    };
+  }
+  return {
+    ...base,
+    state: "partial",
+    label: `CUDA Graph 一部リプレイ ${replayedParts}/${totalParts} か所`,
+    headline: `${totalParts} か所中 ${replayedParts} か所リプレイ・残りは通常実行`,
+    color: "amber-8",
+    icon: "bolt",
+    tooltip: "一部の処理はリプレイ、残りは普通に計算しました",
+  };
+}
+
+/** 処理の名前 → 速度検証のどの段階で動くか（v4・v5・Rust の DiT）。 */
+const CUDA_GRAPH_PART_PHASE: Record<string, IrodoriTimingGroup["key"]> = {
+  text_encoder: "duration",
+  caption_encoder: "duration",
+  duration_predictor: "duration",
+  duration_tail: "duration",
+  context_kv: "generate",
+  prefix_kv: "generate",
+  prefix_encoder: "generate",
+  dit: "generate",
+};
+
+export type IrodoriCudaGraphPartView = {
+  name: string;
+  label: string;
+  /** 動く段階。知らない名前は undefined（下の欄にまとめて出す） */
+  phase: IrodoriTimingGroup["key"] | undefined;
+  state: "replay" | "capture" | "mixed" | "eager";
+  /** 「リプレイ」「初回記録」「通常実行」など */
+  statusText: string;
+  icon: string;
+  tooltip: string;
+};
+
+const times = (n: number) => (n > 1 ? `×${n}` : "");
+
+/** 処理 1 つ分を、段階のカードに出す形にする。 */
+export function irodoriCudaGraphPartView(
+  part: IrodoriTimingCudaGraphPart,
+): IrodoriCudaGraphPartView {
+  const base = {
+    name: part.name,
+    label: part.label,
+    phase: CUDA_GRAPH_PART_PHASE[part.name],
+  };
+  const counts = [
+    part.replays > 0 ? `リプレイ ${part.replays} 回` : "",
+    part.captures > 0 ? `初回記録 ${part.captures} 回` : "",
+    part.eager > 0 ? `通常実行 ${part.eager} 回` : "",
+  ]
+    .filter((s) => s !== "")
+    .join("・");
+  if (part.captures > 0) {
+    return {
+      ...base,
+      state: "capture",
+      statusText:
+        part.replays > 0
+          ? `初回記録${times(part.captures)}＋リプレイ${times(part.replays)}`
+          : `初回記録${times(part.captures)}`,
+      icon: "radio_button_checked",
+      tooltip: `${counts}（記録した回は速くならず、次から速い）`,
+    };
+  }
+  if (part.replays > 0 && part.eager === 0) {
+    return {
+      ...base,
+      state: "replay",
+      statusText: `リプレイ${times(part.replays)}`,
+      icon: "bolt",
+      tooltip: counts,
+    };
+  }
+  if (part.replays > 0) {
+    return {
+      ...base,
+      state: "mixed",
+      statusText: `リプレイ${times(part.replays)}・通常${times(part.eager)}`,
+      icon: "bolt",
+      tooltip: counts,
+    };
+  }
+  return {
+    ...base,
+    state: "eager",
+    statusText: `通常実行${times(part.eager)}`,
+    icon: "remove",
+    tooltip: `${counts}（リプレイできる形でなかった）`,
+  };
+}
+
 export type IrodoriTimingRecord = {
   id: number;
   timestamp: number;
@@ -750,6 +947,8 @@ export type IrodoriTimingRecord = {
   groups: IrodoriTimingGroup[];
   rawPhases: IrodoriTimingPhaseDetail[];
   vram: IrodoriTimingVram | null;
+  /** 古いエンジンは返さない */
+  cudaGraph?: IrodoriTimingCudaGraph | null;
 };
 
 export type IrodoriTimingsResponse = {
