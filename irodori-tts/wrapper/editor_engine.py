@@ -38,7 +38,7 @@ from speaker_catalog import (
     speaker_catalog,
 )
 from asr_timeline import (AsrTimeline, decode_wav, ensure_asr_model, asr_package_error,
-                          MODEL_DIR as ASR_MODEL_DIR)
+                          MODEL_DIR as ASR_MODEL_DIR, DEFAULT_IDLE_MINUTES as ASR_DEFAULT_IDLE_MINUTES)
 from tts_cli import SpeakerCassette, mix_line_speakers, resolve_embed_dirs
 from speaker_mix import compose_speaker_mix
 from synthesis_queue import SynthesisQueue
@@ -115,7 +115,7 @@ class EditorAdapter:
                             stream_playback=False, blockwise=False, blockwise_lookahead=False,
                             default_steps=DEFAULT_STEPS_RF,
                             audio_cache_mb=DEFAULT_AUDIO_CACHE_MB, low_vram=False, acting_tags=True,
-                            auto_warmup=True)
+                            auto_warmup=True, asr_threads=0, asr_idle_minutes=ASR_DEFAULT_IDLE_MINUTES)
 
     @property
     def delegate(self):
@@ -195,6 +195,7 @@ class EditorAdapter:
             self.settings = saved
         except (OSError, ValueError, TypeError, KeyError):
             pass
+        self._apply_asr_settings(self.settings)
         self.refresh()
 
     def available_backends(self):
@@ -520,6 +521,12 @@ class EditorAdapter:
             raise ValueError("acting_tags は true か false を指定してください")
         if not isinstance(value.get("auto_warmup", True), bool):
             raise ValueError("auto_warmup は true か false を指定してください")
+        threads = value.get("asr_threads", 0)
+        if isinstance(threads, bool) or not isinstance(threads, int) or not 0 <= threads <= 64:
+            raise ValueError("asr_threads は0〜64の整数で指定してください（0 は自動）")
+        idle = value.get("asr_idle_minutes", ASR_DEFAULT_IDLE_MINUTES)
+        if isinstance(idle, bool) or not isinstance(idle, int) or not 0 <= idle <= 1440:
+            raise ValueError("asr_idle_minutes は0〜1440の整数で指定してください（0 は手放さない）")
         cache_mb = value.get("audio_cache_mb", DEFAULT_AUDIO_CACHE_MB)
         if isinstance(cache_mb, bool) or not isinstance(cache_mb, int) or not 0 <= cache_mb <= 1024:
             raise ValueError("audio_cache_mb は0〜1024の整数で指定してください")
@@ -600,6 +607,15 @@ class EditorAdapter:
             self._set_progress(message, percent)
             return
         self._runtime_log(message)
+
+    def _apply_asr_settings(self, settings):
+        """口パク用 ASR のスレッド数と、使わないときに手放すまでの分を反映する（モデルの読み直しは次に使うとき）。"""
+        reader = getattr(self, "timeline_reader", None)
+        if not hasattr(reader, "configure"):
+            return
+        reader.log = self._runtime_log
+        reader.configure(threads=int(settings.get("asr_threads", 0)),
+                         idle_minutes=int(settings.get("asr_idle_minutes", ASR_DEFAULT_IDLE_MINUTES)))
 
     def _runtime_log(self, message):
         message = str(message).strip()
@@ -1028,7 +1044,8 @@ class EditorAdapter:
         # {"seed": 1} だけ送った外部クライアントの backend が cpu に戻ってしまう。
         with self.state_lock:
             current = dict(self.settings)
-        if any(key != "auto_warmup" and current.get(key) != item for key, item in value.items()):
+        if any(key not in ("auto_warmup", "asr_threads", "asr_idle_minutes") and current.get(key) != item
+               for key, item in value.items()):
             self._cancel_warmup()
         value = {**self.DEFAULT_SETTINGS, **current, **value}
         value.pop("caption", None)
@@ -1059,6 +1076,7 @@ class EditorAdapter:
                 self._close_locked()
             with self.state_lock:
                 self.settings = value
+            self._apply_asr_settings(value)
             if changed_model:
                 # モデルごとに使える話者（埋め込み次元）が違うので一覧を作り直す。
                 self.refresh()

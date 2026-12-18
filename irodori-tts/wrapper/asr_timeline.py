@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import threading
+import time
 import wave
 from pathlib import Path
 
@@ -55,6 +56,8 @@ TIME_SHIFT_SECONDS = float(os.environ.get("IRODORI_ASR_TIME_SHIFT", "0.56"))
 # 最後の数文字を終わりぎわにまとめて出し、文末の時刻が詰まって早くなる。後ろに無音を足して余裕を持たせる。
 HEAD_PAD_SECONDS = float(os.environ.get("IRODORI_ASR_HEAD_PAD", "0"))
 TAIL_PAD_SECONDS = float(os.environ.get("IRODORI_ASR_TAIL_PAD", "1.0"))
+# 使わない時間がこれ（分）を超えたらモデルを手放す（RAM 約 1GB）。0 なら手放さない。設定 asr_idle_minutes。
+DEFAULT_IDLE_MINUTES = 10
 # これより長い音声は、静かな所で分けて読む（Haas の 1 回の上限は 30 秒）
 CHUNK_SECONDS = 30.0
 
@@ -404,7 +407,12 @@ class AsrTimeline:
         self.folder = Path(folder)
         self.files = files or ASR_FILES
         self.directory = self.folder / MODEL_NAME
-        self.threads = threads or max(2, (os.cpu_count() or 4) // 4)
+        self.threads = int(threads) or self.auto_threads()
+        self.idle_seconds = DEFAULT_IDLE_MINUTES * 60.0
+        self.last_used = time.monotonic()
+        self._busy = 0
+        self._watcher: threading.Thread | None = None
+        self.log = None  # 手放したときなどの記録先（エンジンが渡す）
         self.time_shift = float(time_shift)
         self.head_pad = max(0.0, float(head_pad))
         self.tail_pad = max(0.0, float(tail_pad))
@@ -417,10 +425,59 @@ class AsrTimeline:
     def available(self) -> bool:
         return model_ready(self.folder, self.files)
 
+    @staticmethod
+    def auto_threads() -> int:
+        """スレッド数の自動の値: 論理 CPU の 1/4（最低 2）。"""
+        return max(2, (os.cpu_count() or 4) // 4)
+
+    def configure(self, threads: int | None = None, idle_minutes: float | None = None) -> None:
+        """設定 asr_threads（0 は自動）と asr_idle_minutes（0 は手放さない）を反映する。
+
+        onnxruntime のスレッド数は読み込むときに決まるので、変わったら読み込み済みのモデルを手放し、
+        次に使うときに新しいスレッド数で読み直す。"""
+        with self._lock:
+            if threads is not None:
+                wanted = int(threads) or self.auto_threads()
+                if wanted != self.threads:
+                    self.threads = wanted
+                    if self._model is not None:
+                        self._model = None
+                        self._note(f"asr timeline: released the ASR model (threads -> {wanted})")
+            if idle_minutes is not None:
+                self.idle_seconds = max(0.0, float(idle_minutes)) * 60.0
+
+    def release_if_idle(self, now: float | None = None) -> bool:
+        """使わない時間が idle_seconds を超えていたらモデルを手放す（測っている途中は手放さない）。"""
+        with self._lock:
+            if self._model is None or self._busy or self.idle_seconds <= 0:
+                return False
+            if (time.monotonic() if now is None else now) - self.last_used < self.idle_seconds:
+                return False
+            self._model = None
+        self._note(f"asr timeline: released the ASR model after {self.idle_seconds / 60:g} idle minutes")
+        import gc
+
+        gc.collect()
+        return True
+
+    def _note(self, message: str) -> None:
+        if self.log is not None:
+            try:
+                self.log(message)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _watch_idle(self) -> None:
+        while True:
+            time.sleep(15.0)
+            self.release_if_idle()
+
     def status(self) -> dict:
         return {
             "available": self.available,
             "loaded": self._model is not None,
+            "threads": self.threads,
+            "idleMinutes": self.idle_seconds / 60.0,
             "model": MODEL_NAME,
             "sampleRate": SAMPLE_RATE,
             "resolution": FRAME_SECONDS,
@@ -462,6 +519,10 @@ class AsrTimeline:
                 "search": SEARCH_SECONDS,
                 "quiet": QUIET_WINDOW_SECONDS,
             }
+            self.last_used = time.monotonic()
+            if self._watcher is None:
+                self._watcher = threading.Thread(target=self._watch_idle, name="asr-idle-release", daemon=True)
+                self._watcher.start()
             return self._model
 
     def _encode(self, model: dict, mel: np.ndarray) -> np.ndarray:
@@ -578,11 +639,16 @@ class AsrTimeline:
 
     def anchors(self, text: str, samples: np.ndarray) -> dict:
         """入力セリフの文字ごとに (char, start, end) を返す。"""
-        import time
-
-        started = time.perf_counter()
-        asr = self.transcribe(samples)
-        self.last_seconds = round(time.perf_counter() - started, 2)
+        with self._lock:
+            self._busy += 1
+        try:
+            started = time.perf_counter()
+            asr = self.transcribe(samples)
+            self.last_seconds = round(time.perf_counter() - started, 2)
+        finally:
+            with self._lock:
+                self._busy -= 1
+                self.last_used = time.monotonic()
 
         reference = normalize(text)
         # ASR トークンは複数文字を含むことがあるので、文字単位へ展開する

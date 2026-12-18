@@ -279,6 +279,10 @@ export type IrodoriSettings = {
   default_steps?: number;
   /** 生成済み音声をメモリに持っておく量（0〜1024MB、0 で持たない）。古いエンジンは返さない。 */
   audio_cache_mb?: number;
+  /** 口パク・文字ごとの表示の時刻を測る ASR（CPU）のスレッド数（0〜64、0 で論理 CPU の 1/4）。古いエンジンは返さない。 */
+  asr_threads?: number;
+  /** その ASR を使わない時間がこれ（分）を超えたらモデルを手放す（RAM 約 1GB。0〜1440、0 で手放さない）。古いエンジンは返さない。 */
+  asr_idle_minutes?: number;
   /** 省VRAM（TensorRT・CUDA。codec の窓デコード・テキストエンコーダや参照音声用の部品を CPU に置く・待機中の VRAM をすぐ返す。TensorRT では CUDA Graph も使わず、30 秒の待機でエンジンも解放する）。古いエンジンは返さない。 */
   low_vram?: boolean;
   /** 他の TTS の演技タグ（[laughing]・<sigh>・(laughs) など）を絵文字にする。既定オン。古いエンジンは返さない。 */

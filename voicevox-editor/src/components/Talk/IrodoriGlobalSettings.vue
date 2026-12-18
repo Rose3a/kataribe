@@ -310,6 +310,34 @@
         class="q-mb-md"
         @change="saveAudioCacheMb"
       />
+      <template v-if="settings?.asr_threads != undefined">
+        <QInput
+          v-model.number="asrThreads"
+          outlined
+          dense
+          type="number"
+          :min="0"
+          :max="64"
+          label="文字ごとの表示・口パクの ASR のスレッド数（0〜64・0 で自動）"
+          :hint="asrThreadsHint"
+          :disable="locked"
+          class="q-mb-md"
+          @change="saveAsrSetting('asr_threads')"
+        />
+        <QInput
+          v-model.number="asrIdleMinutes"
+          outlined
+          dense
+          type="number"
+          :min="0"
+          :max="1440"
+          label="ASR を使わないときにメモリから外すまで（分・0〜1440）"
+          hint="「再生中のセリフを文字ごとに表示」や ASR の口パクで使う音声認識モデル（CPU・RAM 約 1 GB）を、この時間使わなければ外します。次に使うときに読み込み直し、その 1 回だけ約 2 秒遅れます。0 で外しません（変更時にすぐ保存されます）。"
+          :disable="locked"
+          class="q-mb-md"
+          @change="saveAsrSetting('asr_idle_minutes')"
+        />
+      </template>
       <div v-if="hasUnappliedChanges" class="text-caption text-warning q-mb-sm">
         未適用の変更があります。「設定を適用」を押すと反映されます。
       </div>
@@ -671,6 +699,46 @@ function saveAudioCacheMb() {
   irodoriRequest(endpoint.value, "/irodori/settings", {
     method: "POST",
     body: { audio_cache_mb: value },
+  })
+    .then(async (response) => {
+      if (!response.ok) throw new Error(await response.text());
+    })
+    .catch((cause: unknown) => {
+      error.value = cause instanceof Error ? cause.message : String(cause);
+    });
+}
+// 文字ごとの表示・口パクの ASR（CPU）の設定。変えるとすぐエンジンへ保存する（合成のモデルは読み込み直さない）。
+const asrThreads = ref<number>(0);
+const asrIdleMinutes = ref<number>(10);
+const asrThreadsHint = computed(() => {
+  const auto = Math.max(
+    2,
+    Math.floor((navigator.hardwareConcurrency || 4) / 4),
+  );
+  return `音声から文字ごとの発話時刻を測るときに使う CPU のスレッド数です。0 は自動（論理 CPU の 1/4・この PC では ${auto}）。増やすと 1 行あたりの時間が縮み（10 秒の音声で 3 スレッド約 0.7 秒・6 スレッド約 0.5 秒）、ゲームなどへの負荷は増えます。変えると次に使うときに読み込み直します（変更時にすぐ保存されます）。`;
+});
+function applyAsrSettings(value: Settings | undefined) {
+  asrThreads.value = value?.asr_threads ?? 0;
+  asrIdleMinutes.value = value?.asr_idle_minutes ?? 10;
+}
+function saveAsrSetting(key: "asr_threads" | "asr_idle_minutes") {
+  const [current, max, label] =
+    key === "asr_threads"
+      ? [asrThreads, 64, "ASR のスレッド数は 0〜64"]
+      : [asrIdleMinutes, 1440, "ASR を外すまでの分は 0〜1440"];
+  const value = Number(current.value);
+  if (!Number.isInteger(value) || value < 0 || value > max) {
+    error.value = `${label} の整数で入力してください`;
+    applyAsrSettings(settings.value);
+    return;
+  }
+  error.value = "";
+  current.value = value;
+  if (settings.value) settings.value[key] = value;
+  if (appliedSettings.value) appliedSettings.value[key] = value;
+  irodoriRequest(endpoint.value, "/irodori/settings", {
+    method: "POST",
+    body: { [key]: value },
   })
     .then(async (response) => {
       if (!response.ok) throw new Error(await response.text());
@@ -1151,6 +1219,7 @@ async function run(save: boolean, refreshSpeakers = false) {
     appliedSettings.value = { ...result.settings };
     irodoriStreamPlayback.value = result.settings.stream_playback === true;
     applyAudioCacheMb(result.settings.audio_cache_mb);
+    applyAsrSettings(result.settings);
     addLocalModels(result.models);
     rustEngineModels.value = result.engineModels ?? [];
     ensureModelOption(result.settings.model);

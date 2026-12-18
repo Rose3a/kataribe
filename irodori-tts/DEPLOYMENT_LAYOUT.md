@@ -44,6 +44,7 @@ models/asr/Haas-ja-v1.5-int8/（メルの窓・フィルタバンク、tokenizer
 - 取得を止めたい場合は `IRODORI_ASR_AUTO_DOWNLOAD=0`。
 - Haas はトークンを声より約 0.55 秒遅れて出すので、時刻を一律に前へずらす（既定 0.56 秒、`IRODORI_ASR_TIME_SHIFT`）。
 - 音声が声の直後で終わると Haas が最後の数文字をまとめて出し、文末が早まるので、後ろに無音を足して読む（既定 1 秒、`IRODORI_ASR_TAIL_PAD`）。
+- CPU のスレッド数は設定 `asr_threads`（0 は自動＝論理 CPU の 1/4・最低 2）。変えると読み込み済みのモデルを手放し、次に使うときに新しいスレッド数で読み直す。モデル（RAM 約 1GB）は設定 `asr_idle_minutes`（既定 10 分、0 で手放さない）のあいだ使わなければ手放す。どちらも合成のエンジンは読み込み直さない。
 - 聞き取れなかった文字（驚き・息・泣きなど）は、音量で見た声のある所へ並べる。聞き取れた文字が半分未満の行は ASR を使わず、
   「……」などで区切ったまとまりごとに声のかたまりへ置く。
 - 推論コードは `irodori-tts/wrapper/vendor/haas_onnx`（Haas-ASR の ondevice/common を変更せずに同梱、numpy だけ）。

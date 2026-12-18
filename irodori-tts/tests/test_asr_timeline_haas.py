@@ -172,5 +172,50 @@ class UnmatchedCharsTests(unittest.TestCase):
         self.assertEqual([(a["start"], a["end"]) for a in anchors], [(0.12, 0.5), (0.5, 0.58)])
 
 
+class ThreadsAndIdleReleaseTests(unittest.TestCase):
+    def _loaded(self):
+        timeline = asr_timeline.AsrTimeline(folder=Path(tempfile.gettempdir()))
+        timeline._model = {"fake": True}
+        timeline.last_used = 100.0
+        return timeline
+
+    def test_zero_threads_means_a_quarter_of_the_cpus(self):
+        with patch.object(asr_timeline.os, "cpu_count", return_value=12):
+            self.assertEqual(asr_timeline.AsrTimeline(folder=Path(tempfile.gettempdir())).threads, 3)
+        with patch.object(asr_timeline.os, "cpu_count", return_value=4):
+            self.assertEqual(asr_timeline.AsrTimeline(folder=Path(tempfile.gettempdir())).threads, 2)
+
+    def test_changing_threads_drops_the_loaded_model(self):
+        timeline = self._loaded()
+        timeline.configure(threads=6)
+        self.assertEqual(timeline.threads, 6)
+        self.assertIsNone(timeline._model)
+
+    def test_same_threads_keep_the_model(self):
+        timeline = self._loaded()
+        timeline.configure(threads=timeline.threads)
+        self.assertIsNotNone(timeline._model)
+
+    def test_released_after_the_idle_minutes(self):
+        timeline = self._loaded()
+        timeline.configure(idle_minutes=10)
+        self.assertFalse(timeline.release_if_idle(now=100.0 + 599))
+        self.assertTrue(timeline.release_if_idle(now=100.0 + 601))
+        self.assertIsNone(timeline._model)
+
+    def test_zero_minutes_never_releases(self):
+        timeline = self._loaded()
+        timeline.configure(idle_minutes=0)
+        self.assertFalse(timeline.release_if_idle(now=100.0 + 10**6))
+        self.assertIsNotNone(timeline._model)
+
+    def test_not_released_while_measuring(self):
+        timeline = self._loaded()
+        timeline.configure(idle_minutes=1)
+        timeline._busy = 1
+        self.assertFalse(timeline.release_if_idle(now=100.0 + 10**6))
+        self.assertIsNotNone(timeline._model)
+
+
 if __name__ == "__main__":
     unittest.main()
