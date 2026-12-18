@@ -57,7 +57,9 @@ pub struct Dit {
     next_graph_id: u64,
     seen_sigs: Vec<Vec<u64>>,
     use_graphs: bool,
+    /// graph launches (a capture counts here too, as it launches the new graph) and captures, for the speed view
     pub graph_launches: usize,
+    pub graph_captures: usize,
 }
 
 const MAX_GRAPHS: usize = 8;
@@ -92,7 +94,13 @@ impl Dit {
         let use_graphs = matches!(engine, Model::Trt(_))
             && std::env::var("KATARIBE_CUDA_GRAPH").map(|v| v == "1").unwrap_or(false);
         Dit { engine, pool: Pool::default(), calls: 0, gpu_ms: 0.0, last_pointer: (0, 0), last_v: (0, 0),
-              graphs: Vec::new(), next_graph_id: 1, seen_sigs: Vec::new(), use_graphs, graph_launches: 0 }
+              graphs: Vec::new(), next_graph_id: 1, seen_sigs: Vec::new(), use_graphs, graph_launches: 0,
+              graph_captures: 0 }
+    }
+
+    /// Whether plan calls are captured and replayed as CUDA graphs (KATARIBE_CUDA_GRAPH=1, and capturable).
+    pub fn graphs_enabled(&self) -> bool {
+        self.use_graphs
     }
 
     /// Forget the captured graphs (they point into buffers that are about to be freed).
@@ -136,6 +144,7 @@ impl Dit {
             (Ok(()), Ok(Some(g))) => {
                 g.launch()?;
                 self.graph_launches += 1;
+                self.graph_captures += 1;
                 let id = self.next_graph_id;
                 self.next_graph_id += 1;
                 if self.graphs.len() >= MAX_GRAPHS {

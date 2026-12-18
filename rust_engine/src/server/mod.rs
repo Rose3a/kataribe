@@ -564,6 +564,7 @@ impl App {
             "groups": group_phase_ms(&phases, line.total_ms),
             "rawPhases": phases.iter().map(|(n, v)| json!({"name": n, "ms": (v * 10.0).round() / 10.0})).collect::<Vec<_>>(),
             "vram": vram_snapshot(line.pools, line.peak),
+            "cudaGraph": line.cuda_graph,
         });
         t.1.push_front(item);
         t.1.truncate(12);
@@ -970,12 +971,16 @@ impl App {
         // the peak for every line: the speed view shows it, not only debug mode
         let sampler = Some(crate::gpu::VramSampler::start());
         let mut pools = None;
+        let mut cuda_graph = Value::Null;
         let out = self.with_pipeline(|p| {
+            let counters = |d: &crate::engine::Dit| (d.calls, d.graph_launches, d.graph_captures);
+            let before = counters(&p.dit);
             let r = match sink {
                 Some(s) => p.synth_stream(&req, s),
                 None => p.synth(&req),
             };
             pools = Some((p.bufs.bytes(), p.scratch.bytes()));
+            cuda_graph = dit_cuda_graph(p.dit.graphs_enabled(), before, counters(&p.dit));
             r
         });
         let peak = sampler.map(|s| s.finish());
@@ -1007,7 +1012,7 @@ impl App {
                          ("context_kv", tm.kv), ("adaln", tm.adaln), ("sample_rf", tm.sample), ("trim", tm.trim),
                          ("decode_latent", tm.decode), ("watermark", tm.watermark), ("load_wait", (synth_wall_ms - tm.total).max(0.0)),
                          ("wav", wav_ms)],
-            pools: pools.map(|(a, b)| a + b), peak,
+            pools: pools.map(|(a, b)| a + b), peak, cuda_graph,
         });
         if crate::debug_on() {
             let (backend, model, default_steps) = {
@@ -1074,6 +1079,26 @@ struct TimingLine<'a> {
     pools: Option<usize>,
     /// the highest whole-GPU use while the line was generated (bytes)
     peak: Option<usize>,
+    /// how the line used CUDA graph replay (editor_engine._cuda_graph_report)
+    cuda_graph: Value,
+}
+
+/// The speed view's CUDA graph entry for the DiT plan calls of one line: counters before and after
+/// (calls, launches, captures) and whether graphs are on.
+fn dit_cuda_graph(enabled: bool, before: (usize, usize, usize), after: (usize, usize, usize)) -> Value {
+    if !enabled {
+        return json!({"enabled": false, "reason": "既定でオフ（KATARIBE_CUDA_GRAPH=1 で DiT に使う）", "parts": []});
+    }
+    let calls = after.0.saturating_sub(before.0);
+    let launches = after.1.saturating_sub(before.1);
+    let captures = after.2.saturating_sub(before.2);
+    let parts = if calls > 0 {
+        vec![json!({"name": "dit", "label": "DiT", "replays": launches.saturating_sub(captures), "captures": captures,
+                    "eager": calls.saturating_sub(launches)})]
+    } else {
+        Vec::new()
+    };
+    json!({"enabled": true, "reason": null, "parts": parts})
 }
 
 /// editor_engine._group_phase_ms: 前処理 / 言語予測 / 生成 / デコード. What the stages leave of the total
@@ -2198,4 +2223,22 @@ pub fn run(cfg: ServerConfig) -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cuda_graph_tests {
+    use super::dit_cuda_graph;
+
+    #[test]
+    fn dit_cuda_graph_counts_replays_captures_and_plain_calls() {
+        // 16 steps: 1 plain call (first time these bindings are seen), 1 capture, 14 replays
+        let v = dit_cuda_graph(true, (10, 5, 1), (26, 20, 2));
+        let part = &v["parts"][0];
+        assert_eq!(v["enabled"], true);
+        assert_eq!((part["replays"].as_u64(), part["captures"].as_u64(), part["eager"].as_u64()), (Some(14), Some(1), Some(1)));
+        assert_eq!(dit_cuda_graph(true, (3, 3, 1), (3, 3, 1))["parts"].as_array().map(|a| a.len()), Some(0));
+        let off = dit_cuda_graph(false, (0, 0, 0), (16, 0, 0));
+        assert_eq!(off["enabled"], false);
+        assert!(off["reason"].as_str().is_some_and(|r| r.contains("KATARIBE_CUDA_GRAPH")));
+    }
 }

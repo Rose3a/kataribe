@@ -443,6 +443,8 @@ impl App {
                          ("decode_latent", tm.decode), ("watermark", tm.watermark), ("load_wait", (synth_wall_ms - tm.total).max(0.0)),
                          ("wav", wav_ms)],
             pools, peak: Some(peak),
+            // the v5 path runs its TensorRT plans as they are (no CUDA graph capture)
+            cuda_graph: json!({"enabled": false, "reason": "Rust 版の v5 では使わない", "parts": []}),
         });
         Ok((wav, out.audio))
     }
