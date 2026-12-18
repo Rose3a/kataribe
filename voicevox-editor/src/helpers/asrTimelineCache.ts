@@ -22,7 +22,7 @@ export function getAsrTimelineCached(
   text: string,
   audio: Blob,
 ): Promise<AsrTimelineResponse | null> {
-  // ASR のタイムラインを持たないエンジン（Rust 版）では、取りに行かず「なし」にする
+  // ASR のタイムラインを持たないエンジン（12 月 18 日より前の Rust 版）では、取りに行かず「なし」にする
   if (!irodoriBackendInfo.value.features.timeline) return Promise.resolve(null);
   let byText = timelines.get(audio);
   if (byText == undefined) {

@@ -1,9 +1,11 @@
 # 口パクのタイムライン（/irodori/timeline）で使うASRの依存。
 #
-# モデル本体（model.int8.onnx と tokens.txt、合計約626MB）は初回利用時に
-# エンジンが自動取得して models\asr に置くので、ここでは入れない。
+# ASR は Haas-ja-v1.5 の ONNX int8 版を onnxruntime（CPU）で動かす。推論コードは
+# irodori-tts\wrapper\vendor\haas_onnx に同梱しているので、要るのは onnxruntime だけ。
+# モデル本体（約682MB）は初回利用時にエンジンが自動取得して models\asr に置くので、ここでは入れない。
 #
-#   uv pip install --python .local\venv\Scripts\python.exe -r tools\requirements-asr.txt
+# onnxruntime はセットアップ（tools\components-lib.ps1）が ONNX 一式として既に入れている。
+# 入っていない環境で入れるときは、protobuf の版を崩さないよう --no-deps で入れる:
 #
-# bat\first_setup.bat の環境には requirements-app.txt 経由で既に入っている。
-sherpa-onnx>=1.12,<2
+#   uv pip install --python .local\venv\Scripts\python.exe --no-deps -r tools\requirements-asr.txt
+onnxruntime>=1.24,<2

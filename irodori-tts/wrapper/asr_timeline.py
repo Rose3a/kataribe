@@ -1,18 +1,25 @@
 """ASR のトークン時刻から、セリフ文字ごとの時間アンカーを作る。
 
 口パクのタイムラインは、セリフの文字数から比例配分すると数十ミリ秒ずれる。
-ここでは生成音声を ASR（sherpa-onnx / Parakeet TDT CTC 0.6B JA int8）へ通し、
+ここでは生成音声を ASR（Haas-ja-v1.5 の ONNX int8 版を onnxruntime の CPU で）へ通し、
 「どの文字がいつ発話されたか」を実測してタイムラインの基準にする。
 
 - ASR はあくまで時刻の取得用。文字の対応は入力セリフ（既知）を正とする。
+- Haas（TDT）はトークンを声より遅れて出す。遅れはほぼ一定（合成音声 80 本で中央値 0.55 秒、
+  8 割が 0.46〜0.65 秒）なので、一律に TIME_SHIFT_SECONDS だけ前へずらす。
+  ずらした後は、声の始まりと「、」の後の間の終わりに、前の Parakeet より合った
+  （0.1 秒以内 88%・0.2 秒以内 92%。kataribe/work/haas_v15/offset_check.py）。
 - モデルが無いときは初回利用時に自動で取得する（`ensure_asr_model`）。
   取得に失敗した場合だけ available=False を返し、呼び出し側は推定へ戻す。
 """
 from __future__ import annotations
 
 import base64
+import functools
 import io
+import json
 import os
+import sys
 import threading
 import wave
 from pathlib import Path
@@ -21,19 +28,35 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent  # irodori-tts
 REPO_ROOT = ROOT.parent
+VENDOR_DIR = Path(__file__).resolve().parent / "vendor"  # 同梱の haas_onnx（Apache-2.0）
 MODEL_DIR = Path(os.environ.get("IRODORI_ASR_DIR", str(REPO_ROOT / "models" / "asr")))
-MODEL_FILE = MODEL_DIR / "model.int8.onnx"
-TOKENS_FILE = MODEL_DIR / "tokens.txt"
+MODEL_NAME = "Haas-ja-v1.5-int8"
 
-# 初回利用時に取得するモデル（sherpa-onnx の Parakeet TDT CTC 0.6B JA int8）。
+# 初回利用時に取得するモデル（third-intelligence/Haas-ja-v1.5-ONNX の int8 版、Apache-2.0）。
+# 使うファイルだけ取る（ストリーミング用 encoder・ONNX 版の decoder・話者の網は使わない）。
 # 取得元はリビジョン固定。差し替えたいときは環境変数で上書きする。
-ASR_REPO = os.environ.get(
-    "IRODORI_ASR_REPO",
-    "csukuangfj/sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8")
+ASR_REPO = os.environ.get("IRODORI_ASR_REPO", "third-intelligence/Haas-ja-v1.5-ONNX")
 ASR_REVISION = os.environ.get(
     "IRODORI_ASR_REVISION",
-    "bef18eb066808c90bd0f5df5be685767b0732de8")
-ASR_FILES = {"model.int8.onnx": 655_542_604, "tokens.txt": 28_557}
+    "c456bae7792f550169e40c6141ce311f112795c7")
+ASR_FILES = {
+    f"{MODEL_NAME}/config.json": 829,
+    f"{MODEL_NAME}/decoder.bin": 25_019_004,
+    f"{MODEL_NAME}/encoder.onnx": 1_046_376,
+    f"{MODEL_NAME}/encoder_weights.bin": 655_100_928,
+    f"{MODEL_NAME}/mel_filterbank.f32": 131_584,
+    f"{MODEL_NAME}/mel_window.f32": 1_600,
+    f"{MODEL_NAME}/tokenizer.json": 405_686,
+    f"{MODEL_NAME}/vocab.json": 23_661,
+}
+# トークンの時刻を前へずらす秒数（上の説明）。0 未満にはしない。
+TIME_SHIFT_SECONDS = float(os.environ.get("IRODORI_ASR_TIME_SHIFT", "0.56"))
+# 音声の前後に足す無音（秒）。Haas は声より遅れてトークンを出すので、音声が声の直後で終わると
+# 最後の数文字を終わりぎわにまとめて出し、文末の時刻が詰まって早くなる。後ろに無音を足して余裕を持たせる。
+HEAD_PAD_SECONDS = float(os.environ.get("IRODORI_ASR_HEAD_PAD", "0"))
+TAIL_PAD_SECONDS = float(os.environ.get("IRODORI_ASR_TAIL_PAD", "1.0"))
+# これより長い音声は、静かな所で分けて読む（Haas の 1 回の上限は 30 秒）
+CHUNK_SECONDS = 30.0
 
 _download_lock = threading.Lock()
 _download_thread: threading.Thread | None = None
@@ -117,9 +140,9 @@ def ensure_asr_model(progress=None, log=None, wait_seconds: float = 0.0,
 
 
 def asr_package_error() -> str:
-    """sherpa-onnx 未導入時に出す案内。"""
-    return ("sherpa-onnx が入っていません。"
-            "uv pip install --python .local\\venv\\Scripts\\python.exe -r tools\\requirements-asr.txt "
+    """onnxruntime 未導入時に出す案内（通常はセットアップで入っている）。"""
+    return ("onnxruntime が入っていません。"
+            "uv pip install --python .local\\venv\\Scripts\\python.exe --no-deps -r tools\\requirements-asr.txt "
             "を実行してから、もう一度読み込んでください")
 
 
@@ -128,6 +151,27 @@ FRAME_SECONDS = 0.08  # FastConformer の 8x サブサンプリング（10ms hop
 
 # 時刻を持たない文字（句読点・記号）は前後の文字から補間する
 _PUNCTUATION = set(" 　、。，．！？!?,.・:;；「」『』（）()[]{}〈〉《》…‥~〜ー-―—’‘“”\"'+=*/\\|@#$%^&_`")
+
+
+# 声の切れ目になる記号（伸ばす「ー」「〜」は切れ目にしない）
+_PAUSE_MARKS = set(" 　、。，．！？!?,.…‥")
+# 聞き取れた文字がこれより少ない行（驚き・息・泣きなど）は ASR を使わず、声のある所へ並べる
+MIN_MATCHED_RATIO = 0.5
+
+
+def pause_groups(text: str) -> list[int]:
+    """セリフを声の切れ目になる記号で区切った、まとまりごとの文字数（normalize 後の数え方）。"""
+    groups, count = [], 0
+    for char in text:
+        if char in _PAUSE_MARKS or char.isspace():
+            if count:
+                groups.append(count)
+            count = 0
+        elif normalize(char):
+            count += 1
+    if count:
+        groups.append(count)
+    return groups
 
 
 def to_hiragana(char: str) -> str:
@@ -255,61 +299,282 @@ def resample(samples: np.ndarray, source_rate: int, target_rate: int) -> np.ndar
         return np.interp(target_positions, source_positions, samples).astype(np.float32)
 
 
-class AsrTimeline:
-    """sherpa-onnx の recognizer を遅延ロードして使い回す。"""
+def pieces_with_times(detokenize, records: list[tuple[int, float]]) -> tuple[str, list[str], list[float]]:
+    """[(トークン id, 秒)] を、トークンごとの文字列と秒に直す。
 
-    def __init__(self, model: Path = MODEL_FILE, tokens: Path = TOKENS_FILE, threads: int = 0):
-        self.model = Path(model)
-        self.tokens = Path(tokens)
-        self.threads = threads or max(2, (__import__("os").cpu_count() or 4) // 4)
-        self._recognizer = None
+    Haas の語彙にはバイト単位のトークン（1 文字を数個に分けたもの）があるので、先頭から
+    つないだ文字列の差で、各トークンが足した文字を決める（文字にならないうちは何も足さない）。
+    `detokenize(ids)` はトークン列の文字列。"""
+    ids: list[int] = []
+    tokens: list[str] = []
+    stamps: list[float] = []
+    previous = ""
+    for token, seconds in records:
+        ids.append(token)
+        text = detokenize(ids)
+        if text.endswith("\ufffd"):
+            continue  # 文字になりきっていないバイト（続くトークンで 1 文字になる）
+        added = text[len(previous):] if text.startswith(previous) or len(text) > len(previous) else ""
+        previous = text
+        if added:
+            tokens.append(added)
+            stamps.append(seconds)
+    return (detokenize(ids) if ids else ""), tokens, stamps
+
+
+def log_mel(frontend, audio: np.ndarray) -> np.ndarray:
+    """同梱の MelFrontend（runtime.py）と同じ特徴量を、FFT・パワー・フィルタバンク・log だけ float64 で計算する。
+
+    同梱版は float32 の FFT と行列積で、その丸めが実装ごとに違う（numpy と Rust でずれ、encoder の int8 化で
+    大きくなる）。float64 で計算して最後に float32 へ丸めると、Rust 版（src/asr_timeline.rs）と同じ値になる。"""
+    config = frontend.config
+    x = np.asarray(audio, dtype=np.float32).ravel()
+    frames = x.size // config.hop
+    if frames == 0:
+        return np.zeros((config.n_mels, 0), dtype=np.float32)
+    half = config.n_fft // 2
+    sig = np.zeros(x.size + 2 * half, dtype=np.float32)
+    sig[half] = x[0]
+    if x.size > 1:
+        sig[half + 1 : half + x.size] = x[1:] - np.float32(config.preemph) * x[:-1]
+    index = np.arange(config.n_fft)[None, :] + config.hop * np.arange(frames)[:, None]
+    windowed = (sig[index] * frontend.window).astype(np.float64)
+    spectrum = np.fft.rfft(windowed, n=config.n_fft, axis=1)
+    power = spectrum.real ** 2 + spectrum.imag ** 2
+    mel = np.log(frontend.filterbank.astype(np.float64) @ power.T + float(np.float32(config.log_guard)))
+    mel64 = mel.astype(np.float32).astype(np.float64)
+    mean = mel64.mean(axis=1, keepdims=True)
+    if frames > 1:
+        std = np.sqrt(((mel64 - mean) ** 2).sum(axis=1, keepdims=True) / (frames - 1))
+    else:
+        std = np.zeros_like(mean)
+    return ((mel64 - mean) / (std + config.std_eps)).astype(np.float32)
+
+
+def voiced_segments(samples: np.ndarray, gap_seconds: float = 0.12, floor_db: float = 35.0) -> list[tuple[float, float]]:
+    """音量で見た「声のある所」の [(始まり, 終わり)]（秒）。gap_seconds より短い切れ目はつなぐ。"""
+    hop = SAMPLE_RATE // 100
+    x = np.asarray(samples, dtype=np.float64).ravel()
+    if x.size < 400:
+        return []
+    rms = np.sqrt(np.convolve(x * x, np.ones(400) / 400, "same")[::hop])
+    db = 20 * np.log10(rms + 1e-9)
+    voiced = db > max(float(db.max()) - floor_db, -60.0)
+    segments: list[tuple[float, float]] = []
+    start = None
+    for i, on in enumerate(np.append(voiced, False)):
+        if on and start is None:
+            start = i
+        elif not on and start is not None:
+            if segments and (start - segments[-1][1] * 100) * 0.01 < gap_seconds:
+                segments[-1] = (segments[-1][0], i * 0.01)
+            else:
+                segments.append((start * 0.01, i * 0.01))
+            start = None
+    return segments
+
+
+def spread_over_voice(segments: list[tuple[float, float]], begin: float, end: float, count: int) -> list[float]:
+    """[begin, end] のうち声のある所だけを使って、count 文字の始まりを等間隔に置く（間の無音は飛ばす）。"""
+    parts = [(max(a, begin), min(b, end)) for a, b in segments if min(b, end) > max(a, begin)]
+    total = sum(b - a for a, b in parts)
+    if count <= 0:
+        return []
+    if total <= 0:
+        return [begin + (end - begin) * i / count for i in range(count)]
+    starts = []
+    for i in range(count):
+        rest = total * i / count
+        for a, b in parts:
+            if rest < b - a:
+                starts.append(a + rest)
+                break
+            rest -= b - a
+    return starts
+
+
+class AsrTimeline:
+    """Haas-ja-v1.5（ONNX int8）を遅延ロードして使い回す。PyTorch は使わない。
+
+    encoder は onnxruntime（CPU）、TDT の探索は同梱の haas_onnx（numpy）で動かす。"""
+
+    def __init__(self, folder: Path = MODEL_DIR, threads: int = 0, files: dict | None = None,
+                 time_shift: float = TIME_SHIFT_SECONDS, head_pad: float = HEAD_PAD_SECONDS,
+                 tail_pad: float = TAIL_PAD_SECONDS):
+        self.folder = Path(folder)
+        self.files = files or ASR_FILES
+        self.directory = self.folder / MODEL_NAME
+        self.threads = threads or max(2, (os.cpu_count() or 4) // 4)
+        self.time_shift = float(time_shift)
+        self.head_pad = max(0.0, float(head_pad))
+        self.tail_pad = max(0.0, float(tail_pad))
+        self._model = None
         self._lock = threading.Lock()
         self._error: str | None = None
         self.last_seconds: float | None = None
 
     @property
     def available(self) -> bool:
-        return self.model.exists() and self.tokens.exists()
+        return model_ready(self.folder, self.files)
 
     def status(self) -> dict:
         return {
             "available": self.available,
-            "loaded": self._recognizer is not None,
-            "model": self.model.name,
+            "loaded": self._model is not None,
+            "model": MODEL_NAME,
             "sampleRate": SAMPLE_RATE,
             "resolution": FRAME_SECONDS,
+            "timeShift": self.time_shift,
             "error": self._error,
             "lastSeconds": self.last_seconds,
         }
 
     def _ensure(self):
-        if self._recognizer is not None:
-            return self._recognizer
-        if not self.available:
-            raise RuntimeError(f"ASR model not found: {self.model}")
-        import sherpa_onnx
+        if self._model is not None:
+            return self._model
+        with self._lock:
+            if self._model is not None:
+                return self._model
+            if not self.available:
+                raise RuntimeError(f"ASR model not found: {self.directory}")
+            import onnxruntime as ort
 
-        self._recognizer = sherpa_onnx.OfflineRecognizer.from_nemo_ctc(
-            model=str(self.model),
-            tokens=str(self.tokens),
-            num_threads=max(1, int(self.threads)),
-            sample_rate=SAMPLE_RATE,
-            feature_dim=80,
-            decoding_method="greedy_search",
-        )
-        return self._recognizer
+            if str(VENDOR_DIR) not in sys.path:
+                sys.path.append(str(VENDOR_DIR))
+            from haas_onnx.decoder import NativeDecoderSession, NativeDecoderWeights
+            from haas_onnx.runtime import (QUIET_WINDOW_SECONDS, SEARCH_SECONDS, MelConfig, MelFrontend,
+                                           Tokenizer, split_at_quiet_points)
+
+            config = json.loads((self.directory / "config.json").read_text(encoding="utf-8"))
+            options = ort.SessionOptions()
+            options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            options.intra_op_num_threads = max(1, int(self.threads))
+            options.inter_op_num_threads = 1
+            self._model = {
+                "config": config,
+                "frontend": functools.partial(log_mel, MelFrontend(self.directory, MelConfig(**config["mel"]))),
+                "tokenizer": Tokenizer(self.directory, config["punctuation"]),
+                "weights": NativeDecoderWeights(self.directory / "decoder.bin"),
+                "encoder": ort.InferenceSession(str(self.directory / "encoder.onnx"), options,
+                                                providers=["CPUExecutionProvider"]),
+                "session": NativeDecoderSession,
+                "split": split_at_quiet_points,
+                "search": SEARCH_SECONDS,
+                "quiet": QUIET_WINDOW_SECONDS,
+            }
+            return self._model
+
+    def _encode(self, model: dict, mel: np.ndarray) -> np.ndarray:
+        """メル [n_mels, T] → joint へ入れる encoder 出力 [T', joint_hidden]（話者の条件付けなし）。"""
+        config = model["config"]
+        feeds = {"mel": mel[None].astype(np.float32)}
+        dim = config.get("speaker_embedding_dim")
+        if dim:
+            feeds["speaker_embedding"] = np.zeros((1, dim), dtype=np.float32)
+            feeds["speaker_weight"] = np.zeros((1,), dtype=np.float32)
+        projected, length = model["encoder"].run(None, feeds)
+        return np.ascontiguousarray(projected[0, : int(length[0])], dtype=np.float32)
 
     def transcribe(self, samples: np.ndarray) -> dict:
-        recognizer = self._ensure()
-        stream = recognizer.create_stream()
-        stream.accept_waveform(SAMPLE_RATE, samples)
-        recognizer.decode_stream(stream)
-        result = stream.result
-        return {
-            "text": result.text,
-            "tokens": list(getattr(result, "tokens", []) or []),
-            "timestamps": [float(t) for t in (getattr(result, "timestamps", []) or [])],
-        }
+        model = self._ensure()
+        config = model["config"]
+        x = np.ascontiguousarray(samples, dtype=np.float32).ravel()
+        hop = int(config["mel"]["hop"])
+        head = np.zeros(int(self.head_pad * SAMPLE_RATE), dtype=np.float32)
+        tail = np.zeros(int(self.tail_pad * SAMPLE_RATE), dtype=np.float32)
+        limit = int((CHUNK_SECONDS - self.head_pad - self.tail_pad) * SAMPLE_RATE)
+        ranges = [(0, x.size)] if x.size <= limit else model["split"](
+            x, limit, int(model["search"] * SAMPLE_RATE), int(model["quiet"] * SAMPLE_RATE))
+        frame = hop * int(config["subsampling"]) / SAMPLE_RATE
+        text, tokens, stamps = "", [], []
+        for start, stop in ranges:
+            if stop - start < 2 * hop:
+                continue
+            mel = model["frontend"](np.concatenate([head, x[start:stop], tail]))
+            if mel.shape[1] == 0:
+                continue
+            projected = self._encode(model, mel)
+            records: list[tuple[int, float]] = []
+            session = model["session"](model["weights"], config["durations"], config["max_symbols"], mode=0)
+            emit = session._emit
+
+            def record(token, t, emit=emit, records=records, offset=start / SAMPLE_RATE - self.head_pad):
+                records.append((int(token), offset + int(t) * frame))
+                emit(token, t)
+
+            session._emit = record  # 出したトークンのフレームを拾う（同梱コードは変えない）
+            session.decode_chunk(projected, [])
+            piece_text, piece_tokens, piece_stamps = pieces_with_times(model["tokenizer"].text, records)
+            text += piece_text
+            tokens += piece_tokens
+            end = stop / SAMPLE_RATE  # 足した無音の中には置かない
+            stamps += [min(end, max(start / SAMPLE_RATE, s - self.time_shift)) for s in piece_stamps]
+        return {"text": text, "tokens": tokens, "timestamps": stamps}
+
+    @staticmethod
+    def _spread_by_voice(text: str, reference: str, samples: np.ndarray) -> list[dict]:
+        """ASR を使わずに、文字を音量で見た声のある所へ並べる。
+
+        「……」などで区切ったまとまりごとに、声のかたまりへ置く（かたまりの方が多いときは、切れ目の
+        短いものからつないで数を合わせる。「ひっく」の「っ」の無音などで切れるため）。まとまりの方が多いときは、
+        声のある所全体に等間隔に置く。どちらも間の無音は飛ばす。"""
+        segments = voiced_segments(samples)
+        duration = samples.size / SAMPLE_RATE
+        groups = pause_groups(text)
+        windows = list(segments)
+        while groups and len(windows) > len(groups):
+            k = min(range(len(windows) - 1), key=lambda i: windows[i + 1][0] - windows[i][1])
+            windows[k:k + 2] = [(windows[k][0], windows[k + 1][1])]
+        starts: list[float] = []
+        ends: list[float] = []
+        if segments and len(groups) == len(windows) and sum(groups) == len(reference):
+            for count, (begin, finish) in zip(groups, windows):
+                part = spread_over_voice(segments, begin, finish, count)
+                starts += part
+                ends += part[1:] + [finish]
+        else:
+            begin = segments[0][0] if segments else 0.0
+            finish = segments[-1][1] if segments else duration
+            starts = spread_over_voice(segments, begin, finish, len(reference))
+            ends = starts[1:] + [finish]
+        return [{"char": char, "start": round(start, 3), "end": round(end, 3)}
+                for char, start, end in zip(reference, starts, ends)]
+
+    @staticmethod
+    def _fill_unmatched(reference: str, anchors: list, samples: np.ndarray) -> None:
+        """ASR が聞き取れなかった文字（驚き・息・泣きなど）に時刻を付ける。
+
+        続けて抜けた文字は、前後の聞き取れた文字の間（文頭・文末なら声の始まり・終わりまで）の、
+        音量で見て声のある所に等間隔で置く。間に声のある所が無いときは前の文字のすぐ後ろへ置く。"""
+        if all(anchor is not None for anchor in anchors):
+            return
+        segments = voiced_segments(samples)
+        voice_on = segments[0][0] if segments else 0.0
+        voice_off = segments[-1][1] if segments else samples.size / SAMPLE_RATE
+        index = 0
+        while index < len(anchors):
+            if anchors[index] is not None:
+                index += 1
+                continue
+            stop = index
+            while stop < len(anchors) and anchors[stop] is None:
+                stop += 1
+            count = stop - index
+            begin = anchors[index - 1]["end"] if index > 0 else voice_on
+            finish = anchors[stop]["start"] if stop < len(anchors) else voice_off
+            if finish - begin >= FRAME_SECONDS * count * 0.5:
+                starts = spread_over_voice(segments, begin, finish, count)
+                ends = starts[1:] + [finish]
+            elif index == 0:
+                starts = [max(0.0, finish - FRAME_SECONDS)] * count
+                ends = [finish] * count
+            else:
+                starts = [begin] * count
+                ends = [max(begin, finish) if stop < len(anchors) else begin + FRAME_SECONDS] * count
+            for offset in range(count):
+                anchors[index + offset] = {"char": reference[index + offset], "start": round(starts[offset], 3),
+                                           "end": round(ends[offset], 3)}
+            index = stop
 
     def anchors(self, text: str, samples: np.ndarray) -> dict:
         """入力セリフの文字ごとに (char, start, end) を返す。"""
@@ -332,41 +597,21 @@ class AsrTimeline:
             hypothesis_times.append(hypothesis_times[-1] + FRAME_SECONDS)
 
         mapping = _align(reference, "".join(hypothesis_chars))
-        anchors: list[dict] = []
-        for index, char in enumerate(reference):
+        if reference and sum(p is not None for p in mapping) < MIN_MATCHED_RATIO * len(reference):
+            return self._result(text, asr, self._spread_by_voice(text, reference, samples), samples)
+        anchors: list[dict | None] = []
+        for index in range(len(reference)):
             position = mapping[index]
-            if position is not None:
-                start = hypothesis_times[position]
-                end = (
-                    hypothesis_times[position + 1]
-                    if position + 1 < len(hypothesis_times)
-                    else start + FRAME_SECONDS
-                )
-            else:
-                # 対応が取れない文字は前後から補間する
-                previous = next(
-                    (
-                        anchors[i]["end"]
-                        for i in range(len(anchors) - 1, -1, -1)
-                        if anchors[i].get("end") is not None
-                    ),
-                    None,
-                )
-                following = None
-                for later in range(index + 1, len(reference)):
-                    position_later = mapping[later]
-                    if position_later is not None:
-                        following = hypothesis_times[min(position_later, len(hypothesis_times) - 1)]
-                        break
-                if previous is None and following is None:
-                    start, end = 0.0, FRAME_SECONDS
-                elif previous is None:
-                    start, end = max(0.0, following - FRAME_SECONDS), following  # type: ignore[operator]
-                elif following is None:
-                    start, end = previous, previous + FRAME_SECONDS
-                else:
-                    start, end = previous, max(previous, following)
-            anchors.append({"char": char, "start": round(start, 3), "end": round(end, 3)})
+            if position is None:
+                anchors.append(None)
+                continue
+            start = hypothesis_times[position]
+            end = hypothesis_times[position + 1] if position + 1 < len(hypothesis_times) else start + FRAME_SECONDS
+            anchors.append({"char": reference[index], "start": round(start, 3), "end": round(end, 3)})
+        self._fill_unmatched(reference, anchors, samples)
+        return self._result(text, asr, anchors, samples)
+
+    def _result(self, text: str, asr: dict, anchors: list, samples: np.ndarray) -> dict:
         return {
             "text": text,
             "asrText": asr["text"],

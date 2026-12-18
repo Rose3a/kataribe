@@ -5,12 +5,12 @@ describe("Help license inventory", () => {
   test("includes models, transitive frontend dependencies and Python notices", async () => {
     const licenses = await loadOssLicenses();
     const asr = licenses.find((item) => item.name.includes("口パク ASR"));
-    expect(asr?.license).toBe("CC BY 4.0");
-    expect(asr?.text).toContain("NVIDIA");
+    expect(asr?.license).toBe("Apache-2.0");
+    expect(asr?.text).toContain("Third Intelligence");
     expect(asr?.text).toContain("int8");
     for (const name of [
       "@vue/shared",
-      "sherpa-onnx",
+      "onnxruntime",
       "dacvae",
       "7-Zip",
     ]) {

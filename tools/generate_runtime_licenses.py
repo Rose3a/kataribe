@@ -25,6 +25,7 @@ OVERRIDES = {
     "flatbuffers": ("Apache-2.0", "flatbuffers", ""),
     "sentencepiece": ("Apache-2.0", "sentencepiece", ""),
     "tokenizers": ("Apache-2.0", "tokenizers", ""),
+    # 以前の版（口パクの ASR が sherpa-onnx だったころ）で入った環境でも、ライセンス収集が止まらないように残す
     "sherpa-onnx-core": ("Apache-2.0", "sherpa-onnx", ""),
     "tensorboard-data-server": ("Apache-2.0", "tensorboard", ""),
 }

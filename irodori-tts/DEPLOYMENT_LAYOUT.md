@@ -27,17 +27,30 @@ TensorRTのplan自体はGPU・TensorRTバージョン依存なので、話者追
 
 ## 口パク用のASRモデル（初回利用時に自動取得）
 
-`/irodori/timeline` はセリフ文字ごとの発話時刻を作るために、sherpa-onnx 形式のオフラインASRを使う。モデルは配布物に含まれず、**初回利用時にエンジンが自動で取得**して次へ置く。
+`/irodori/timeline` はセリフ文字ごとの発話時刻を作るために、オフラインASR（Haas-ja-v1.5 の ONNX int8 版、Apache-2.0）を
+onnxruntime の CPU で使う。モデルは配布物に含まれず、**初回利用時にエンジンが自動で取得**して次へ置く（使うファイルだけ、約682MB）。
 
 ```text
-models/asr/model.int8.onnx
-models/asr/tokens.txt
+models/asr/Haas-ja-v1.5-int8/config.json
+models/asr/Haas-ja-v1.5-int8/encoder.onnx
+models/asr/Haas-ja-v1.5-int8/encoder_weights.bin
+models/asr/Haas-ja-v1.5-int8/decoder.bin
+models/asr/Haas-ja-v1.5-int8/（メルの窓・フィルタバンク、tokenizer.json、vocab.json）
 ```
 
 - 取得元は `irodori-tts/wrapper/asr_timeline.py` の `ASR_REPO` / `ASR_REVISION`（リビジョン固定）。`IRODORI_ASR_REPO` / `IRODORI_ASR_REVISION` で上書きできる。
-- 665MB ほどあるので、初回の要求は取得を待って 45 秒で切り上げる（`IRODORI_ASR_WAIT_SECONDS`）。待ち切れても取得は続くので、もう一度読み込むと揃っている。
+- 初回の要求は取得を待って 45 秒で切り上げる（`IRODORI_ASR_WAIT_SECONDS`）。待ち切れても取得は続くので、もう一度読み込むと揃っている。
 - 進捗はエンジンの進捗表示とログに出る。手動で置いてもよい（フォルダを変える場合は `IRODORI_ASR_DIR`）。
 - 取得を止めたい場合は `IRODORI_ASR_AUTO_DOWNLOAD=0`。
-- 認識器の依存は `sherpa-onnx`。セットアップ環境には `tools/requirements-app.txt` 経由で入る。入っていない環境では
-  `uv pip install --python .local\venv\Scripts\python.exe -r tools\requirements-asr.txt` を実行する。
+- Haas はトークンを声より約 0.55 秒遅れて出すので、時刻を一律に前へずらす（既定 0.56 秒、`IRODORI_ASR_TIME_SHIFT`）。
+- 音声が声の直後で終わると Haas が最後の数文字をまとめて出し、文末が早まるので、後ろに無音を足して読む（既定 1 秒、`IRODORI_ASR_TAIL_PAD`）。
+- 聞き取れなかった文字（驚き・息・泣きなど）は、音量で見た声のある所へ並べる。聞き取れた文字が半分未満の行は ASR を使わず、
+  「……」などで区切ったまとまりごとに声のかたまりへ置く。
+- 推論コードは `irodori-tts/wrapper/vendor/haas_onnx`（Haas-ASR の ondevice/common を変更せずに同梱、numpy だけ）。
+  依存は `onnxruntime` だけで、セットアップが ONNX 一式として入れる。入っていない環境では
+  `uv pip install --python .local\venv\Scripts\python.exe --no-deps -r tools\requirements-asr.txt` を実行する。
+- 以前の版が取得した Parakeet（`models/asr/model.int8.onnx`・`tokens.txt`）は使わなくなった。消してよい。
+- 特徴量（メル）は FFT・行列積・log を float64 で計算して float32 に丸める（`log_mel`）。Rust 版エンジン
+  （rust-engine-prototype の `rust_engine/src/asr_timeline.rs`）も同じフォルダのモデルを同じ計算で使い、
+  同じ音声なら Python 版と同じ時刻を返す（float32 のままだと実装ごとの丸めの差が encoder の int8 化で広がる）。
 - モデルが無い場合、この機能は「利用不可」を返すだけで、音声生成そのものは動く。

@@ -1,6 +1,6 @@
 """口パク用ASR（/irodori/timeline）の検証。
 
-初回はエンジンがモデル（約626MB）を自動取得するので、取得完了まで再送しながら
+初回はエンジンがモデル（Haas-ja-v1.5 の ONNX int8 版、約682MB）を自動取得するので、取得完了まで再送しながら
 anchors が返ることを確かめる。結果は logs\\verify-asr.json に残す。
 """
 from __future__ import annotations
@@ -99,7 +99,8 @@ def main() -> int:
             resolution=result.get("resolution"),
         )
     asr_dir = BOX / "models" / "asr"
-    report["asr_files"] = {p.name: p.stat().st_size for p in sorted(asr_dir.glob("*")) if p.is_file()}
+    report["asr_files"] = {p.relative_to(asr_dir).as_posix(): p.stat().st_size
+                           for p in sorted(asr_dir.rglob("*")) if p.is_file()}
     (BOX / "logs" / "verify-asr.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))

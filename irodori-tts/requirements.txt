@@ -1,6 +1,6 @@
 # Common runtime dependencies for wrapper/tts_cli.py
-# 口パクのタイムライン（/irodori/timeline）で使うASR。モデル本体は初回利用時に取得する。
-sherpa-onnx>=1.12,<2
+# 口パクのタイムライン（/irodori/timeline）で使うASR（Haas-ja-v1.5 の ONNX 版）。モデル本体は初回利用時に取得する。
+onnxruntime>=1.24,<2
 # Keep torch/torchvision/torchaudio on a version-compatible triplet.
 # transformers 5.x requires torch 2.5+, and the matching torchvision
 # line is 0.20.x with torchaudio 2.5.x.
