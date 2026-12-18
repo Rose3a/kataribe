@@ -208,6 +208,41 @@ class CudaGraphTests(unittest.TestCase):
             self.assertTrue(torch.equal(got[1][0], expected[1][0]))
             self.assertIsInstance(got[1], list)
 
+    def test_a_longer_input_does_not_free_the_rotary_table_of_a_graph(self):
+        class Encoder(torch.nn.Module):  # the cache of the v4/v5 encoders
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("_freqs_cis_cache", torch.empty(0, 0, dtype=torch.complex64),
+                                     persistent=False)
+
+            def _rope_freqs(self, seq_len, device):
+                cache = self._freqs_cis_cache
+                if cache.device != device or cache.shape[0] < seq_len:
+                    angle = torch.outer(torch.arange(seq_len, dtype=torch.float32), torch.ones(64))
+                    cache = torch.polar(torch.ones_like(angle), angle).to(device)
+                    self._freqs_cis_cache = cache
+                return cache[:seq_len]
+
+            def forward(self, x):
+                return x * self._rope_freqs(x.shape[0], x.device).real
+
+        model = torch.nn.Sequential(Encoder())
+        cuda_graphs._keep_rotary_tables(model)
+        encoder = model[0]
+        graphed = cuda_graphs.GraphedCall(encoder.forward, "rope")
+        overwrite = cuda_graphs.GraphedCall(lambda a: torch.full((a.shape[0], 64), 7.0, device="cuda")
+                                            .to(torch.complex64), "overwrite")
+        short = torch.ones(8, 64, device="cuda")
+        with torch.inference_mode():
+            expected = encoder.forward(short)
+            graphed(short)
+            graphed(torch.ones(512, 64, device="cuda"))  # replaces the table
+            for length in (8, 16, 24, 32):  # reuse whatever memory was freed
+                overwrite(torch.ones(length, device="cuda"))
+            got = graphed(short)
+        self.assertTrue(torch.equal(got, expected))
+        self.assertEqual(len(encoder._rope_freqs._replaced), 1)
+
     def test_keyword_arguments_and_new_shapes(self):
         graphed = cuda_graphs.GraphedCall(self.fn, "test", max_graphs=2)
         with torch.inference_mode():

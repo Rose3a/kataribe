@@ -546,12 +546,42 @@ def prewarm_v5(
     return elapsed_ms
 
 
+def _keep_rotary_tables(model):
+    """Keep every rotary table the encoders of ``model`` have handed out.
+
+    An encoder caches its rotary factors (``_freqs_cis_cache``) and replaces the
+    cache with a longer one when a longer input arrives.  A graph captured for a
+    shorter input keeps reading the old table, so once the old one was freed a
+    later allocation could overwrite it: the replay of a continuation line (the
+    prefix encoder) changed after a longer previous line had been seen.  The
+    tables are small; each module keeps the ones it replaced.
+    """
+    for module in model.modules() if hasattr(model, 'modules') else ():
+        rope = getattr(module, '_rope_freqs', None)
+        if (rope is None or not hasattr(module, '_freqs_cis_cache')
+                or getattr(rope, '_keeps_tables', False)):
+            continue
+        replaced = []
+
+        def rope_freqs(seq_len, device, _rope=rope, _module=module, _replaced=replaced):
+            previous = _module._freqs_cis_cache
+            table = _rope(seq_len, device)
+            if _module._freqs_cis_cache is not previous and previous.numel():
+                _replaced.append(previous)
+            return table
+
+        rope_freqs._keeps_tables = True
+        rope_freqs._replaced = replaced
+        module._rope_freqs = rope_freqs
+
+
 def install(model, log=None):
     """Graph the text/caption encoders, the duration predictor and the context
     KV projection of ``model``.
 
     Returns the installed wrappers (for statistics and tests).
     """
+    _keep_rotary_tables(model)
     wrappers = {}
     if hasattr(model, 'project_context'):
         # Irodori-TTS v5: bucketed text encoder, duration SwiGLU blocks, and 12-layer static KV projections.
