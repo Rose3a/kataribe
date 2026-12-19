@@ -123,7 +123,7 @@
         v-model="codecDecoder"
         outlined
         dense
-        label="ボコーダ（音声デコーダ・48kHz）"
+        label="ボコーダ（音声デコーダ）"
         :options="codecDecoderOptions"
         emitValue
         mapOptions
@@ -144,7 +144,7 @@
         <template v-if="codecDecoder !== 'full'">
           （ライセンス:
           <a
-            href="https://huggingface.co/dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder"
+            :href="selectedCodecDecoderOption?.url"
             target="_blank"
             rel="noopener noreferrer"
             >MIT</a
@@ -752,6 +752,7 @@ const codecDecoderOptions: {
   value: IrodoriCodecDecoder;
   description: string;
   note: string;
+  url?: string;
 }[] = [
   {
     label: "通常版 48kHz フル（既定・1536ch・元 DACVAE）",
@@ -765,13 +766,23 @@ const codecDecoderOptions: {
     description:
       "dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder（19.1M / 48kHz / MIT）",
     note: "元ボコーダのチャネル数を1/2にした48kHz蒸留版です。デコードが約3倍速くVRAMも減りますが、高い声・喘ぎなどで高域（16kHz以上）が痩せて聞こえることがあります。「設定を適用」で反映されます。",
+    url: "https://huggingface.co/dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder",
   },
   {
-    label: "蒸留 48kHz 384ch（最速・省VRAM）",
+    label: "蒸留 48kHz 384ch（省VRAM）",
     value: "w384-48k",
     description:
       "dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder（6.2M / 48kHz / MIT）",
-    note: "元ボコーダのチャネル数を1/4にした48kHz超軽量蒸留版です。デコード最速・省VRAMですが、768chより高域がわずかに丸くなります。「設定を適用」で反映されます。",
+    note: "元ボコーダのチャネル数を1/4にした48kHz超軽量蒸留版です。デコードが速く省VRAMですが、768chより高域がわずかに丸くなります。「設定を適用」で反映されます。",
+    url: "https://huggingface.co/dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder",
+  },
+  {
+    label: "Fast Decoder 24kHz（読み上げ向け・最速）",
+    value: "fast-24k",
+    description:
+      "Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder（9.2M / 24kHz / MIT）",
+    note: "読み上げなど速さを優先するとき向けの小さいボコーダです。デコードは最速で、CPUでも軽く動きます。12kHzより上の音が出ないため、高い声・吐息・演技のセリフはこもって聞こえることがあります。「設定を適用」で反映されます。",
+    url: "https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder",
   },
 ];
 const codecDecoder = computed<IrodoriCodecDecoder>({

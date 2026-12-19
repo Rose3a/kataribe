@@ -40,8 +40,8 @@ export type IrodoriLengthCheck = "on" | "off";
 export type IrodoriTokenSplitThreshold = "-10" | "-11" | "-12" | "-13" | "none";
 export const IRODORI_DEFAULT_TOKEN_SPLIT_THRESHOLD: IrodoriTokenSplitThreshold =
   "-13";
-/** ボコーダ（48kHz 音声デコーダ）。full（既定・通常1536ch）/ w768-48k（蒸留768ch）/ w384-48k（蒸留384ch・最速）。 */
-export type IrodoriCodecDecoder = "w768-48k" | "w384-48k" | "full";
+/** ボコーダ（48kHz 音声デコーダ）。full（既定・通常1536ch）/ w768-48k（蒸留768ch）/ w384-48k（蒸留384ch）/ fast-24k（24kHz・最速）。 */
+export type IrodoriCodecDecoder = "w768-48k" | "w384-48k" | "full" | "fast-24k";
 export const IRODORI_DEFAULT_CODEC_DECODER: IrodoriCodecDecoder = "full";
 export const IRODORI_DEFAULT_ENGLISH_READING: IrodoriEnglishReading =
   "katakana";
