@@ -62,9 +62,9 @@ def run(args) -> int:
         # Same as the editor (EditorEngine._prepare_trt_codec); IRODORI_TRT_CODEC=0 skips it.
         os.environ.pop("IRODORI_TRT_CODEC_PLAN", None)
         if os.environ.get("IRODORI_TRT_CODEC", "1") != "0":
-            from trt_codec import ensure_codec_plan
+            from codec_decoder import ensure_selected_plan
             os.environ["IRODORI_TRT_CODEC_PLAN"] = str(
-                ensure_codec_plan(lambda *a: None, lambda m: print(m, flush=True)))
+                ensure_selected_plan(lambda *a: None, lambda m: print(m, flush=True)))
     embed_dirs = [Path(p) for p in args.embed_dir] or [BOX / "speakers" / "tsukuyomi"]
     started = time.perf_counter()
     adapter = VoicevoxAdapter(args.backend, 0, embed_dirs, plan)

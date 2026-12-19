@@ -33,6 +33,7 @@ KNOWN_REPOS = {
     "Aratako/Irodori-TTS-v4-Large-Quantized": "Irodori-TTS v4 Large 量子化版",
     "Aratako/Irodori-TTS-500M-v3": "Irodori-TTS 500M v3（旧版）",
     "dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder": "蒸留ボコーダ（DACVAE 48kHz 768 / 384）",
+    "Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder": "Fast Decoder（読み上げ向けボコーダ）",
 }
 # Shared parts every synthesis needs; shown but never deletable.
 REQUIRED_REPOS = {
@@ -337,12 +338,16 @@ class ModelStorage:
                     current_by_variant[var] = cache_identity(w, var)
                 except Exception:  # noqa: BLE001
                     pass
+            import fast_decoder
+            current_by_variant[fast_decoder.VARIANT] = fast_decoder.cache_identity(
+                fast_decoder.weights_path(download=False))
         except Exception:  # noqa: BLE001
             pass
         variant_labels = {
             "full": "通常 48kHz フル",
             "w768-48k": "蒸留 48kHz 768ch",
             "w384-48k": "蒸留 48kHz 384ch",
+            "fast-24k": "Fast Decoder 24kHz",
         }
         active_dir = active_codec_plan.resolve().parent if active_codec_plan else None
         result = []

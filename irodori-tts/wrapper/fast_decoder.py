@@ -1,0 +1,312 @@
+"""Aratako's fast decoder (``fast-24k``): a small iSTFT decoder for the same DACVAE latents.
+
+``Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder`` (MIT, 9.2M parameters) reads the latents the
+full codec reads and has content up to 12 kHz.  The rest of the app works at 48 kHz with 1920 samples per
+latent frame, so the inverse STFT here is written at 48 kHz directly: the spectrum is zero-padded, which
+interpolates the 24 kHz output exactly (every other sample is the 24 kHz one) without a separate resampler.
+
+- PyTorch / CPU: ``install_torch`` routes ``codec.decode_latent`` through ``FastDecoder``.
+- TensorRT: ``ensure_plan`` builds the layers up to the spectrum in FP32 (about 30 s, once);
+  ``install_trt`` runs it and does the inverse STFT in PyTorch.
+
+This lives outside trt_codec.py on purpose: that file's digest is part of the other codec plans' cache key,
+so editing it would make every user rebuild them.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+BOX = Path(__file__).resolve().parents[2]
+VARIANT = "fast-24k"
+REPO = "Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder"
+FORMAT = "semantic-dacvae-fast-decoder"
+PRECISION = "fp32_spectrum"
+SAMPLE_RATE = 48000
+HOP = 1920
+# The decoder has no limiter and passes 1.0 on loud lines; above the knee the waveform is bent smoothly to 1.0.
+LIMIT_KNEE = 0.9
+# FP32 TensorRT against FP32 PyTorch.
+MIN_SNR_DB = 40.0
+
+
+def weights_path(*, download: bool = True) -> Path:
+    os.environ.setdefault("HF_HOME", str(BOX / ".cache" / "huggingface"))
+    from huggingface_hub import hf_hub_download
+
+    try:
+        return Path(hf_hub_download(repo_id=REPO, filename="weights.pth", local_files_only=True))
+    except Exception:  # noqa: BLE001 - not cached yet
+        if not download:
+            raise
+        return Path(hf_hub_download(repo_id=REPO, filename="weights.pth"))
+
+
+def soft_limit(audio: torch.Tensor, knee: float = LIMIT_KNEE) -> torch.Tensor:
+    """Identity up to ``knee``, then a tanh bend that never passes 1.0 (per sample, so windows still line up)."""
+    size = audio.abs()
+    bent = knee + (1.0 - knee) * torch.tanh((size - knee) / (1.0 - knee))
+    return torch.where(size > knee, torch.copysign(bent, audio), audio)
+
+
+class FastDecoder(nn.Module):
+    """(B, 32, T) latents -> (B, 1, T * 1920) audio at 48 kHz, FP32."""
+
+    def __init__(self, lfm: nn.Module):
+        super().__init__()
+        ratio, rest = divmod(SAMPLE_RATE, lfm.sample_rate)
+        if rest or lfm.samples_per_frame * ratio != HOP:
+            raise ValueError(f"fast decoder: unsupported rate {lfm.sample_rate} / {lfm.samples_per_frame}")
+        self.lfm, self.ratio = lfm, ratio
+        self.n_fft, self.hop = lfm.n_fft * ratio, lfm.hop_length * ratio
+        self.register_buffer("window", torch.hann_window(self.n_fft), persistent=False)
+
+    def head(self, latent: torch.Tensor) -> torch.Tensor:
+        """(B, T, 32) latents -> (B, 3T, n_fft + 2) log-magnitude and phase. Written to export with a free T."""
+        m = self.lfm
+        x = m.in_proj(latent)
+        x = _repeat(x, m.upsample, 1)
+        pos = torch.arange(x.shape[1], device=x.device)
+        freqs = pos[:, None].float() * m.inv_freq
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos, sin = emb.cos(), emb.sin()
+        mask = (pos[:, None] - pos[None, :]).abs() <= m.window
+        for layer in m.layers:
+            x = layer(x, cos, sin, mask)
+        return m.head(m.norm(x))
+
+    def synthesize(self, head: torch.Tensor) -> torch.Tensor:
+        """Inverse STFT of ``head`` at 48 kHz, with the framing of ``LFMDecoder._istft``."""
+        m = self.lfm
+        log_mag, phase = head.float().transpose(1, 2).chunk(2, dim=1)
+        spec = torch.polar(log_mag.clamp(max=m.max_log_magnitude).exp(), phase)
+        # irfft reads only the real part of the last bin and counts it once; inside a longer
+        # spectrum it stands for a pair, hence the half.
+        spec = torch.cat((spec[:, :-1], (spec[:, -1:].real * 0.5).to(spec.dtype)), dim=1)
+        batch, _, count = spec.shape
+        frames = torch.fft.irfft(spec, self.n_fft, dim=1) * self.ratio * self.window[None, :, None]
+        size = (count - 1) * self.hop + self.n_fft
+        fold = dict(output_size=(1, size), kernel_size=(1, self.n_fft), stride=(1, self.hop))
+        audio = F.fold(frames, **fold)[:, 0, 0]
+        envelope = F.fold(self.window.square().expand(1, count, -1).transpose(1, 2), **fold)[0, 0, 0]
+        trim = (self.n_fft - self.hop) // 2
+        audio = audio[:, trim:size - trim] / envelope[trim:size - trim]
+        return soft_limit(audio.unsqueeze(1) * m.output_gain)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        return self.synthesize(self.head(z.transpose(1, 2).to(self.window.dtype)))
+
+
+def _repeat(x: torch.Tensor, count: int, dim: int) -> torch.Tensor:
+    """``repeat_interleave`` in a form the ONNX exporter keeps dynamic."""
+    shape = list(x.shape)
+    expand = [-1] * (x.ndim + 1)
+    expand[dim + 1] = count
+    shape[dim] = shape[dim] * count
+    return x.unsqueeze(dim + 1).expand(*expand).reshape(*shape)
+
+
+def load(weights: Path | None = None, device="cpu") -> FastDecoder:
+    from vendor.lfm_decoder import LFMDecoder
+
+    payload = torch.load(weights or weights_path(), map_location="cpu", weights_only=True, mmap=True)
+    if not isinstance(payload, dict) or payload.get("format") != FORMAT:
+        raise ValueError("fast decoder: 重みファイルの形式が違います")
+    if payload.get("version") != 1 or payload["decoder"].get("type") != "lfm":
+        raise ValueError("fast decoder: 対応していない版の重みです")
+    lfm = LFMDecoder(**payload["decoder"]["config"])
+    lfm.load_state_dict(payload["decoder"]["state_dict"])
+    return FastDecoder(lfm).float().to(device).eval().requires_grad_(False)
+
+
+def _check_codec(codec) -> None:
+    rate, hop, dim = int(codec.sample_rate), int(codec.model.hop_length), int(codec.latent_dim)
+    if (rate, hop, dim) != (SAMPLE_RATE, HOP, 32):
+        raise ValueError(f"fast decoder: この codec には使えません（{rate} Hz / {hop} / {dim} 次元）")
+
+
+def install_torch(runtime) -> None:
+    """Route ``codec.decode_latent`` through the fast decoder. It stays in FP32 in a BF16 codec."""
+    codec = runtime.codec
+    _check_codec(codec)
+    decoder = load(device=codec.device)
+    codec.model.quantizer.out_proj = nn.Identity()
+    codec.model.decoder = decoder  # frees the full decoder
+
+    @torch.inference_mode()
+    def decode_latent(latent):
+        return decoder(latent.transpose(1, 2).to(codec.device))
+
+    codec.decode_latent = decode_latent
+    codec.decoder_variant = VARIANT
+
+
+# ------------------------------------------------------------------ TensorRT
+def cache_identity(weights: Path) -> dict:
+    import tensorrt as trt
+    import trt_codec
+
+    gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
+    sources = [Path(__file__), Path(__file__).parent / "vendor" / "lfm_decoder.py"]
+    return dict(codec=trt_codec._weights_digest(weights, tag=VARIANT), variant=VARIANT, gpu=gpu.name,
+                capability=[gpu.major, gpu.minor], device=str(getattr(gpu, "uuid", "")), trt=trt.__version__,
+                torch=torch.__version__, cuda=torch.version.cuda, precision=PRECISION,
+                max_frames=trt_codec.MAX_FRAMES,
+                sources={p.relative_to(BOX).as_posix(): trt_codec.digest(p) for p in sources})
+
+
+def ensure_plan(progress, log) -> Path:
+    """Return a verified plan, building it once per GPU / weights / toolchain (same cache folder as trt_codec)."""
+    import trt_codec
+
+    progress(f"TensorRT: codec ({VARIANT}) を確認中", 76)
+    weights = weights_path()
+    identity = cache_identity(weights)
+    cache = BOX / ".cache" / "trt-codec" / trt_codec.cache_key(identity)
+    if trt_codec.valid_cache(cache, identity):
+        log(f"TensorRT: 対応する codec plan ({VARIANT}) を再利用")
+        return cache / trt_codec.PLAN_NAME
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="build-", dir=cache.parent))
+    logfile = work / "build.log"
+    log(f"TensorRT codec ({VARIANT}) build log: {logfile}")
+    progress(f"TensorRT: codec plan ({VARIANT}) 構築（初回のみ）", 78)
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONUNBUFFERED="1")
+    with logfile.open("w", encoding="utf-8") as output:
+        result = subprocess.run([sys.executable, str(Path(__file__)), "--build", str(work), str(weights)],
+                                env=env, cwd=BOX, stdout=output, stderr=subprocess.STDOUT,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode:
+        lines = [x.strip() for x in logfile.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()]
+        raise RuntimeError(f"TensorRT codec ({VARIANT}) の構築に失敗しました: "
+                           f"{lines[-1][:500] if lines else result.returncode}\nログ: {logfile}")
+    cache.mkdir(exist_ok=True)
+    plan = work / trt_codec.PLAN_NAME
+    record = dict(identity=identity, plan_sha256=trt_codec.digest(plan),
+                  verification=json.loads((work / "verify.json").read_text(encoding="utf-8")))
+    plan.replace(cache / trt_codec.PLAN_NAME)
+    marker = work / "ready.json"
+    marker.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    marker.replace(cache / "ready.json")
+    return cache / trt_codec.PLAN_NAME
+
+
+def _engine(plan: Path, decoder: FastDecoder):
+    import trt_codec
+
+    class FastCodecEngine(trt_codec.CodecEngine):
+        """The FP32 plan gives the spectrum ('audio' tensor); PyTorch does the inverse STFT."""
+
+        def __call__(self, latent):
+            latent = latent.to(device="cuda", dtype=torch.float32).contiguous()
+            context = self.context
+            if not context.set_input_shape("latent", tuple(latent.shape)):
+                raise ValueError(f"latent shape {tuple(latent.shape)} outside codec profile")
+            head = torch.empty(tuple(context.get_tensor_shape("audio")), device="cuda", dtype=torch.float32)
+            scratch = torch.empty(max(1, context.update_device_memory_size_for_shapes()),
+                                  device="cuda", dtype=torch.uint8)
+            context.set_device_memory(scratch.data_ptr(), scratch.numel())
+            context.set_tensor_address("latent", latent.data_ptr())
+            context.set_tensor_address("audio", head.data_ptr())
+            if not context.execute_async_v3(torch.cuda.current_stream().cuda_stream):
+                raise RuntimeError("TensorRT codec execution failed")
+            return decoder.synthesize(head)
+
+    return FastCodecEngine(plan)
+
+
+def install_trt(runtime, plan: Path, log=None):
+    """Like ``trt_codec.install``. The fallback is the same decoder in PyTorch, so the sound does not change."""
+    import trt_codec
+
+    codec = runtime.codec
+    _check_codec(codec)
+    engine = _engine(plan, load(device="cuda"))
+    probe = engine(torch.zeros((1, 2, 32), device="cuda"))
+    if tuple(probe.shape) != (1, 1, 2 * HOP):
+        raise RuntimeError(f"codec plan output {tuple(probe.shape)} does not match hop {HOP}")
+    install_torch(runtime)
+    decoder = trt_codec.TrtCodecDecoder(engine, codec.decode_latent, log)
+    codec.decode_latent = decoder
+    return decoder
+
+
+def build(work: Path, weights: Path) -> None:
+    import tensorrt as trt
+    import trt_codec
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    decoder = load(weights, "cuda")
+
+    class Head(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder = decoder
+
+        def forward(self, latent):
+            return self.decoder.head(latent)
+
+    onnx_path = work / "fast_decoder.onnx"
+    # The attention repeats its key/value heads with repeat_interleave, which the exporter would freeze to one length.
+    original = torch.Tensor.repeat_interleave
+    torch.Tensor.repeat_interleave = lambda self, count, dim: _repeat(self, count, dim % self.ndim)
+    try:
+        with torch.inference_mode():
+            torch.onnx.export(Head().eval(), torch.zeros(1, 64, 32, device="cuda"), str(onnx_path), dynamo=False,
+                              input_names=["latent"], output_names=["audio"], opset_version=18,
+                              do_constant_folding=True,
+                              dynamic_axes={"latent": {1: "frames"}, "audio": {1: "stft_frames"}})
+    finally:
+        torch.Tensor.repeat_interleave = original
+    print("ONNX_EXPORTED", flush=True)
+    logger = trt.Logger(trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    parser = trt.OnnxParser(network, logger)
+    if not parser.parse_from_file(str(onnx_path)):
+        raise RuntimeError("\n".join(str(parser.get_error(i)) for i in range(parser.num_errors)))
+    config = builder.create_builder_config()
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
+    config.builder_optimization_level = 3
+    # TensorRT multiplies FP32 matrices in TF32 unless told not to; this decoder is sensitive to precision.
+    config.clear_flag(trt.BuilderFlag.TF32)
+    profile = builder.create_optimization_profile()
+    profile.set_shape("latent", (1, 1, 32), (1, trt_codec.OPT_FRAMES, 32), (1, trt_codec.MAX_FRAMES, 32))
+    config.add_optimization_profile(profile)
+    plan = builder.build_serialized_network(network, config)
+    if plan is None:
+        raise RuntimeError("TensorRT returned no codec engine")
+    (work / trt_codec.PLAN_NAME).write_bytes(bytes(plan))
+    onnx_path.unlink()
+    print("PLAN_BUILT", flush=True)
+
+    engine = _engine(work / trt_codec.PLAN_NAME, decoder)
+    generator = torch.Generator(device="cuda").manual_seed(1234)
+    rows = []
+    with torch.inference_mode():
+        for frames in (*trt_codec.VERIFY_FRAMES, trt_codec.MAX_FRAMES):
+            latent = torch.randn((1, frames, 32), device="cuda", generator=generator)
+            expected, actual = decoder(latent.transpose(1, 2)), engine(latent)
+            if tuple(actual.shape) != (1, 1, frames * HOP) or not torch.isfinite(actual).all():
+                raise RuntimeError(f"bad codec output at {frames} frames: {tuple(actual.shape)}")
+            rows.append(dict(frames=frames, snr_trt_db=trt_codec._snr(expected, actual)))
+            print("VERIFY", json.dumps(rows[-1]), flush=True)
+            if rows[-1]["snr_trt_db"] < MIN_SNR_DB:
+                raise RuntimeError(f"TensorRT codec differs from PyTorch: {rows[-1]}")
+    (work / "verify.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    print("VERIFIED", flush=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4 or sys.argv[1] != "--build":
+        raise SystemExit("usage: fast_decoder.py --build WORK_DIR WEIGHTS")
+    build(Path(sys.argv[2]), Path(sys.argv[3]))

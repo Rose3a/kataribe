@@ -924,10 +924,10 @@ class TrtBackend:
         self.codec = None
         codec_plan = os.environ.get("IRODORI_TRT_CODEC_PLAN")
         if codec_plan and os.environ.get("IRODORI_TRT_CODEC", "1") != "0":
-            import trt_codec
+            import codec_decoder
             try:
                 with torch.cuda.stream(self.stream):
-                    self.codec = trt_codec.install(self.runtime, Path(codec_plan))
+                    self.codec = codec_decoder.install_selected_plan(self.runtime, Path(codec_plan))
                     self.codec_plan_path = Path(codec_plan)
             except Exception as exc:  # noqa: BLE001 - the PyTorch codec still works
                 print(f"[trt] codec plan unusable, using the PyTorch codec: {exc}",

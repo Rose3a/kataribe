@@ -1162,8 +1162,8 @@ class EditorAdapter:
         if os.environ.get("IRODORI_TRT_CODEC", "1") == "0":
             return
         try:
-            from trt_codec import ensure_codec_plan
-            codec_plan = ensure_codec_plan(self._set_progress, self._runtime_log)
+            from codec_decoder import ensure_selected_plan
+            codec_plan = ensure_selected_plan(self._set_progress, self._runtime_log)
         except Exception as exc:  # noqa: BLE001
             self._runtime_log(f"TensorRT codec unavailable, using PyTorch codec: {exc}")
             return

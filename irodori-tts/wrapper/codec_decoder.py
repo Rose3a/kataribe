@@ -1,12 +1,13 @@
-"""Selectable 48 kHz DACVAE vocoder / decoder support (full vs DeNA distilled 768 / 384).
+"""Selectable DACVAE vocoder / decoder support (full, DeNA distilled 768 / 384, Aratako fast).
 
 Supports:
 - ``w768-48k``: ``dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder`` (768ch, 48 kHz, MIT)
 - ``w384-48k``: ``dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder`` (384ch, 48 kHz, MIT)
 - ``full`` (default): original 1536ch 48 kHz decoder bundled in ``Aratako/Semantic-DACVAE-Japanese-32dim``
   (the distilled ones lose the top band on high voices, moans and the like, so they are opt-in)
+- ``fast-24k``: ``Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder`` (content up to 12 kHz, MIT; fast_decoder.py)
 
-All three produce 48 kHz waveforms with the same hop length (1920 samples / 25 fps latent),
+All of them produce 48 kHz waveforms with the same hop length (1920 samples / 25 fps latent),
 so they drop cleanly into both v4 and v5 PyTorch / TensorRT runtimes.
 """
 from __future__ import annotations
@@ -19,11 +20,13 @@ BOX = Path(__file__).resolve().parents[2]
 DISTILLED_DECODER_REPO = "dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder"
 DEFAULT_CODEC_DECODER = "full"
 DISTILLED_DECODER_VARIANTS = ("w768-48k", "w384-48k")
-CODEC_DECODER_CHOICES = ("w768-48k", "w384-48k", "full")
+FAST_DECODER = "fast-24k"
+CODEC_DECODER_CHOICES = ("w768-48k", "w384-48k", "full", FAST_DECODER)
 CODEC_DECODER_LABELS = {
     "w768-48k": "蒸留 48kHz 768ch（高速）",
     "w384-48k": "蒸留 48kHz 384ch（最速・省VRAM）",
     "full": "通常版 48kHz フル（既定・1536ch・元 DACVAE）",
+    FAST_DECODER: "Fast Decoder 24kHz（読み上げ向け・最速）",
 }
 _STRIDES = {48000: (12, 10, 8, 2), 24000: (12, 10, 4, 2)}
 
@@ -321,11 +324,33 @@ def load_btd_reference(variant_or_dir: str | Path, *, device: str = "cuda", dtyp
     return BTD(dec).eval(), cfg
 
 
+def ensure_selected_plan(progress, log):
+    """The TensorRT codec plan of the decoder chosen in ``IRODORI_CODEC_DECODER``."""
+    if normalize_codec_decoder(os.environ.get("IRODORI_CODEC_DECODER"), default="full") == FAST_DECODER:
+        import fast_decoder
+        return fast_decoder.ensure_plan(progress, log)
+    from trt_codec import ensure_codec_plan
+    return ensure_codec_plan(progress, log)
+
+
+def install_selected_plan(runtime, plan):
+    """Route ``runtime.codec.decode_latent`` through the plan ``ensure_selected_plan`` returned."""
+    if normalize_codec_decoder(os.environ.get("IRODORI_CODEC_DECODER"), default="full") == FAST_DECODER:
+        import fast_decoder
+        return fast_decoder.install_trt(runtime, plan)
+    import trt_codec
+    return trt_codec.install(runtime, plan)
+
+
 def install_torch_decoder(runtime, variant: str | None) -> bool:
-    """Swap ``runtime.codec.model.decoder`` to the selected 48 kHz distilled decoder in PyTorch."""
+    """Swap ``runtime.codec.model.decoder`` to the selected small decoder in PyTorch."""
     resolved = normalize_codec_decoder(variant, default="full")
     if resolved == "full":
         return False
+    if resolved == FAST_DECODER:
+        import fast_decoder
+        fast_decoder.install_torch(runtime)
+        return True
     from torch import nn
 
     dec, cfg = load_distilled_decoder(resolved)

@@ -15,6 +15,7 @@
 | `runtime/trt-lab/repo/` | 改変を含む Irodori-TTS ランタイム | MIT | コピーまたは重要な部分を配布するときは、著作権表示と許諾表示を残します。 | `runtime/trt-lab/repo/LICENSE` |
 | `irodori-tts/wrapper/vendor/haas_asr/` | 話者学習の書き起こしに使う Haas-ASR の推論コード（third-intelligence/Haas-ASR を同梱） | Apache-2.0 | 再配布時はライセンスの写しを添え、変更したファイルには変更した旨を示します。 | `licenses/haas-asr.txt` |
 | `irodori-tts/wrapper/vendor/haas_onnx/` | 口パクの時刻測りに使う Haas-ASR のオンデバイス推論コード（third-intelligence/Haas-ASR の ondevice/common を変更せずに同梱） | Apache-2.0 | 再配布時はライセンスの写しを添えます。 | `licenses/haas-asr.txt` |
+| `irodori-tts/wrapper/vendor/lfm_decoder.py` | Fast Decoder（ボコーダ）の推論コード（Aratako/Irodori-TTS の `irodori_tts/lfm_decoder.py` を変更せずに同梱。層の部分は Hugging Face Transformers 由来） | MIT（Transformers 由来の部分は Apache-2.0） | 再配布時は著作権表示とライセンスの写しを添えます。 | `runtime/trt-lab/repo/LICENSE`、`licenses/haas-asr.txt`（Apache-2.0 の全文） |
 
 `voicevox-editor/` に含まれる Irodori 向けの追加・変更部分は、MIT には切り替わらず
 LGPL-3.0 の対象です。
@@ -30,6 +31,7 @@ Editor の JavaScript 依存パッケージと実行環境の依存パッケー�
 | --- | --- | --- | --- |
 | Irodori-TTS-v4.1-Small | 音声生成モデル | MIT License + モデルカードの Ethical Restrictions | 著作権表示と許諾表示を残して再配布します。なりすましや、誤情報を目的とする音声生成は禁止されています。配布ページ: <https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small> |
 | Semantic-DACVAE-Japanese-32dim | 音声コーデックモデル | 配布ページの MIT 表記 | 再配布時は著作権表示と許諾表示を残します。配布ページ: <https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim> |
+| Semantic-DACVAE-Japanese-32dim-Fast-Decoder | 読み上げ向けの音声デコーダ（設定で選んだときだけ取得） | MIT | 再配布時は著作権表示と許諾表示を残します。配布ページ: <https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder> |
 | ModernBERT-ja-310m | 日本語テキストエンコーダー・トークナイザー | MIT License | 再配布時は著作権表示と許諾表示を残します。配布ページ: <https://huggingface.co/sbintuitions/modernbert-ja-310m> |
 | Haas-ja-v1.5（ONNX int8 版） | リップシンク・文字ごとの表示の時刻を測る ASR モデル（初回利用時に取得） | Apache-2.0 | 再配布時はライセンスの写しを添えます。元モデル: <https://huggingface.co/third-intelligence/Haas-ja-v1.5>、取得元（配布元による ONNX / int8 版）: <https://huggingface.co/third-intelligence/Haas-ja-v1.5-ONNX> |
 | CMU Pronouncing Dictionary | 英単語の読み変換（`irodori-tts/wrapper/data/cmudict.txt.gz`、英字の見出しと第1発音だけに加工） | BSD 2-Clause License | 再配布時は著作権表示と許諾表示を残します。ライセンステキスト: `licenses/cmudict.txt`、配布元: <https://github.com/cmusphinx/cmudict> |
