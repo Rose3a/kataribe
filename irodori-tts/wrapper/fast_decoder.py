@@ -36,6 +36,10 @@ HOP = 1920
 LIMIT_KNEE = 0.9
 # FP32 TensorRT against FP32 PyTorch.
 MIN_SNR_DB = 40.0
+# The plan's scratch is sized for its longest input whatever the line's length (the attention matrices: 320 MB for
+# 750 frames), and after an idle release the next line allocates it again (about 10 ms). 320 frames is the longest
+# window the v5 runtime asks for (300 + 2 * 10); longer latents are decoded in windows, see _in_windows.
+MAX_FRAMES = 320
 
 
 def weights_path(*, download: bool = True) -> Path:
@@ -114,6 +118,20 @@ def _repeat(x: torch.Tensor, count: int, dim: int) -> torch.Tensor:
     return x.unsqueeze(dim + 1).expand(*expand).reshape(*shape)
 
 
+def _in_windows(run, latent: torch.Tensor, margin: int, limit: int = MAX_FRAMES) -> torch.Tensor:
+    """``run`` (latent -> audio) over windows of at most ``limit`` frames. With ``margin`` at least the decoder's
+    receptive field, the result is the one of a single pass."""
+    total = latent.shape[1]
+    if total <= limit:
+        return run(latent)
+    step, pieces = limit - 2 * margin, []
+    for start in range(0, total, step):
+        stop = min(total, start + step)
+        low, high = max(0, start - margin), min(total, stop + margin)
+        pieces.append(run(latent[:, low:high])[..., (start - low) * HOP:(stop - low) * HOP])
+    return torch.cat(pieces, dim=-1)
+
+
 def load(weights: Path | None = None, device="cpu") -> FastDecoder:
     from vendor.lfm_decoder import LFMDecoder
 
@@ -159,7 +177,7 @@ def cache_identity(weights: Path) -> dict:
     return dict(codec=trt_codec._weights_digest(weights, tag=VARIANT), variant=VARIANT, gpu=gpu.name,
                 capability=[gpu.major, gpu.minor], device=str(getattr(gpu, "uuid", "")), trt=trt.__version__,
                 torch=torch.__version__, cuda=torch.version.cuda, precision=PRECISION,
-                max_frames=trt_codec.MAX_FRAMES,
+                max_frames=MAX_FRAMES,
                 sources={p.relative_to(BOX).as_posix(): trt_codec.digest(p) for p in sources})
 
 
@@ -203,16 +221,47 @@ def _engine(plan: Path, decoder: FastDecoder):
     import trt_codec
 
     class FastCodecEngine(trt_codec.CodecEngine):
-        """The FP32 plan gives the spectrum ('audio' tensor); PyTorch does the inverse STFT."""
+        """The FP32 plan gives the spectrum ('audio' tensor); PyTorch does the inverse STFT.
+
+        The scratch (about 70 MB) is kept between lines, so a line after a pause does not wait for a new
+        allocation; low-VRAM mode allocates it per call like the other codecs.
+        """
+
+        scratch = None
+
+        def drop_buffers(self):  # vram_trim calls this when it unloads the plan
+            self.scratch = None
+
+        def close(self):
+            self.drop_buffers()
+            super().close()
+
+        def _scratch(self, shape):
+            if self.scratch is None:
+                keep = os.environ.get("IRODORI_LOW_VRAM") != "1"
+                self.context.set_input_shape("latent", (1, MAX_FRAMES, 32) if keep else shape)
+                size = max(1, self.context.update_device_memory_size_for_shapes())
+                scratch = torch.empty(size, device="cuda", dtype=torch.uint8)
+                if not keep:
+                    return scratch
+                self.scratch = scratch
+            return self.scratch
+
+        def accepts(self, latent):
+            return latent.ndim == 3 and latent.shape[0] == 1 and latent.shape[1] >= 1 and latent.shape[2] == 32
 
         def __call__(self, latent):
-            latent = latent.to(device="cuda", dtype=torch.float32).contiguous()
+            return _in_windows(self._run, latent.to(device="cuda", dtype=torch.float32), decoder.lfm.receptive_field)
+
+        def _run(self, latent):
+            latent = latent.contiguous()
             context = self.context
+            scratch = self._scratch(tuple(latent.shape))
             if not context.set_input_shape("latent", tuple(latent.shape)):
                 raise ValueError(f"latent shape {tuple(latent.shape)} outside codec profile")
             head = torch.empty(tuple(context.get_tensor_shape("audio")), device="cuda", dtype=torch.float32)
-            scratch = torch.empty(max(1, context.update_device_memory_size_for_shapes()),
-                                  device="cuda", dtype=torch.uint8)
+            if context.update_device_memory_size_for_shapes() > scratch.numel():
+                raise RuntimeError("TensorRT codec needs more scratch than its longest input")
             context.set_device_memory(scratch.data_ptr(), scratch.numel())
             context.set_tensor_address("latent", latent.data_ptr())
             context.set_tensor_address("audio", head.data_ptr())
@@ -280,7 +329,7 @@ def build(work: Path, weights: Path) -> None:
     # TensorRT multiplies FP32 matrices in TF32 unless told not to; this decoder is sensitive to precision.
     config.clear_flag(trt.BuilderFlag.TF32)
     profile = builder.create_optimization_profile()
-    profile.set_shape("latent", (1, 1, 32), (1, trt_codec.OPT_FRAMES, 32), (1, trt_codec.MAX_FRAMES, 32))
+    profile.set_shape("latent", (1, 1, 32), (1, trt_codec.OPT_FRAMES, 32), (1, MAX_FRAMES, 32))
     config.add_optimization_profile(profile)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
@@ -293,7 +342,7 @@ def build(work: Path, weights: Path) -> None:
     generator = torch.Generator(device="cuda").manual_seed(1234)
     rows = []
     with torch.inference_mode():
-        for frames in (*trt_codec.VERIFY_FRAMES, trt_codec.MAX_FRAMES):
+        for frames in (1, 25, 200, MAX_FRAMES, MAX_FRAMES + 1, 750):
             latent = torch.randn((1, frames, 32), device="cuda", generator=generator)
             expected, actual = decoder(latent.transpose(1, 2)), engine(latent)
             if tuple(actual.shape) != (1, 1, frames * HOP) or not torch.isfinite(actual).all():

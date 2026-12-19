@@ -64,6 +64,23 @@ class FastDecoderTests(unittest.TestCase):
         self.assertEqual(runtime.codec.decode_latent(latent).shape, whole.shape)
         self.assertEqual(whole.dtype, torch.float32)
 
+    def test_long_latents_in_windows_match_one_pass(self):
+        dec = small()
+        margin = dec.lfm.receptive_field
+        sizes = []
+
+        def run(latent):
+            sizes.append(latent.shape[1])
+            return dec(latent.transpose(1, 2))
+
+        for frames in (100, 101, 333):
+            latent = torch.randn(1, frames, 32)
+            whole = dec(latent.transpose(1, 2))
+            parts = fast_decoder._in_windows(run, latent, margin, limit=100)
+            self.assertEqual(parts.shape, whole.shape)
+            self.assertLess(float((parts - whole).abs().max()), 1e-3 * float(whole.abs().max()))
+        self.assertLessEqual(max(sizes), 100)
+
     def test_wrong_codec_is_refused(self):
         runtime = fake_runtime()
         runtime.codec.sample_rate = 44100
