@@ -115,7 +115,7 @@ class EditorAdapter:
                             stream_playback=False, blockwise=False, blockwise_lookahead=False,
                             default_steps=DEFAULT_STEPS_RF,
                             audio_cache_mb=DEFAULT_AUDIO_CACHE_MB, low_vram=False, acting_tags=True,
-                            auto_warmup=True, asr_threads=0, asr_idle_minutes=ASR_DEFAULT_IDLE_MINUTES)
+                            keep_vram=False, auto_warmup=True, asr_threads=0, asr_idle_minutes=ASR_DEFAULT_IDLE_MINUTES)
 
     @property
     def delegate(self):
@@ -517,6 +517,8 @@ class EditorAdapter:
             raise ValueError("blockwise_lookahead は true か false を指定してください")
         if not isinstance(value.get("low_vram", False), bool):
             raise ValueError("low_vram は true か false を指定してください")
+        if not isinstance(value.get("keep_vram", False), bool):
+            raise ValueError("keep_vram は true か false を指定してください")
         if not isinstance(value.get("acting_tags", True), bool):
             raise ValueError("acting_tags は true か false を指定してください")
         if not isinstance(value.get("auto_warmup", True), bool):
@@ -616,6 +618,14 @@ class EditorAdapter:
         reader.log = self._runtime_log
         reader.configure(threads=int(settings.get("asr_threads", 0)),
                          idle_minutes=int(settings.get("asr_idle_minutes", ASR_DEFAULT_IDLE_MINUTES)))
+
+    def _apply_keep_vram(self, settings):
+        """速度優先（合成のあと VRAM を返さない）を、読み込み済みのエンジンにそのまま反映する。"""
+        tts = getattr(self.delegate, "tts", None)
+        release = getattr(getattr(tts, "backend", None), "idle_release", None)
+        if release is not None:
+            import vram_trim
+            release.set_delay(vram_trim.idle_delay(settings.get("low_vram", False), settings.get("keep_vram", False)))
 
     def _runtime_log(self, message):
         message = str(message).strip()
@@ -1044,7 +1054,7 @@ class EditorAdapter:
         # {"seed": 1} だけ送った外部クライアントの backend が cpu に戻ってしまう。
         with self.state_lock:
             current = dict(self.settings)
-        if any(key not in ("auto_warmup", "asr_threads", "asr_idle_minutes") and current.get(key) != item
+        if any(key not in ("auto_warmup", "asr_threads", "asr_idle_minutes", "keep_vram") and current.get(key) != item
                for key, item in value.items()):
             self._cancel_warmup()
         value = {**self.DEFAULT_SETTINGS, **current, **value}
@@ -1077,6 +1087,7 @@ class EditorAdapter:
             with self.state_lock:
                 self.settings = value
             self._apply_asr_settings(value)
+            self._apply_keep_vram(value)
             if changed_model:
                 # モデルごとに使える話者（埋め込み次元）が違うので一覧を作り直す。
                 self.refresh()
@@ -1119,6 +1130,7 @@ class EditorAdapter:
             os.environ["IRODORI_LOW_VRAM"] = "1"
         else:
             os.environ.pop("IRODORI_LOW_VRAM", None)
+        os.environ["IRODORI_KEEP_VRAM"] = "1" if self.settings.get("keep_vram", False) else "0"
         self._active_checkpoint = Path(local_model)
         # 判定結果をローカルパス付きで更新しておく（次回のポーリング用）。
         # メタデータの更新は付随処理なので、失敗しても読み込みは続ける。

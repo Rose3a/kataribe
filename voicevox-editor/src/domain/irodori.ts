@@ -285,6 +285,8 @@ export type IrodoriSettings = {
   asr_idle_minutes?: number;
   /** 省VRAM（TensorRT・CUDA。codec の窓デコード・テキストエンコーダや参照音声用の部品を CPU に置く・待機中の VRAM をすぐ返す。TensorRT では CUDA Graph も使わず、30 秒の待機でエンジンも解放する）。古いエンジンは返さない。 */
   low_vram?: boolean;
+  /** 速度優先。最後の合成から 10 分は使っていない VRAM を返さず、間を空けた行の確保し直しをなくす（TensorRT・CUDA、省VRAM が優先）。Rust 版・古いエンジンは返さない。 */
+  keep_vram?: boolean;
   /** 他の TTS の演技タグ（[laughing]・<sigh>・(laughs) など）を絵文字にする。既定オン。古いエンジンは返さない。 */
   acting_tags?: boolean;
   /** 操作が 1 分間ないときに CUDA Graph のウォーミングアップを自動でする。既定オン。Rust 版・古いエンジンは返さない。 */

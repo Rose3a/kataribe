@@ -334,6 +334,20 @@ def make_unloadable(eng, plan_path, make_context):
     return unload
 
 
+# 速度優先（設定 keep_vram）のとき、最後の合成からこの秒数は VRAM を返さない。返すと次の行が確保し直しで
+# 5〜15ms 遅れる（RTX 3060）。持っておく量は 24kHz のボコーダで約 0.2GB、フル版で 0.5〜1.2GB。
+KEEP_VRAM_SECONDS = 600.0
+
+
+def idle_delay(low_vram, keep_vram=None):
+    """使っていない VRAM を返すまでの秒数。省VRAM が優先。keep_vram の省略時は IRODORI_KEEP_VRAM。"""
+    if low_vram:
+        return 1.0
+    if keep_vram is None:
+        keep_vram = os.environ.get("IRODORI_KEEP_VRAM") == "1"
+    return KEEP_VRAM_SECONDS if keep_vram else 5.0
+
+
 class IdleRelease:
     """Return cached CUDA blocks to the driver after ``delay`` idle seconds."""
 
@@ -361,6 +375,18 @@ class IdleRelease:
                 self._unload_timer.cancel()
                 self._unload_timer = None
             self.unload = None
+
+    def set_delay(self, delay):
+        """Change the idle time; a release already waiting is re-timed from the last use."""
+        with self._guard:
+            self.delay = delay
+            if self._closed or not self.pending or self._idle_timer is None:
+                return
+            self._idle_timer.cancel()
+            timer = threading.Timer(max(0.0, self.last + delay - time.monotonic()), self._fire)
+            timer.daemon = True
+            self._idle_timer = timer
+            timer.start()
 
     def _unload_now(self):
         with self._guard:

@@ -727,7 +727,7 @@ class TorchBackend:
                 torch.cuda.empty_cache()
                 print(f"[torch] v5: parked {moved / 2**20:.0f} MB caption backbone on pinned CPU RAM",
                       file=sys.stderr, flush=True)
-        self.idle_release = vram_trim.IdleRelease(self.busy, delay=1.0 if low_vram else 5.0)
+        self.idle_release = vram_trim.IdleRelease(self.busy, delay=vram_trim.idle_delay(low_vram))
 
     def synthesize(self, request, speaker_tensor: torch.Tensor, out_wav, log_fn=None,
                    length_check: str = "off") -> dict:
@@ -964,7 +964,7 @@ class TrtBackend:
                                       kv_on_demand=vram_trim.low_vram_flag("IRODORI_KV_ON_DEMAND", low_vram),
                                       unloadable_plans=bool(vram_trim.unload_after_seconds(low_vram)))
             self.idle_release = vram_trim.IdleRelease(
-                self.busy, delay=1.0 if low_vram else 5.0,
+                self.busy, delay=vram_trim.idle_delay(low_vram),
                 unload=getattr(self, "unload_plans", None),
                 unload_after=vram_trim.unload_after_seconds(low_vram) or None)
             print(f"[trt] moved {moved / 2**20:.0f} MB of plan-duplicated weights to CPU RAM",

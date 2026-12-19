@@ -297,6 +297,23 @@
           lowVramNote
         }}
       </div>
+      <template v-if="settings?.keep_vram != undefined">
+        <QToggle
+          v-model="keepVram"
+          dense
+          label="速度優先（VRAM を返さない・NVIDIA のみ）"
+          :disable="locked || lowVram"
+        />
+        <div class="text-caption q-mb-sm">
+          通常は合成から 5 秒たつと、使っていない VRAM
+          をほかのアプリに返します。そのため間を空けた次の行は、確保し直しで
+          5〜15 ミリ秒ほど遅れます。オンにすると、最後の合成から 10
+          分間は返さず、間を空けても続けて合成したときと同じ速さになります。待機中の
+          VRAM は、Fast Decoder で約 0.2 GB、通常版のボコーダで約 0.5〜1.2 GB
+          増えます（変更時にすぐ保存されます）。省VRAM
+          がオンのときは使えません。
+        </div>
+      </template>
       <QInput
         v-model.number="audioCacheMb"
         outlined
@@ -549,6 +566,25 @@ const lowVram = computed<boolean>({
   get: () => settings.value?.low_vram === true,
   set: (value) => {
     if (settings.value) settings.value.low_vram = value;
+  },
+});
+// 速度優先。読み込み済みのエンジンにもすぐ効くので、変えたときに保存する（再読み込みは起きない）。
+const keepVram = computed<boolean>({
+  get: () => settings.value?.keep_vram === true && !lowVram.value,
+  set: (value) => {
+    if (!settings.value) return;
+    settings.value.keep_vram = value;
+    if (appliedSettings.value) appliedSettings.value.keep_vram = value;
+    irodoriRequest(endpoint.value, "/irodori/settings", {
+      method: "POST",
+      body: { keep_vram: value },
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(await response.text());
+      })
+      .catch((cause: unknown) => {
+        error.value = cause instanceof Error ? cause.message : String(cause);
+      });
   },
 });
 const lowVramNote = computed(() =>
