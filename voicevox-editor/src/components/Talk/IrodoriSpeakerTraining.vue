@@ -5,8 +5,9 @@
         キャラの音声から話者（既定 64
         トークンの話者埋め込み）を作ります。モデル本体は変えずに話者ファイルだけを学習するので、TensorRT
         でもそのまま使えます。音声と同じ名前の .txt
-        があればセリフとして使い、無い音声は Haas-ja で書き起こします。1〜30
-        秒の音声を合計 10 分以上用意するのがおすすめです。
+        があればセリフとして使い、無い音声は Haas-ja-v1.5
+        で書き起こします。1〜30 秒の音声を合計 10
+        分以上用意するのがおすすめです。
       </p>
       <p class="text-warning q-mb-none">
         使えるのは、話者本人または権利者から許可を得た音声だけです（README
@@ -354,18 +355,15 @@
             <QToggle
               v-model="verifyText"
               label="付属のテキストも書き起こしで確かめる"
-              :disable="locked || !options.haasAvailable"
+              :disable="locked"
             />
             <div class="text-caption field-note">
               音声と大きく違うテキスト（別のセリフ・性別の分岐など）は、書き起こしに置き換えます。
             </div>
-            <div
-              v-if="!options.haasAvailable"
-              class="text-caption text-warning q-mt-sm"
-            >
-              書き起こし（Haas-ja）がインストールされていません。テキストの無い音声を使うには、エンジンフォルダの
-              bat\haas_setup.bat を一度実行してください（約 1.2GB
-              のモデルと、別の Python 環境をインストールします）。
+            <div class="text-caption field-note">
+              書き起こしは
+              Haas-ja-v1.5（文字ごとの表示・口パクと同じモデル）で行います。まだ無ければ、初回に約
+              682MB を取得します。
             </div>
           </section>
 
@@ -1432,7 +1430,6 @@ async function loadOptions() {
     options.value = value;
     pickBaseModel(value);
     if (!value.cudaAvailable) device.value = "cpu";
-    if (!value.haasAvailable) verifyText.value = false;
     if (!formInitialized) {
       form.value = toForm(defaults.value);
       formInitialized = true;

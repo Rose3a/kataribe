@@ -470,8 +470,6 @@ export type IrodoriSpeakerTrainRun = {
 /** GET /irodori/speaker-train/options の応答。 */
 export type IrodoriSpeakerTrainOptions = {
   baseModels: IrodoriSpeakerTrainBaseModel[];
-  /** テキストの無い音声を書き起こす Haas-ja が入っているか（bat\haas_setup.bat）。 */
-  haasAvailable: boolean;
   cudaAvailable: boolean;
   defaults: IrodoriSpeakerTrainSettings & {
     speed: "learn" | "keep";

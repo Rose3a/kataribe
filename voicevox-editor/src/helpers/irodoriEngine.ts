@@ -283,7 +283,7 @@ async function readSpeakerTrain<T>(response: Response): Promise<T> {
   return (await response.json()) as T;
 }
 
-/** 話者学習で選べるベースモデルや、書き起こし（Haas-ja）が使えるかを取る。 */
+/** 話者学習で選べるベースモデルや、設定の既定値・範囲を取る。 */
 export async function fetchSpeakerTrainOptions(
   endpoint: string,
 ): Promise<IrodoriSpeakerTrainOptions> {

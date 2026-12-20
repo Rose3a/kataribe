@@ -14,7 +14,7 @@
   マスク付き attention はアプリの cuDNN 優先だと逆伝播が 7 倍遅いので、学習では efficient attention にする。
 - CPU でも動く（fp32。bf16 命令の無い CPU で bf16 は極端に遅い）。
 
-流れ: 音声を集める → テキストが無いものを Haas-ja で書き起こす（haas_worker.py、別の venv）→ 前後の無音を詰めて
+流れ: 音声を集める → テキストが無いものを Haas-ja-v1.5 で書き起こす（asr_timeline.py、CPU）→ 前後の無音を詰めて
 DACVAE で符号化 → 学習 → 話者フォルダに保存。進捗は標準出力に JSON 1 行ずつ（エンジンの speaker_train_job.py が読む）。
 
     python speaker_train.py --name <話者の名前> --data <音声のフォルダ> [--base <モデル>] [--tokens 64] [--init-mode kmeans|avg] [--steps 80]
@@ -28,7 +28,6 @@ import math
 import os
 import random
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -75,6 +74,7 @@ CODEC_REPO = "Aratako/Semantic-DACVAE-Japanese-32dim"
 # 短い相槌（「はあ」「えぇ…」）は書き起こしの方が当てにならないので、付属テキストがこの文字数未満なら置き換えない
 MISMATCH_THRESHOLD = 0.35
 MISMATCH_MIN_CHARS = 6
+ASR_MAX_WORKERS = 8  # 書き起こしを同時に読む本数の上限（既定は論理 CPU の半分）
 GB = 2 ** 30
 
 TAG_RE = re.compile(r"<[^>]{1,80}>")
@@ -173,15 +173,6 @@ def checkpoint_generation_for_spec(spec: str | None) -> str:
     if spec and "v5" in str(spec).lower():
         return "v5"
     return "v4"
-
-
-def haas_python() -> Path | None:
-    """Haas-ja 用の venv の python。IRODORI_HAAS_PYTHON か .local/venv-haas。"""
-    env = os.environ.get("IRODORI_HAAS_PYTHON")
-    candidates = [Path(env)] if env else []
-    candidates.append(BOX_ROOT / ".local" / "venv-haas" / "Scripts" / "python.exe")
-    candidates.append(BOX_ROOT / ".local" / "venv-haas" / "bin" / "python")
-    return next((c for c in candidates if c.is_file()), None)
 
 
 # ---------------------------------------------------------------- テキスト
@@ -291,45 +282,60 @@ def scan(folder: Path) -> list[dict]:
 
 # ---------------------------------------------------------------- 書き起こし（Haas-ja）
 
-def transcribe(items: list[dict], device: str, work: Path, pct: tuple[float, float]) -> None:
-    py = haas_python()
-    if py is None:
-        raise TrainError("テキストの無い音声があります。書き起こしに使う Haas-ja が入っていません。"
-                         "bat\\haas_setup.bat を実行するか、音声と同じ名前の .txt を置いてください。")
-    lst = work / "haas_in.jsonl"
-    out = work / "haas_out.jsonl"
-    lst.write_text("".join(json.dumps({"wav": it["wav"]}, ensure_ascii=False) + "\n" for it in items), encoding="utf-8")
-    cmd = [str(py), str(HERE / "haas_worker.py"), "--list", str(lst), "--out", str(out), "--device", device]
-    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                            errors="replace", env=env, cwd=str(HERE))
-    tail: list[str] = []
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        line = line.strip()
+def asr_model(pct: float):
+    """文字ごとの表示・口パクと同じ Haas-ja-v1.5（ONNX int8、CPU）。無ければ取得する（約 682MB、初回だけ）。"""
+    import asr_timeline
+
+    try:
+        import onnxruntime  # noqa: F401
+    except ImportError as exc:
+        raise TrainError(asr_timeline.asr_package_error()) from exc
+    if not asr_timeline.model_ready():
+        progress("transcribe", pct, "書き起こしのモデル（Haas-ja-v1.5、約 682MB）を取得しています")
         try:
-            msg = json.loads(line) if line.startswith("{") else None
-        except ValueError:
-            msg = None
-        if msg is None:
-            if line:
-                tail = (tail + [line])[-20:]
-            continue
-        if msg.get("event") == "loading":
-            progress("transcribe", pct[0], f"書き起こしのモデルを読み込んでいます（{msg.get('device')}）")
-        elif msg.get("event") == "progress":
-            frac = msg["done"] / max(msg["total"], 1)
-            progress("transcribe", pct[0] + (pct[1] - pct[0]) * frac,
-                     f"書き起こし {msg['done']}/{msg['total']}")
-    if proc.wait() != 0 or not out.is_file():
-        raise TrainError("書き起こし（Haas-ja）に失敗しました:\n" + "\n".join(tail[-8:]))
-    hyp = {}
-    for line in out.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            r = json.loads(line)
-            hyp[r["wav"]] = r.get("hyp") or ""
-    for it in items:
-        it["hyp"] = hyp.get(it["wav"], "")
+            asr_timeline._fetch(asr_timeline.MODEL_DIR, asr_timeline.ASR_FILES)
+        except Exception as exc:  # noqa: BLE001 - 通信・容量など。理由を添えて見せる
+            raise TrainError(f"書き起こしのモデル（Haas-ja-v1.5）を取得できませんでした: {exc}") from exc
+    # 1 本を速くするより、1 スレッドずつで何本も並べて読む方が全体では速い
+    return asr_timeline.AsrTimeline(threads=1)
+
+
+def read_asr_audio(path: str):
+    """音声ファイル → 16kHz モノラル float32。"""
+    import asr_timeline
+    import soundfile as sf
+
+    wav, sr = sf.read(path, dtype="float32", always_2d=True)
+    return asr_timeline.resample(wav.mean(axis=1), sr, asr_timeline.SAMPLE_RATE)
+
+
+def transcribe(items: list[dict], pct: tuple[float, float]) -> None:
+    """各音声の書き起こしを it["hyp"] に入れる。読めない音声は空にして続ける。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    asr = asr_model(pct[0])
+    progress("transcribe", pct[0], "書き起こしのモデルを読み込んでいます")
+    asr._ensure()
+
+    def one(item: dict) -> str:
+        try:
+            audio = read_asr_audio(item["wav"])
+        except Exception:  # noqa: BLE001
+            return ""
+        return asr.transcribe(audio)["text"]
+
+    workers = min(ASR_MAX_WORKERS, max(1, (os.cpu_count() or 4) // 2))
+    with ThreadPoolExecutor(workers) as pool:
+        jobs = {pool.submit(one, it): it for it in items}
+        try:
+            for done, job in enumerate(as_completed(jobs), 1):
+                jobs[job]["hyp"] = job.result()
+                if done % 10 == 0 or done == len(items):
+                    progress("transcribe", pct[0] + (pct[1] - pct[0]) * done / len(items),
+                             f"書き起こし {done}/{len(items)}")
+        except Exception as exc:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise TrainError(f"書き起こし（Haas-ja-v1.5）に失敗しました: {type(exc).__name__}: {exc}") from exc
 
 
 # ---------------------------------------------------------------- 無音の詰めと符号化
@@ -1107,12 +1113,19 @@ def run(args) -> dict:
     stats["too_short"] = len(short)
 
     need = [it for it in usable if it["text"] is None or it["text_source"] == "file_unreliable"]
-    check = args.verify_text and haas_python() is not None
+    check = bool(args.verify_text)
     targets = usable if check else need
     stats["transcribed"] = 0
     if targets:
-        transcribe(targets, args.device, work, (2, 25))
-        stats["transcribed"] = len(targets)
+        try:
+            transcribe(targets, (2, 25))
+            stats["transcribed"] = len(targets)
+        except TrainError as exc:
+            if need:
+                raise
+            # 付属テキストの確かめだけなら、書き起こせなくても学習はできる
+            check = False
+            progress("transcribe", 25, f"テキストの確認を飛ばします（{exc}）")
     replaced = 0
     for it in usable:
         hyp = (it.get("hyp") or "").strip()
@@ -1221,7 +1234,7 @@ def main(argv=None) -> int:
                     help="保存する話者: last = 最後 / best = 検証 loss が一番低かったとき（検証が無ければ最後）")
     ap.add_argument("--stop-file", default=None, help="このファイルができたら、その時点の話者を保存して終える")
     ap.add_argument("--verify-text", type=int, default=1,
-                    help="付属テキストも Haas-ja で確かめ、大きく違うものは書き起こしに置き換える（Haas が入っているときだけ）")
+                    help="付属テキストも Haas-ja で確かめ、大きく違うものは書き起こしに置き換える（0 で確かめない）")
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--work-dir", default=None)
     ap.add_argument("--seed", type=int, default=0)

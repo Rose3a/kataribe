@@ -4,7 +4,7 @@
   （process_job.tie_children_to_this_process で、エンジンが終われば一緒に止まる）。
 - 子プロセスは標準出力に JSON 1 行ずつで進捗を出す（speaker_train.emit）。それ以外の行はログとして末尾だけ残す。
   学習中の loss などは event=metrics（kind=train / val）で届き、history にためてエディタのグラフに出す。
-- 中止は子プロセスとその子（書き起こしの Haas）をまとめて止める。「保存して終える」は止めずに合図のファイルを置き、
+- 中止は子プロセスとその子をまとめて止める。「保存して終える」は止めずに合図のファイルを置き、
   学習側がその時点の話者を保存して終わる。
 """
 from __future__ import annotations
@@ -99,7 +99,6 @@ class SpeakerTrainJob:
             cuda = False
         return {
             "baseModels": st.list_base_models(),
-            "haasAvailable": st.haas_python() is not None,
             "cudaAvailable": cuda,
             "defaults": {"tokens": st.DEFAULT_TOKENS, "initMode": st.DEFAULT_INIT_MODE,
                          "steps": st.DEFAULT_STEPS, "speed": "learn", "device": "cuda" if cuda else "cpu",

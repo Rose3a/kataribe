@@ -4,6 +4,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 WRAPPER = Path(__file__).resolve().parents[1] / "wrapper"
 sys.path.insert(0, str(WRAPPER))
@@ -143,6 +144,34 @@ class JobHistoryTest(unittest.TestCase):
         self.assertEqual(status["state"], "done")
         self.assertIn("ステップ 2", status["message"])
         self.assertEqual(status["log"], ["some log line"])
+
+
+class TranscribeTest(unittest.TestCase):
+    """話者学習の書き起こし（文字ごとの表示と同じ Haas-ja-v1.5）。モデルは偽物に替える。"""
+
+    def run_with(self, asr, read):
+        items = [{"wav": name} for name in ("a.wav", "broken.wav", "b.wav")]
+        with mock.patch.object(st, "asr_model", return_value=asr), \
+                mock.patch.object(st, "read_asr_audio", side_effect=read), mock.patch.object(st, "progress"):
+            st.transcribe(items, (2, 25))
+        return [it["hyp"] for it in items]
+
+    @staticmethod
+    def read(path):
+        if path == "broken.wav":
+            raise OSError("broken")
+        return path
+
+    def test_each_item_gets_its_own_text_and_unreadable_is_empty(self):
+        asr = SimpleNamespace(_ensure=lambda: None, transcribe=lambda audio: {"text": f"<{audio}>"})
+        self.assertEqual(self.run_with(asr, self.read), ["<a.wav>", "", "<b.wav>"])
+
+    def test_model_failure_is_reported(self):
+        def fail(audio):
+            raise ValueError("bad model")
+
+        with self.assertRaises(st.TrainError):
+            self.run_with(SimpleNamespace(_ensure=lambda: None, transcribe=fail), self.read)
 
 
 if __name__ == "__main__":
