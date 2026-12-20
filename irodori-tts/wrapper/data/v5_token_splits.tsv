@@ -518,3 +518,33 @@ Gbps	G|bps	2026-12-12 分けないと崩れ: seed 11 Hydrogen／seed 22 Hydrogen
 機で	機|で	2026-12-14 常用漢字ベンチの外れから。文脈を変えた 7 文 × 4 seed で崩れ 16→0・別の読み 8→0（work/joyo_bench/ctx_judge.py）
 寄附	寄|附	2026-12-14 常用漢字ベンチの外れから。文脈を変えた 8 文 × 4 seed で崩れ 9→1・別の読み 0→0（work/joyo_bench/ctx_judge.py）。2026-12-15: 分けても直りきらない（上のコメント）
 価格が安い	価格|が安い	2026-12-14 常用漢字ベンチの外れから。文脈を変えた 8 文 × 4 seed で崩れ 7→0・別の読み 0→0（work/joyo_bench/ctx_judge.py）
+# 2026-12-20 に追加した英語 20 語（Gemini Helium 修正確認・直接音声聞き取り・英語のみの自然文・16 ステップ TRT）。
+# 検証: work/dict_recheck/eng_sent_listen_20261220.html（全 33 語）・check_eng_safety.py（他語への影響確認）。
+# 安全性: v5 の分け方辞書はトークン ID 完全一致で動くため、text/context/syntax/tex/LaTeX/HDTV/iPhoneXR/iPhoneXS 等の別語には影響しない。
+# 派生語（BibTeX・XeTeX・pdfTeX・TeXLive・SQLite3・OAuth2・microSDHC/XC・WebView2・FreeBSD13・MongoDBs・AutoCAD2024）では対象トークンが割れて効く。
+# 既存 481 語との重複・包含なし。文章内の前後の語への悪影響も聞き取りでなし。
+# ※ImGui・SQLite は改善したものの発音ニュアンスを人耳で念のため再確認推奨。
+# 見送り（文章内なら分割なしで通る 10 語）: PubMed・WiMAX・BuzzFeed・PoE（要耳確認）・ThinkPad・DevOps・GeForce・ZenFone・IMDb・LaTeX（raw の方が標準発音寄り）。
+# 【メモ：分割でも直らない／未改善の英語語（ここには入れない）】
+#   文章テストで未改善・悪化（3 語）: JUnit（raw: Choken / J|Unit: J で脱落）、BtoB（raw: BT / B|to|B: boo bee）、WiFi（raw/Wi|Fi とも waipai 判定）。
+#   単体テストで別分割を試しても直らなかった（6 語）: kWh・mAh・arXiv・miRNA・ReLU・MySql（DDoS は raw で OK）。
+VSCode	VS|Code	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw zisbar → VSCode。他語影響なし
+microSD	mic|ro|SD	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw rice grab → microSD。他語影響なし
+iDeCo	i|De|Co	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw egikai → iDeco。他語影響なし
+WebView	Web|View	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw va... → web view。他語影響なし
+InnoDB	Inno|DB	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw innoti → InnoDB。他語影響なし
+AbemaTV	Abema|TV	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw aberp → AbemaTV。他語影響なし
+JPMorgan	JP|Morgan	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw JP Mio → JP Morgan。他語影響なし
+ArcGIS	Arc|GIS	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw resgis → ArcGIS。他語影響なし
+XPath	X|Path	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw X-Fath → XPath。他語影響なし
+FreeBSD	Free|BSD	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw Free Bisi → FreeBSD。他語影響なし
+TeX	Te|X	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw t x → tech。LaTeX/text/context/syntax は別トークンで影響なし（BibTeX 等は TeX 部分に適用）
+dTV	d|TV	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw Digbee → dTV。HDTV 等は別トークンで影響なし
+ITmedia	IT|media	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw itide → IT media。他語影響なし
+ImGui	Im|Gui	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw ingedid 相当 → 改善（※発音ニュアンスは要耳確認）。他語影響なし
+SQLite	SQL|ite	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw scurry → sequlite（※発音ニュアンスは要耳確認）。他語影響なし
+AutoCAD	Auto|CAD	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw AutoPad → AutoCAD。他語影響なし
+WiiU	Wii|U	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw Wii（U 脱落）→ Wii U。他語影響なし
+iPhoneX	iPhone|X	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw iPhone（X 脱落）→ iPhone X。iPhoneXR/XS は別トークンで影響なし
+MongoDB	Mongo|DB	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw Mong D → MongoDB。他語影響なし
+OAuth	O|Au|th	2026-12-20 Gemini Helium 確認（英語文脈・16 ステップ TRT）: raw oarse → OAuth。他語影響なし
