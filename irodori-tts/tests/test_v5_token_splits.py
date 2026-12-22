@@ -30,6 +30,9 @@ class DictionaryFileTests(unittest.TestCase):
         self.assertEqual(splits["対応致します"], ("対応", "致します"))
         # v4 の FORCE_SPLITS は v5 には当てない（楽天市場は v5 では分けないほうが言える）
         self.assertNotIn("楽天市場", splits)
+        # 分けると読みが変わる語は入れない（ホクトノケン → ホクトノコブシ、アヤノゴウ → アヤノツヨシ、ハシモト → ハシシタ）
+        for word in ("北斗の拳", "綾野剛", "橋下"):
+            self.assertNotIn(word, splits)
 
     def test_comment_blank_and_bad_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -78,8 +81,8 @@ class RealTokenizerTests(unittest.TestCase):
         self.assertEqual(self.tokens(plain), ["今日は", "対応致します", "。", "キン肉マン", "が来た"])
         listed = self.ids(text, listed=True)
         self.assertEqual(self.tokens(listed), ["今日は", "対応", "致します", "。", "キン", "肉", "マン", "が来た"])
-        # 辞書の語が無い文は元のまま（-13 なら分けられる 楽天市場・浦和レッズ も分けない）
-        for other in ("楽天市場で浦和レッズの服を買う", "ランナーがゴールした"):
+        # 辞書の語が無い文は元のまま（-13 なら分けられる 楽天市場 も分けない）
+        for other in ("楽天市場で服を買う", "ランナーがゴールした"):
             self.assertEqual(self.ids(other, listed=True), self.ids(other))
         # 境目を当てているときは辞書ではなく境目で分ける
         with active_threshold(-13.0, listed=True):
