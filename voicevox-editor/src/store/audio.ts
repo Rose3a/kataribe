@@ -21,6 +21,7 @@ import {
   extractExportText,
   extractYomiText,
   sanitizeFileName,
+  skipSplitBar,
   DEFAULT_STYLE_NAME,
   formatCharacterStyleName,
   TuningTranscription,
@@ -1521,7 +1522,9 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
           ? headItemText
           : headItemText + "..." + tailItemText;
 
-      const defaultFileBaseName = sanitizeFileName(headTailItemText);
+      const defaultFileBaseName = sanitizeFileName(
+        skipSplitBar(headTailItemText),
+      );
 
       return defaultFileBaseName === ""
         ? DEFAULT_PROJECT_NAME

@@ -19,7 +19,8 @@
 特徴量に使うので、分けすぎると発話が間延びする。-10 に近いほど伸びる）。
 
 文中の見えない区切り（U+2063）では、その位置で分けてエンコードする（区切り用のトークンは
-入れない）。全体の設定 token_split_bunsetsu がオンなら、文節の頭（助詞・助動詞のあとに自立語が
+入れない）。セリフに書いた | と ｜ は、合成の前に text_cleanup がこの区切りに変える（松本|人|志）。
+セリフごとの語彙分割が「使わない」でも効く。全体の設定 token_split_bunsetsu がオンなら、文節の頭（助詞・助動詞のあとに自立語が
 来る位置）でも分ける（bunsetsu.py。MeCab を使う）。
 """
 from __future__ import annotations
@@ -154,8 +155,8 @@ _LOWERED_SCORE = -1e9
 
 
 def decode_notation(text: str) -> str:
-    """表示用の表記（| と [ZW]）を実際に入れる文字へ。"""
-    return text.replace("|", SPLIT_MARK).replace("[ZW]", ZERO_WIDTH_SPACE)
+    """表示用の表記（|・｜ と [ZW]）を実際に入れる文字へ。"""
+    return text.replace("|", SPLIT_MARK).replace("｜", SPLIT_MARK).replace("[ZW]", ZERO_WIDTH_SPACE)
 
 
 def encode_notation(text: str) -> str:

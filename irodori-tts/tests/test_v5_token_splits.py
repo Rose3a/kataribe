@@ -107,6 +107,14 @@ class RealTokenizerTests(unittest.TestCase):
         marked = self.tokens(self.ids(f"対応致します{SPLIT_MARK}キン肉マン", listed=True))
         self.assertEqual(marked, ["対応", "致します", "キン", "肉", "マン"])
 
+    def test_hand_written_bars_give_the_same_tokens_as_the_dictionary(self):
+        from text_cleanup import clean_pasted_text
+        for word, line in (("松本人志", "父は{}のファンだ。"), ("飲み放題付", "ビール{}で予約した。")):
+            pieces = v5_splits()[word]
+            written = clean_pasted_text(line.format("|".join(pieces)), preserve_tags=True)
+            self.assertEqual(self.ids(written), self.ids(line.format(word), listed=True), word)
+            self.assertNotEqual(self.ids(written), self.ids(line.format(word)), word)
+
     def test_groups_follow_the_split_tokens(self):
         text = "対応致します。キン肉マン"
         with active_threshold(None, listed=True):

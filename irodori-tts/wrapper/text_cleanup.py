@@ -10,6 +10,7 @@ Web ページ・Word・PDF からコピーしたセリフには、改行・見�
 - 意味のない記号（見えない文字・行頭の箇条書き・飾り）は消す。
 - 改行は、連続をまとめて「、」の間にする（直前が句読点なら消すだけ）。
 - モデルがもともと読める記号（〜 の範囲、1/2、♪、【】、Q&A など）は触らない。
+- 手で書いた区切り（松本|人|志 の |・｜）は、その位置でトークンを分ける印（token_split.SPLIT_MARK）にする。
 - 他の TTS の演技タグ（[laughing]・<sigh>・(laughs)）は絵文字にする（acting_tags.py）。笑いの w は読まずに消す。
 読み辞書（reading_dictionary）より前に当てる。
 """
@@ -21,6 +22,7 @@ import unicodedata
 
 from acting_tags import replace_acting_tags
 from reading_dictionary import normalize_width
+from token_split import SPLIT_MARK
 
 # 見えない文字（方向制御・ゼロ幅・BOM・ソフトハイフンなど）。U+2063 は語彙分割の区切りなので残す。
 # ZWJ（U+200D）は絵文字をつなぐ役（😮‍💨 は「吐息」で、😮「息をのむ」と💨は別物）なので、
@@ -37,6 +39,9 @@ _STRAY_ZWJ = re.compile(
 # 上流の正規化は《》だけを消すので、そのままだと「漢字かんじ」と二重に読む。
 _RUBY_BAR = re.compile(r"[|｜]([^|｜《》\n]{1,30})《([^《》\n]{1,40})》")
 _RUBY_KANJI = re.compile(r"[一-龯々〆ヶ]+《([^《》\n]{1,40})》")
+
+# 手で書いた語彙分割の区切り（松本|人|志）。続けて書いたものは 1 つにまとめる。
+_SPLIT_BARS = re.compile(f"[|｜{SPLIT_MARK}]+")
 
 # NFKC で ASCII になる互換文字のうち、そのままだと読みを外すもの（№ → No、™ → TM）は先に読みにする。
 _COMPAT_FIRST = {"№": "ナンバー", "℡": "テル", "™": "", "®": "", "©": "", "℠": ""}
@@ -246,6 +251,8 @@ def clean_pasted_text(text: str, acting_tags: bool = True, preserve_tags: bool =
     elif acting_tags:
         # 英単語のカナ化・NFKC より前に（[laughing] が [ラフィング] になる前に）当てる
         text = replace_acting_tags(text)
+    # ルビの｜・演技タグの | を片付けたあとに残る縦棒は、手で書いた語彙分割の区切り
+    text = _SPLIT_BARS.sub(SPLIT_MARK, text)
     text = normalize_width(_compat(text))
     text = _OTHER_BREAKS.sub("\n", text)
     text = _HTML_BREAK.sub("\n", text)
@@ -260,7 +267,7 @@ def clean_pasted_text(text: str, acting_tags: bool = True, preserve_tags: bool =
     text = _line_breaks_to_pauses(text.strip(), extra_no_pause=marker_close)
     text = re.sub(r"、[ 、]*", "、", text)
     text = re.sub(r"(^|[。!?])、+", r"\1", text)
-    text = text.strip(" 、")
+    text = text.strip(" 、" + SPLIT_MARK)
     if tags:
         for index, token in enumerate(tags):
             text = text.replace(f"{marker_open}{index}{marker_close}", token)

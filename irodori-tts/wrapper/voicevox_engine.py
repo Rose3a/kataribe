@@ -48,7 +48,8 @@ from process_job import tie_children_to_this_process  # noqa: E402
 from synthesis_queue import ClientGone, QueueFull, SynthesisQueue, connection_closed  # noqa: E402
 from length_check import LENGTH_CHECKS
 from token_split import (DEFAULT_TOKEN_SPLIT_THRESHOLD, TOKEN_SPLITS, active_threshold,
-                         describe_tokens, threshold_value, token_split_applies, v5_list_applies)
+                         describe_tokens, encode_notation, threshold_value, token_split_applies,
+                         v5_list_applies)
 from text_cleanup import clean_pasted_text
 import console_ui  # noqa: E402
 from context_latents import (ContextLatentStore, context_latent, decode_data_url, new_pcm_hasher, pcm_digest,  # noqa: E402
@@ -1628,7 +1629,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = describe_tokens(effective_texts, tokenizer, threshold, repo,
                                           bunsetsu=bunsetsu, model_generation=model_gen)
                 if apply_reading:
-                    payload["preparedTexts"] = effective_texts
+                    payload["preparedTexts"] = [encode_notation(t) for t in effective_texts]
                 self._json(200, payload)
                 return
             self._json(404, {"detail": "Not Found"})

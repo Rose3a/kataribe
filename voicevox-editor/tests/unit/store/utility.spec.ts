@@ -15,6 +15,7 @@ import {
   DEFAULT_STYLE_NAME,
   extractExportText,
   extractYomiText,
+  skipSplitBar,
   TuningTranscription,
   isAccentPhrasesTextDifferent,
   buildAudioFileNameFromRawData,
@@ -159,6 +160,48 @@ describe.each([
     });
   },
 );
+
+describe("語彙分割の区切り", () => {
+  const param = { enableMemoNotation: false, enableRubyNotation: false };
+
+  it("書き出しでは消し、読み用のテキストには残す", () => {
+    const text = "父は松本|人｜志のファンだ。";
+    expect(extractExportText(text, param)).toBe("父は松本人志のファンだ。");
+    expect(extractYomiText(text, param)).toBe(text);
+  });
+
+  it("端や続けて書いた区切りも消す", () => {
+    expect(skipSplitBar("|松本||人|志|")).toBe("松本人志");
+  });
+
+  it("ルビとタグの縦棒は残す", () => {
+    for (const text of [
+      "{漢字|かんじ}を読む",
+      "｛漢字｜かんじ｝を読む",
+      "|魔法《まほう》少女",
+      "[a|b]<|laugh|>",
+    ])
+      expect(skipSplitBar(text)).toBe(text);
+    expect(
+      extractExportText("{東京|とうきょう}の松本|人|志", {
+        ...param,
+        enableRubyNotation: true,
+      }),
+    ).toBe("東京の松本人志");
+  });
+
+  it("音声のファイル名に残さない", () => {
+    const name = buildAudioFileNameFromRawData("$テキスト$", {
+      index: 0,
+      characterName: "キャラ",
+      text: "松本｜人|志",
+      styleName: "スタイル",
+      date: "20210801",
+      projectName: "プロジェクト",
+    });
+    expect(name).toBe("松本人志");
+  });
+});
 
 describe("TuningTranscription", () => {
   it("２つ以上のアクセント句でも正しくデータを転写できる", async () => {

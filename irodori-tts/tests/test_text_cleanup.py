@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "wrapper"))
 from text_cleanup import clean_pasted_text as clean  # noqa: E402
+from token_split import SPLIT_MARK as M  # noqa: E402
 
 
 class LineBreakTest(unittest.TestCase):
@@ -110,6 +111,22 @@ class ReadingFixTest(unittest.TestCase):
         self.assertEqual(clean("漢字《かんじ》を読む"), "かんじを読む")
         self.assertEqual(clean("｜東京《とうきょう》タワー"), "とうきょうタワー")
         self.assertEqual(clean("|魔法《まほう》少女"), "まほう少女")
+
+    def test_hand_written_bars_become_split_marks(self):
+        self.assertEqual(clean("父は松本|人|志のファンだ。"), f"父は松本{M}人{M}志のファンだ。")
+        self.assertEqual(clean("飲み放題｜付で予約した"), f"飲み放題{M}付で予約した")
+        # 続けて書いた区切りは 1 つにまとめ、端の区切りは消す
+        self.assertEqual(clean("|松本||人｜|志|"), f"松本{M}人{M}志")
+        self.assertEqual(clean("|"), "")
+        # もう整えた文をもう一度整えても変わらない
+        self.assertEqual(clean(f"松本{M}人{M}志"), f"松本{M}人{M}志")
+
+    def test_bars_of_ruby_and_acting_tags_are_not_split_marks(self):
+        self.assertEqual(clean("|魔法《まほう》少女と松本|人|志"), f"まほう少女と松本{M}人{M}志")
+        self.assertNotIn(M, clean("|laughs| すごい", acting_tags=True))
+        self.assertNotIn("|", clean("|laughs| すごい", acting_tags=True))
+        # v5 のタグの中は触らない
+        self.assertEqual(clean("[a|b] 松本|人|志", preserve_tags=True), f"[a|b] 松本{M}人{M}志")
 
     def test_emoji_joiner_is_kept_only_between_emoji(self):
         sigh = "😮‍💨"

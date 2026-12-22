@@ -281,6 +281,17 @@ class SynthesisTests(unittest.TestCase):
         del adapter.token_split_threshold, adapter.text_tokenizer_repo
         self.assertEqual(self.active(adapter), -13.0)
 
+    def test_bars_in_the_line_reach_the_model_as_split_marks(self):
+        # 語彙分割を「使わない」にしたセリフでも、手で書いた区切りは効く
+        for line, extra in (("父は松本|人｜志だ", {}), ("父は松本|人|志だ", {"irodori_token_split": "off"})):
+            adapter = self.adapter("-13", SMALL_TOKENIZER)
+            query = {**self.engine._query(line), **extra}
+            self.assertEqual(query["irodori_text"], line)
+            adapter.synthesize(query, 0)
+            self.assertEqual(adapter.seen[-1][0], f"父は松本{SPLIT_MARK}人{SPLIT_MARK}志だ")
+        with self.assertRaises(ValueError):
+            self.adapter("-13", SMALL_TOKENIZER).synthesize(self.engine._query("|"), 0)
+
     def test_kana_is_not_rewritten(self):
         query = self.engine._query("浦和レッズです")
         self.assertEqual((query["kana"], query["irodori_text"]), ("浦和レッズです", "浦和レッズです"))
@@ -321,6 +332,10 @@ class TokenizeApiTests(unittest.TestCase):
         self.assertTrue(first["original"][0]["low"])
         self.assertEqual([t["text"] for t in first["tokens"]], ["浦和", "レッ", "ズ"])
         self.assertEqual([t.get("text", "|") for t in second["tokens"]][:2], ["浦和", "|"])
+        # 合成と同じ前処理をかけた文も、| の見た目で返す（見えない文字のままにしない）
+        status, view = post("/irodori/tokenize", {"texts": ["浦和｜レッズ"], "apply_reading": True})
+        self.assertEqual((status, view["preparedTexts"]), (200, ["浦和|レッズ"]))
+        self.assertEqual([t.get("text", "|") for t in view["results"][0]["tokens"]][:2], ["浦和", "|"])
 
 
 class DescribeTokensTests(unittest.TestCase):

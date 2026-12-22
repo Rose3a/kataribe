@@ -214,7 +214,18 @@ export function extractExportText(
   if (enableRubyNotation) {
     text = skipRubyReadingPart(text);
   }
-  return text;
+  return skipSplitBar(text);
+}
+
+/**
+ * セリフに手で書いた語彙分割の区切り（松本|人|志）を消す。
+ * ルビ（{漢字|かんじ}、|漢字《かんじ》）とタグ（[...]、<...>）の縦棒は残す。
+ */
+export function skipSplitBar(text: string): string {
+  return text.replace(
+    /(\{[^{}]*\}|｛[^｛｝]*｝|\[[^[\]]*\]|<[^<>]*>|[|｜][^|｜《》\n]{1,30}《[^《》\n]{1,40}》)|(?<![{｛])[|｜]+(?![}｝])/g,
+    (_, kept?: string) => kept ?? "",
+  );
 }
 
 /**
@@ -398,7 +409,7 @@ export function buildAudioFileNameFromRawData(
     pattern = DEFAULT_AUDIO_FILE_NAME_TEMPLATE;
   }
 
-  let text = sanitizeFileName(vars.text);
+  let text = sanitizeFileName(skipSplitBar(vars.text));
   if (text.length > 10) {
     text = text.substring(0, 9) + "…";
   }
