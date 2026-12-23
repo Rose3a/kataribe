@@ -21,7 +21,9 @@ pub fn frontend_config(box_dir: &Path, tokenizer_json: PathBuf) -> FrontendConfi
 pub fn run(model_dir: &Path, texts: &Path, out: Option<&Path>, tokenizer_json: PathBuf) -> Result<()> {
     let box_dir = crate::kataribe_home();
     let front = Frontend::load(&frontend_config(&box_dir, tokenizer_json))?;
-    let splits = kataribe_frontend::v5::load_splits(&box_dir.join(r"irodori-tts\wrapper\data\v5_token_splits.tsv"))?;
+    let dictionary = crate::server::v5_split_dict::copy_path(&crate::server::cache_dir(&box_dir));
+    let splits = kataribe_frontend::v5::load_splits(&dictionary)?;
+    eprintln!("{} words in {}", splits.len(), dictionary.display());
     let tok = kataribe_frontend::v5::V5Tokenizer::load(model_dir, &splits)?;
     let reading = ReadingOptions { english: "off".into(), ..Default::default() };
     let mut w: Box<dyn Write> = match out {

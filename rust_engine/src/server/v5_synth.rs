@@ -59,19 +59,18 @@ fn optional_min_t(query: &Value, key: &str) -> Result<Option<f64>> {
 }
 
 impl App {
-    /// The v5 tokenizer of the selected model (its tokenizer.json + the v5 split dictionary), loaded once per model.
+    /// The v5 tokenizer of the selected model (its tokenizer.json + the v5 split dictionary), made once per model and
+    /// dictionary. A line takes it once, so a dictionary that arrives meanwhile does not change a line half-way.
     fn v5_tokenizer(&self, model: &models::ModelEntry) -> Result<Arc<V5Tokenizer>> {
-        let dict = self.cfg.box_dir.join(r"irodori-tts\wrapper\data\v5_token_splits.tsv");
-        let stamp = std::fs::metadata(&dict).and_then(|m| m.modified()).ok();
+        let splits = self.v5_dict.current(|m| self.log(m));
         let mut slot = self.v5_tok.lock().unwrap();
-        if let Some((dir, when, tok)) = slot.as_ref() {
-            if *dir == model.dir && *when == stamp {
+        if let Some((dir, made_with, tok)) = slot.as_ref() {
+            if *dir == model.dir && Arc::ptr_eq(made_with, &splits) {
                 return Ok(tok.clone());
             }
         }
-        let splits = kataribe_frontend::v5::load_splits(&dict)?;
         let tok = Arc::new(V5Tokenizer::load(&model.dir, &splits)?);
-        *slot = Some((model.dir.clone(), stamp, tok.clone()));
+        *slot = Some((model.dir.clone(), splits, tok.clone()));
         Ok(tok)
     }
 

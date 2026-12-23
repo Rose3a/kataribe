@@ -2,7 +2,7 @@
 //! model. Inline tags ([description] / <scope>...</scope>) stay as written (text_cleanup and the reading
 //! dictionary leave them alone, irodori_tts_v5.text_normalization protects them), the transcript is tokenized
 //! with the model's own tokenizer.json (which holds its control tokens), and only the words of the v5 split
-//! dictionary (data/v5_token_splits.tsv, token_split._encode_listed) are cut into pieces.
+//! dictionary (v5_token_splits.tsv, token_split._encode_listed) are cut into pieces.
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -82,13 +82,22 @@ pub fn normalize_text(text: &str, preserve_tags: bool) -> String {
     text
 }
 
-/// token_split.load_v5_splits: word -> pieces (lines "word<TAB>piece|piece|...", # comments).
-pub fn load_splits(path: &Path) -> anyhow::Result<Vec<(String, Vec<String>)>> {
-    let mut out = Vec::new();
+/// The v5 split dictionary: word -> pieces.
+pub type Splits = Vec<(String, Vec<String>)>;
+
+/// token_split.load_v5_splits: the dictionary in a file; empty when there is no file.
+pub fn load_splits(path: &Path) -> anyhow::Result<Splits> {
     if !path.exists() {
-        return Ok(out);
+        return Ok(Splits::new());
     }
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    parse_splits(&text, &path.display().to_string())
+}
+
+/// token_split.parse_v5_splits: lines "word<TAB>piece|piece|...", # comments. A line whose pieces do not make up
+/// the word and a dictionary without a word are errors.
+pub fn parse_splits(text: &str, name: &str) -> anyhow::Result<Splits> {
+    let mut out = Splits::new();
     for (number, line) in text.lines().enumerate() {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
@@ -98,10 +107,12 @@ pub fn load_splits(path: &Path) -> anyhow::Result<Vec<(String, Vec<String>)>> {
         let pieces: Vec<String> = cols.get(1).map(|c| c.trim().split('|').filter(|p| !p.is_empty()).map(str::to_string).collect())
             .unwrap_or_default();
         if pieces.len() < 2 || pieces.concat() != word {
-            anyhow::bail!("{} の {} 行目: 片をつなげると「{word}」になる 2 つ以上の片を | で区切って書いてください",
-                          path.display(), number + 1);
+            anyhow::bail!("{name} の {} 行目: 片をつなげると「{word}」になる 2 つ以上の片を | で区切って書いてください", number + 1);
         }
         out.push((word, pieces));
+    }
+    if out.is_empty() {
+        anyhow::bail!("{name} に語が 1 つもありません");
     }
     Ok(out)
 }
@@ -119,7 +130,7 @@ pub struct V5Tokenizer {
 }
 
 impl V5Tokenizer {
-    pub fn load(dir: &Path, splits: &[(String, Vec<String>)]) -> anyhow::Result<Self> {
+    pub fn load(dir: &Path, splits: &Splits) -> anyhow::Result<Self> {
         let path = dir.join("tokenizer.json");
         let mut tok = Tokenizer::from_file(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
         tok.with_padding(None);
@@ -307,5 +318,59 @@ impl V5Tokenizer {
             return Ok(None);
         }
         self.encode(&format!("{kind}: {caption}"), listed).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const DICTIONARY: &str = "# 語\t分け方\n源泉徴収票\t源泉|徴収|票\n\u{2581}HashMap\t\u{2581}Hash|Map\n";
+
+    /// A tokenizer set up like the real one (Unigram behind a Metaspace that adds nothing), with a few words.
+    fn tokenizer(splits: &Splits) -> V5Tokenizer {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("kataribe-v5-tok-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vocab: Vec<(&str, f64)> = ["<unk>", "<s>", "源泉徴収票", "源泉", "徴収", "票", "が届く", "[", "]", "This", "\u{2581}is",
+                                       "\u{2581}HashMap", "HashMap", "\u{2581}Hash", "Map", "\u{2581}here", "."]
+            .iter().map(|&w| (w, -1.0 - w.chars().count() as f64 / 100.0)).collect();
+        let json = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [], "normalizer": null,
+            "pre_tokenizer": {"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "never", "split": false},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "Unigram", "unk_id": 0, "vocab": vocab, "byte_fallback": false},
+        });
+        std::fs::write(dir.join("tokenizer.json"), json.to_string()).unwrap();
+        std::fs::write(dir.join("tokenizer_meta.json"), r#"{"bos_token_id": 1, "add_bos": true}"#).unwrap();
+        let tok = V5Tokenizer::load(&dir, splits).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        tok
+    }
+
+    fn tokens(tok: &V5Tokenizer, text: &str, listed: bool) -> Vec<String> {
+        tok.encode(text, listed).unwrap().iter().skip(1).map(|&i| tok.id_to_token(i as u32).unwrap()).collect()
+    }
+
+    #[test]
+    fn dictionary_words_are_cut_only_when_asked_and_never_inside_a_tag() {
+        let tok = tokenizer(&parse_splits(DICTIONARY, "test").unwrap());
+        assert_eq!(tokens(&tok, "源泉徴収票が届く", true), ["源泉", "徴収", "票", "が届く"]);
+        assert_eq!(tokens(&tok, "源泉徴収票が届く", false), ["源泉徴収票", "が届く"]);
+        assert_eq!(tokens(&tok, "[源泉徴収票]源泉徴収票", true), ["[", "源泉徴収票", "]", "源泉", "徴収", "票"]);
+        assert_eq!(tokens(&tokenizer(&Splits::new()), "源泉徴収票が届く", true), ["源泉徴収票", "が届く"]);
+    }
+
+    #[test]
+    fn a_dictionary_with_a_bad_line_or_no_word_is_refused() {
+        assert_eq!(parse_splits(DICTIONARY, "test").unwrap().len(), 2);
+        assert_eq!(parse_splits(&DICTIONARY.replace('\n', "\r\n"), "test").unwrap(), parse_splits(DICTIONARY, "test").unwrap());
+        for (bad, why) in [("源泉徴収票\t源泉|票\n", "1 行目"), ("源泉徴収票\t源泉徴収票\n", "1 行目"), ("# 語\n源泉徴収票\n", "2 行目"),
+                           ("<html>404</html>\n", "1 行目"), ("", "語が 1 つもありません"), ("# だけ\n\n", "語が 1 つもありません")] {
+            let error = parse_splits(bad, "test").unwrap_err().to_string();
+            assert!(error.contains(why), "{bad:?}: {error}");
+        }
+        assert_eq!(load_splits(Path::new("no-such-dictionary.tsv")).unwrap(), Splits::new());
     }
 }

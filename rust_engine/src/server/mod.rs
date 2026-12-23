@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod context;
 pub mod models;
 pub mod storage;
+pub mod v5_split_dict;
 mod v5_synth;
 mod voices;
 pub use v5_synth::v5_line_tokens;
@@ -79,8 +80,10 @@ pub struct App {
     codec: RwLock<PathBuf>,
     /// recent results of this engine that a voice can be saved from (voice_design.TakeStore), newest last
     takes: Mutex<Vec<(String, voices::Take)>>,
-    /// the v5 model's tokenizer: (model folder, split dictionary mtime, tokenizer)
-    v5_tok: Mutex<Option<(PathBuf, Option<std::time::SystemTime>, Arc<kataribe_frontend::v5::V5Tokenizer>)>>,
+    /// the words v5 lines are cut at, kept up to date from their own repository
+    v5_dict: Arc<v5_split_dict::Dictionary>,
+    /// the v5 model's tokenizer: (model folder, the split dictionary it was made with, tokenizer)
+    v5_tok: Mutex<Option<(PathBuf, Arc<kataribe_frontend::v5::Splits>, Arc<kataribe_frontend::v5::V5Tokenizer>)>>,
     /// the inspect dialog's speed view: (last id, the newest lines first), as editor_engine keeps them
     timings: Mutex<(u64, std::collections::VecDeque<Value>)>,
     /// the lip-sync timeline (POST /irodori/timeline): Haas on the CPU, loaded on first use
@@ -401,6 +404,11 @@ fn to_pcm16(piece: &[f32]) -> Vec<u8> {
     }
 }
 
+/// Downloads and generated files, shared with the Python engine. KATARIBE_CACHE_DIR: tests use their own folder.
+pub fn cache_dir(box_dir: &std::path::Path) -> PathBuf {
+    std::env::var_os("KATARIBE_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| box_dir.join(".cache"))
+}
+
 /// Resolve the codec decoder plan/ONNX path for `variant`, building the TRT plan from ONNX once if needed.
 fn resolve_codec_path(plans: &std::path::Path, fallback: &std::path::Path, variant: &str) -> Result<PathBuf> {
     if crate::backend::current().is_ort() {
@@ -453,7 +461,8 @@ impl App {
         }
         // the backend is the one chosen at start (KATARIBE_BACKEND / --backend)
         settings["backend"] = json!(editor_backend());
-        let cache_dir = std::env::var_os("KATARIBE_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| cfg.box_dir.join(".cache"));
+        let cache_dir = cache_dir(&cfg.box_dir);
+        let v5_dict = Arc::new(v5_split_dict::Dictionary::new(&cache_dir));
         let roots = storage::StorageRoots {
             box_dir: cfg.box_dir.clone(),
             models_dir: std::env::var_os("IRODORI_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|| cfg.box_dir.join("models")),
@@ -509,6 +518,7 @@ impl App {
             storage: storage::Storage::default(),
             codec: RwLock::new(codec),
             takes: Mutex::new(Vec::new()),
+            v5_dict,
             v5_tok: Mutex::new(None),
             timings: Mutex::new((0, std::collections::VecDeque::new())),
             asr,
@@ -518,6 +528,20 @@ impl App {
     /// Load the selected model's plans (v4 or v5).
     fn preload(&self) -> Result<()> {
         if self.current_model().is_v5() { self.with_v5(|_| Ok(())) } else { self.with_pipeline(|_| Ok(())) }
+    }
+
+    /// Whether the selected model's lines are cut at the words of the v5 split dictionary (token_split_state's `listed`).
+    fn v5_splitting(&self) -> bool {
+        let on = self.settings.lock().unwrap().get("token_split_threshold").and_then(|v| v.as_str()) != Some("none");
+        on && self.current_model().is_v5()
+    }
+
+    /// The selected model is about to be loaded: see in the background whether a newer split dictionary is published.
+    fn look_for_v5_dictionary(self: &Arc<Self>) {
+        if self.v5_splitting() {
+            let app = self.clone();
+            self.v5_dict.look(move |m| app.log(m));
+        }
     }
 
     /// Speakers with several model variants use the one of the selected model's generation (name.v5.speaker...).
@@ -1689,6 +1713,7 @@ impl App {
         let model = self.current_model();
         let source = settings.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let info = model.info(&source, settings.get("default_steps").cloned().unwrap_or(json!(16)));
+        let listed = self.v5_splitting();
         json!({
             "settings": settings, "loaded": loaded,
             "models": self.local_models(), "modelFolder": self.roots.models_dir.to_string_lossy(),
@@ -1697,7 +1722,9 @@ impl App {
             "engineModels": self.registry.read().unwrap().entries.iter().map(|m| m.summary()).collect::<Vec<_>>(),
             "asr": self.asr.status(),
             "modelInfo": info,
-            "tokenSplit": {"threshold": threshold, "applies": threshold != "none", "modelTokenizer": model.tokenizer_repo,
+            // v5 has no score threshold: only the words of its split dictionary are cut
+            "tokenSplit": {"threshold": threshold, "applies": threshold != "none" && !model.is_v5(), "modelTokenizer": model.tokenizer_repo,
+                           "listed": listed, "listedWords": if listed { self.v5_dict.words() } else { 0 },
                            "bunsetsu": settings.get("token_split_bunsetsu").cloned().unwrap_or(json!(false)),
                            "bunsetsuAvailable": self.front.bunsetsu_available()},
             "availableBackends": {"trt": editor_backend() == "trt", "cpu": editor_backend() == "cpu", "cuda": false,
@@ -1833,10 +1860,12 @@ impl App {
     }
 
     /// POST /irodori/settings: check everything first, then apply (a bad value changes nothing).
-    fn configure(&self, value: &Value) -> Result<()> {
+    fn configure(self: &Arc<Self>, value: &Value) -> Result<()> {
         let obj = value.as_object().ok_or_else(|| anyhow!("設定はオブジェクトで指定してください"))?;
         let mut next = self.settings.lock().unwrap().clone();
         let before_low = next.get("low_vram").and_then(|v| v.as_bool()).unwrap_or(false);
+        let splitting = |s: &Value| s.get("token_split_threshold").and_then(|v| v.as_str()) != Some("none");
+        let was_splitting = splitting(&next);
         let before_codec = crate::normalize_codec_decoder(
             next.get("codec_decoder").and_then(|v| v.as_str()),
         ).unwrap_or(crate::DEFAULT_CODEC_DECODER).to_string();
@@ -1896,6 +1925,7 @@ impl App {
             None
         };
         let changed_model = chosen.as_ref().map(|i| *i != *self.current.read().unwrap()).unwrap_or(false);
+        let split_turned_on = splitting(&next) && !was_splitting;
         // a running synthesis holds the engine: wait for it, then drop the plans of the old model / decode windows
         let mut st = self.engine.lock().unwrap_or_else(|e| {
             self.engine.clear_poison();
@@ -1927,9 +1957,18 @@ impl App {
             drop(st);
             self.sync_catalog_generation();
             self.log(format!("model: {}", self.current_model().label));
-        } else if low != before_low {
-            st.pipeline = None; // reload with the new decode windows
-            st.v5 = None;
+        } else {
+            if low != before_low {
+                st.pipeline = None; // reload with the new decode windows
+                st.v5 = None;
+            }
+            drop(st);
+        }
+        if changed_model || changed_codec || low != before_low || split_turned_on {
+            self.look_for_v5_dictionary();
+        }
+        if split_turned_on {
+            self.v5_dict.current(|m| self.log(m)); // the reply tells how many words are in use
         }
         Ok(())
     }
@@ -2297,6 +2336,7 @@ pub fn run(cfg: ServerConfig) -> Result<()> {
             }
         });
     }
+    app.look_for_v5_dictionary(); // while the plans load
     vram_base(); // before the plans load: the speed view counts the engine's VRAM from here
     if crate::debug_on() {
         println!("[irodori] debug mode: per-line timings, access log and VRAM are shown (KATARIBE_DEBUG / IRODORI_DEBUG)");
