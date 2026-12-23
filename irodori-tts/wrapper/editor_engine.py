@@ -1084,8 +1084,14 @@ class EditorAdapter:
                 changed_model = value["model"] != self.settings["model"]
             if changed_backend:
                 self._close_locked()
+            splitting_was_off = self.token_split_threshold == "none"
             with self.state_lock:
                 self.settings = value
+            if splitting_was_off and self.delegate is not None:
+                # 語彙分割を使わない設定で読み込んだモデルは、v5 の分け方辞書を確かめていない。オンにしたらここで確かめる
+                dictionary_lookup = self._start_dictionary_lookup()
+                if dictionary_lookup is not None:
+                    dictionary_lookup.finish()
             self._apply_asr_settings(value)
             self._apply_keep_vram(value)
             if changed_model:
@@ -1138,6 +1144,7 @@ class EditorAdapter:
             self.model_info(model_source, refresh=True)
         except Exception as exc:  # noqa: BLE001
             self._runtime_log(f"model metadata refresh skipped: {exc}")
+        dictionary_lookup = self._start_dictionary_lookup()
         plan = self._plan_path()
         if self.settings['backend'] == 'trt':
             from trt_v5 import is_v5_checkpoint
@@ -1162,8 +1169,24 @@ class EditorAdapter:
                     plan = ensure_plan(local_model, self._set_progress, self._runtime_log)
             self._active_plan = Path(plan)
             self._prepare_trt_codec()
-        return VoicevoxAdapter(self.settings["backend"], 50125, resolve_embed_dirs(),
-                               plan, self._progress_event)
+        delegate = VoicevoxAdapter(self.settings["backend"], 50125, resolve_embed_dirs(),
+                                   plan, self._progress_event)
+        if dictionary_lookup is not None:
+            dictionary_lookup.finish()  # 新しい辞書が届いていれば、この読み込みから使う
+        return delegate
+
+    def _start_dictionary_lookup(self):
+        """v5 の分け方辞書を使うモデルなら、新しい辞書があるかを裏で確かめ始める（v5_split_dict.Lookup）。使わないなら None。"""
+        try:
+            info = self.model_info()
+            if (v5_list_applies(info.get("textTokenizerRepo"), info.get("generation"))
+                    and self.token_split_threshold != "none"):
+                import v5_split_dict
+                # 裏からも書くので、進捗を動かす _runtime_log は渡さない
+                return v5_split_dict.Lookup(console_ui.stage)
+        except Exception as exc:  # noqa: BLE001 - 付随処理なので、失敗しても読み込みは続ける
+            self._runtime_log(f"v5 split dictionary check skipped: {exc}")
+        return None
 
     def _prepare_trt_codec(self):
         """Build/reuse the FP16 TensorRT codec; TrtBackend reads it from the env.

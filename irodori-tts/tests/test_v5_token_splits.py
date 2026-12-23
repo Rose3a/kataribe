@@ -1,7 +1,8 @@
-"""v5 の分け方辞書（data/v5_token_splits.tsv）の契約テスト。
+"""v5 の分け方辞書を当てるエンコード（token_split.py）の契約テスト。
 
 v5 には出現度の境目を当てず、辞書の語のトークンだけを片に割る（前後の区切りは変えない）。
 modernbert-ja の tokenizer.json がキャッシュにあれば実物で確かめる。モデルは読まない。
+辞書はアプリに同梱していないので、下の小さな辞書で確かめる。この PC に取ってきた辞書があれば、その全語も確かめる。
 """
 import os
 from pathlib import Path
@@ -18,16 +19,23 @@ from token_split import (SPLIT_MARK, active_threshold, describe_tokens, find_tok
                          load_v5_splits, split_token_groups, split_token_ids, v5_list_applies, v5_splits)
 
 REPO = token_split.DEFAULT_TOKENIZER_REPO
+DICTIONARY = """\
+対応致します\t対応|致します
+キン肉マン\tキン|肉|マン
+松本人志\t松本|人|志
+飲み放題付\t飲み放題|付
+"""
+
+
+def setUpModule():
+    unittest.addModuleCleanup(setattr, token_split, "_V5_SPLITS", token_split._V5_SPLITS)
+    token_split.use_v5_splits(token_split.parse_v5_splits(DICTIONARY, "テスト用の辞書"))
 
 
 class DictionaryFileTests(unittest.TestCase):
-    def test_bundled_dictionary_is_valid(self):
+    @unittest.skipUnless(token_split.V5_SPLITS_PATH.is_file(), "この PC に取ってきた辞書が無い")
+    def test_downloaded_dictionary_leaves_out_words_that_get_worse(self):
         splits = load_v5_splits()
-        self.assertGreater(len(splits), 0)
-        for word, pieces in splits.items():
-            self.assertEqual("".join(pieces), word)
-            self.assertGreaterEqual(len(pieces), 2)
-        self.assertEqual(splits["対応致します"], ("対応", "致します"))
         # v4 の FORCE_SPLITS は v5 には当てない（楽天市場は v5 では分けないほうが言える）
         self.assertNotIn("楽天市場", splits)
         # 分けると読みが変わる語は入れない（ホクトノケン → ホクトノコブシ、アヤノゴウ → アヤノツヨシ、ハシモト → ハシシタ）
@@ -39,6 +47,9 @@ class DictionaryFileTests(unittest.TestCase):
             path = Path(tmp) / "splits.tsv"
             path.write_text("# メモ\n\nキン肉マン\tキン|肉|マン\t確かめた日\n", encoding="utf-8")
             self.assertEqual(load_v5_splits(path), {"キン肉マン": ("キン", "肉", "マン")})
+            path.write_text("# メモだけ\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "語が 1 つもありません"):
+                load_v5_splits(path)
             for bad in ("キン肉マン\tキン|肉\n", "キン肉マン\tキン肉マン\n", "キン肉マン\n"):
                 path.write_text(bad, encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "1 行目"):
@@ -88,11 +99,32 @@ class RealTokenizerTests(unittest.TestCase):
         with active_threshold(-13.0, listed=True):
             self.assertIn(self.tok.token_to_id("楽天"), split_token_ids(self.hf, "楽天市場"))
 
+    def use(self, splits):
+        """このテストのあいだだけ、辞書を替える。"""
+        self.addCleanup(token_split.use_v5_splits, v5_splits())
+        token_split.use_v5_splits(splits)
+
     def test_every_dictionary_word_splits_into_its_pieces(self):
-        for word, pieces in v5_splits().items():
-            ids = self.ids(word, listed=True)
-            self.assertEqual("".join(self.tokens(ids)), word, word)
-            self.assertEqual(self.tokens(ids), list(pieces), word)
+        downloaded = load_v5_splits()  # この PC に取ってきた辞書。無ければ空
+        for splits in (v5_splits(), downloaded):
+            self.use(splits)
+            for word, pieces in splits.items():
+                self.assertEqual(self.tokens(self.ids(word, listed=True)), list(pieces), word)
+
+    def test_new_dictionary_takes_effect_on_a_loaded_tokenizer(self):
+        text = "源泉徴収票が届く"
+        self.assertEqual(self.ids(text, listed=True), self.ids(text))
+        self.assertFalse(token_split._mentions_v5_split(text))
+        self.use({**v5_splits(), "源泉徴収票": ("源泉", "徴収", "票")})
+        self.assertEqual(self.tokens(self.ids(text, listed=True))[:3], ["源泉", "徴収", "票"])
+        self.assertTrue(token_split._mentions_v5_split(text))
+
+    def test_row_with_a_leading_space_mark_is_found_in_the_text(self):
+        # 語の頭の ▁ は、文の中では空白。▁ の付いた行しか無い語も、見落とさずに割る
+        text = "This is HashMap here."
+        self.use({"\u2581HashMap": ("\u2581Hash", "Map")})
+        self.assertTrue(token_split._mentions_v5_split(text))
+        self.assertEqual(self.tokens(self.ids(text, listed=True))[2:4], ["\u2581Hash", "Map"])
 
     def test_tags_and_split_mark(self):
         text = "[laughing] 対応致します<whisper>キン肉マン</whisper>"

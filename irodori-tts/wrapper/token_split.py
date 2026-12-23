@@ -12,7 +12,7 @@
 日本語の語句の約2割（よく出る側）はそのまま残る。スコアの尺度は modernbert-ja のものなので、
 このトークナイザを使うモデル（v4 Small 系）に当てる。v5 Small 系は同じトークナイザだが、分けなくても
 言える語が多いので境目は当てない（IRODORI_V5_TOKEN_SPLIT=1 で当てる）。v5 では、1 トークンのままでは
-言えないと確かめた語だけを v5 の分け方辞書（data/v5_token_splits.tsv）に書き、その語だけを割る。
+言えないと確かめた語だけを v5 の分け方辞書に書き、その語だけを割る（辞書は v5_split_dict.py が取ってくる）。
 
 検証（work/len_split/）: ふつうの文ではトークン +8%・音声の長さ +3%、文の読み誤りは増えない。
 読めない語を含む文の OK率は 0.41 → 0.75。生成時間はほとんど変わらない（長さ予測がトークン数を
@@ -287,47 +287,73 @@ def _encode_low(low, text: str) -> list[tuple[int, int, int]]:
 # ---------------------------------------------------------------- v5 の分け方辞書
 # v5 には出現度の境目を当てない（v4 で言えなかった語の多くを分けずに言える。-13 で分ける語を 1 万文で
 # 確かめると、分けないと言えなかったのは約 0.5%。2026-12-12、work/v5_broad・v5_review）。
-# 1 トークンのままでは言えず、分けると言えると確かめた語だけを data/v5_token_splits.tsv に割り方と一緒に
-# 書き、その語のトークンだけを片に割る（前後の区切りは変えない）。辞書は確かめながら少しずつ足す。
-V5_SPLITS_PATH = Path(__file__).resolve().parent / "data" / "v5_token_splits.tsv"
+# 1 トークンのままでは言えず、分けると言えると確かめた語だけを辞書に割り方と一緒に書き、その語のトークンだけを
+# 片に割る（前後の区切りは変えない）。辞書は専用のリポジトリ（irodori-v5-split-dict）で、確かめながら少しずつ足す。
+# アプリには同梱しない。モデルを読み込むたびに、v5_split_dict.py が新しい版を .cache に取ってくる。
+V5_SPLITS_PATH = (Path(__file__).resolve().parents[2] / ".cache" / "irodori-v5-split-dict"
+                  / "v5_token_splits.tsv")
 _V5_SPLITS: dict[str, tuple[str, ...]] | None = None
-_V5_PATTERN: re.Pattern | None = None
-# id(元のトークナイザ) -> (元のトークナイザ, 区切りを付けない写し, {語のトークンの id: ((片の id, 文字数), ...)})
-_LISTED_CACHE: dict[int, tuple[object, object, dict[int, tuple[tuple[int, int], ...]]]] = {}
+# 下の 2 つは辞書から作るので、作った元の辞書も一緒に覚えておき、辞書が替わったら作り直す。
+_V5_PATTERN: tuple[dict, re.Pattern] | None = None  # (辞書, 分ける語のどれかに当たる正規表現)
+# id(元のトークナイザ) -> (元のトークナイザ, 辞書, 区切りを付けない写し, {語のトークンの id: ((片の id, 文字数), ...)})
+_LISTED_CACHE: dict[int, tuple[object, dict, object, dict[int, tuple[tuple[int, int], ...]]]] = {}
 
 
 def load_v5_splits(path: Path = V5_SPLITS_PATH) -> dict[str, tuple[str, ...]]:
-    """v5 の分け方辞書（語 → 片）。# の行と空行は飛ばす。片をつなげて語にならない行は誤り。"""
+    """v5 の分け方辞書のファイルを読む。無ければ空。"""
+    return parse_v5_splits(path.read_text(encoding="utf-8"), path.name) if path.exists() else {}
+
+
+def parse_v5_splits(text: str, name: str) -> dict[str, tuple[str, ...]]:
+    """v5 の分け方辞書（語 → 片）。# の行と空行は飛ばす。片をつなげて語にならない行と、語が 1 つも無い辞書は誤り。"""
     splits: dict[str, tuple[str, ...]] = {}
-    if not path.exists():
-        return splits
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip() or line.startswith("#"):
             continue
         columns = line.split("\t")
         word, pieces = columns[0].strip(), tuple(p for p in columns[1].strip().split("|") if p) if len(columns) > 1 else ()
         if len(pieces) < 2 or "".join(pieces) != word:
-            raise ValueError(f"{path.name} の {number} 行目: 片をつなげると「{word}」になる 2 つ以上の片を | で区切って書いてください")
+            raise ValueError(f"{name} の {number} 行目: 片をつなげると「{word}」になる 2 つ以上の片を | で区切って書いてください")
         splits[word] = pieces
+    if not splits:
+        raise ValueError(f"{name} に語が 1 つもありません")
     return splits
 
 
 def v5_splits() -> dict[str, tuple[str, ...]]:
+    """いま使う辞書。モデルを読み込むときに v5_split_dict.py が決める。それより前なら手元の辞書。"""
+    return reload_v5_splits() if _V5_SPLITS is None else _V5_SPLITS
+
+
+def reload_v5_splits() -> dict[str, tuple[str, ...]]:
+    """手元（.cache）の辞書を読み直して使う。無いか読めなければ空。"""
+    splits: dict[str, tuple[str, ...]] = {}
+    try:
+        splits = load_v5_splits(V5_SPLITS_PATH)
+    except (OSError, ValueError) as exc:
+        print(f"手元の v5 の分け方辞書を読めません: {exc}", file=sys.stderr)
+    use_v5_splits(splits)
+    return splits
+
+
+def use_v5_splits(splits: dict[str, tuple[str, ...]]) -> None:
+    """使う辞書を替える。1 つのセリフの途中で分け方が変わらないよう、合成していないときに呼ぶ。"""
     global _V5_SPLITS
-    if _V5_SPLITS is None:
-        _V5_SPLITS = load_v5_splits()
-    return _V5_SPLITS
+    _V5_SPLITS = splits
 
 
 def _mentions_v5_split(text: str) -> bool:
     """文に辞書の語が出てくるか（出てこなければ元の処理のままエンコードする）。"""
     global _V5_PATTERN
-    splits = v5_splits()
+    splits, made = v5_splits(), _V5_PATTERN
     if not splits:
         return False
-    if _V5_PATTERN is None:
-        _V5_PATTERN = re.compile("|".join(re.escape(w) for w in sorted(splits, key=len, reverse=True)))
-    return bool(_V5_PATTERN.search(text))
+    if made is None or made[0] is not splits:
+        # 語の頭の ▁ は、前に空白がある形のトークン（英語の文の途中の「▁HashMap」など）を指す。文の中では空白
+        words = {w.removeprefix("\u2581") for w in splits}
+        pattern = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
+        made = _V5_PATTERN = (splits, re.compile(pattern))
+    return bool(made[1].search(text))
 
 
 def v5_list_applies(model_tokenizer_repo: str | None, model_generation: str | None) -> bool:
@@ -338,18 +364,18 @@ def v5_list_applies(model_tokenizer_repo: str | None, model_generation: str | No
 
 def _listed_for(tokenizer):
     """(区切りを付けない写し, {語のトークンの id: 片}) 。Unigram でなく語彙に辞書の語が無ければ片は空。"""
-    key = id(tokenizer)
+    key, splits = id(tokenizer), v5_splits()
     with _LOW_LOCK:
         entry = _LISTED_CACHE.get(key)
-        if entry is not None and entry[0] is tokenizer:
-            return entry[1], entry[2]
+        if entry is not None and entry[0] is tokenizer and entry[1] is splits:
+            return entry[2], entry[3]
         from tokenizers import Tokenizer
         plain = Tokenizer.from_str(tokenizer.to_str())
         # 読み込んだモデルのトークナイザは固定長にパディングすることがあるので、写しは本文だけにする
         plain.no_padding()
         plain.no_truncation()
         pieces: dict[int, tuple[tuple[int, int], ...]] = {}
-        for word, parts in v5_splits().items():
+        for word, parts in splits.items():
             word_id = plain.token_to_id(word)
             if word_id is None:
                 continue
@@ -363,14 +389,14 @@ def _listed_for(tokenizer):
                 out.extend((i, b - a) for i, (a, b) in zip(encoding.ids, encoding.offsets) if a != b)
             if sum(n for _, n in out) == len(word):
                 pieces[word_id] = tuple(out)
-        _LISTED_CACHE[key] = (tokenizer, plain, pieces)
+        _LISTED_CACHE[key] = (tokenizer, splits, plain, pieces)
         return plain, pieces
 
 
 def _active_listed(hf_tokenizer):
     """いまの指定で v5 の分け方辞書を当てるなら (写し, 片)。当てないなら None。"""
     backend = getattr(hf_tokenizer, "backend_tokenizer", None)
-    if not _LISTED.get() or backend is None or not v5_splits():
+    if not _LISTED.get() or backend is None:
         return None
     return _listed_for(backend)
 
@@ -688,7 +714,7 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
     if threshold is not None and applies:
         low = low_score_tokenizer(tokenizer, threshold)
     listed = None
-    if low is None and threshold is not None and v5_list_applies(model_tokenizer_repo, model_generation) and v5_splits():
+    if low is None and threshold is not None and v5_list_applies(model_tokenizer_repo, model_generation):
         listed = _listed_for(tokenizer)
     if bunsetsu:
         import bunsetsu as bunsetsu_module

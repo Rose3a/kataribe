@@ -339,7 +339,7 @@ IRODORI_QUERY_FIELDS: dict[str, dict] = {
     },
     "irodori_token_split": {
         "type": "string", "enum": list(TOKEN_SPLITS), "default": "on",
-        "description": "語彙分割（セリフごと）。on なら、4文字以上で出現度が境目以下のまとまりトークン（浦和レッズ など）を使わず、細かいトークンに分けて読ませる。境目は全体の設定（token_split_threshold、既定 -13。none ならどのセリフにも当たらない）。v4 Small 系（modernbert-ja のトークナイザ）のモデルにだけ当たる。v5 には境目を当てず（分けなくても言える語が多く、分けると読みが変わる語があるため。環境変数 IRODORI_V5_TOKEN_SPLIT=1 で当てる）、1 トークンのままでは言えないと確かめた語（v5 の分け方辞書 data/v5_token_splits.tsv）だけを割る",
+        "description": "語彙分割（セリフごと）。on なら、4文字以上で出現度が境目以下のまとまりトークン（浦和レッズ など）を使わず、細かいトークンに分けて読ませる。境目は全体の設定（token_split_threshold、既定 -13。none ならどのセリフにも当たらない）。v4 Small 系（modernbert-ja のトークナイザ）のモデルにだけ当たる。v5 には境目を当てず（分けなくても言える語が多く、分けると読みが変わる語があるため。環境変数 IRODORI_V5_TOKEN_SPLIT=1 で当てる）、1 トークンのままでは言えないと確かめた語（v5 の分け方辞書。モデルを読み込むたびに新しい版を確かめる）だけを割る",
     },
     "irodori_length_check": {
         "type": "string", "enum": list(LENGTH_CHECKS), "default": "on",
@@ -1767,6 +1767,9 @@ def main(argv: list[str] | None = None) -> int:
     adapter = VoicevoxAdapter(args.backend, args.port,
                               resolve_embed_dirs(args.embed_dir), args.plan,
                               progress_callback=_stderr_progress)
+    if adapter.split_listed():
+        import v5_split_dict
+        v5_split_dict.Lookup(lambda message: print(message, file=sys.stderr, flush=True)).finish()
     Handler.adapter = adapter
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     console_ui.banner(
