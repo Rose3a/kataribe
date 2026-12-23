@@ -1,7 +1,7 @@
 """v5 の分け方辞書を、辞書専用のリポジトリから取って .cache に置く。
 
-元は https://github.com/Rose3a/irodori-v5-split-dict の main（配布する版）。アプリには同梱しない
-（data/v5_token_splits.tsv は、まだそれを直接読む Rust 版エンジンのために残してある。ここでは使わない）。
+元は https://github.com/Rose3a/irodori-v5-split-dict の main（配布する版）。アプリには同梱しない。
+手元の辞書と控え（state.json）は Rust 版エンジンと共用なので、形を変えるときは両方を直す。
 
 - 辞書を使うモデル（v5 で、語彙分割がオン）を読み込むたびに、公開中の辞書が手元の版と違うかを確かめる。
   違えば受け取り、その読み込みから使う。変わっていなければ中身は送られてこない（ETag）。
