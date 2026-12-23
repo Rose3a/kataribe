@@ -160,7 +160,8 @@ impl V5Tokenizer {
         let mention = if splits.is_empty() {
             None
         } else {
-            let mut words: Vec<&str> = splits.iter().map(|(w, _)| w.as_str()).collect();
+            // a leading ▁ stands for the space before the word ("▁HashMap" in the middle of an English line)
+            let mut words: Vec<&str> = splits.iter().map(|(w, _)| w.strip_prefix('\u{2581}').unwrap_or(w)).collect();
             words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
             Some(regex::Regex::new(&words.iter().map(|w| regex::escape(w)).collect::<Vec<_>>().join("|"))?)
         };
@@ -360,6 +361,14 @@ mod tests {
         assert_eq!(tokens(&tok, "源泉徴収票が届く", false), ["源泉徴収票", "が届く"]);
         assert_eq!(tokens(&tok, "[源泉徴収票]源泉徴収票", true), ["[", "源泉徴収票", "]", "源泉", "徴収", "票"]);
         assert_eq!(tokens(&tokenizer(&Splits::new()), "源泉徴収票が届く", true), ["源泉徴収票", "が届く"]);
+    }
+
+    #[test]
+    fn a_word_listed_with_the_space_before_it_is_found_in_the_text() {
+        // the text holds a space, not the ▁ of the token
+        let tok = tokenizer(&parse_splits("\u{2581}HashMap\t\u{2581}Hash|Map\n", "test").unwrap());
+        assert_eq!(tokens(&tok, "This is HashMap here.", true), ["This", "\u{2581}is", "\u{2581}Hash", "Map", "\u{2581}here", "."]);
+        assert_eq!(tokens(&tok, "HashMap is here.", true), ["HashMap", "\u{2581}is", "\u{2581}here", "."]);
     }
 
     #[test]
