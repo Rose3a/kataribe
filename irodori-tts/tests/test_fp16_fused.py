@@ -118,7 +118,7 @@ class Fp16DecoderTests(unittest.TestCase):
         model.encoder = torch.nn.utils.weight_norm(torch.nn.Conv1d(1, 4, 3)).cuda()
         model.quantizer = torch.nn.Module()
         model.quantizer.out_proj = torch.nn.utils.weight_norm(torch.nn.Conv1d(32, 16, 1)).cuda()
-        model.decoder, model.hop_length, model.encode = decoder, 1920, mock.Mock()
+        model.decoder, model.hop_length, model.encode, model.decode = decoder, 1920, mock.Mock(), mock.Mock()
         return types.SimpleNamespace(model=model, latent_dim=32, dtype=torch.float32, device="cuda")
 
     @torch.inference_mode()
@@ -150,6 +150,43 @@ class Fp16DecoderTests(unittest.TestCase):
             self.assertFalse(codec_fp16.install(runtime))
         self.assertFalse(hasattr(runtime.codec, "decode_latent"))
         self.assertEqual({p.dtype for p in runtime.codec.model.decoder.parameters()}, {torch.bfloat16})
+
+    def _encoder_codec(self):
+        """本物と同じ部品で、チャンネル数だけ小さいエンコーダ。"""
+        from dacvae.model.dacvae import DACVAE, Encoder
+        from irodori_tts_v5.codec import DACVAECodec
+        model = self._codec().model
+        torch.manual_seed(1)
+        model.encoder = Encoder(8, [2, 8, 10, 12], 16).cuda().eval()
+        model.quantizer.in_proj = torch.nn.utils.weight_norm(torch.nn.Conv1d(16, 64, 1)).cuda()
+        model._pad = types.MethodType(DACVAE._pad, model)
+        return DACVAECodec(model=model, sample_rate=48000, latent_dim=32, device=torch.device("cuda"), dtype=torch.float32,
+                           deterministic_encode=True, deterministic_decode=True, normalize_db=None)
+
+    def test_install_makes_the_reference_encoder_fp16(self):
+        import vram_trim
+        from irodori_tts_v5.inference_runtime import RuntimeKey
+        wav = torch.randn(1, 1, 48000, generator=torch.Generator().manual_seed(2)) * 0.3
+        expected = self._encoder_codec().encode_waveform(wav, 48000)
+        for decoder in (True, False):  # TensorRT を使わない CUDA / 使う CUDA
+            codec = self._encoder_codec()
+            runtime = types.SimpleNamespace(codec=codec, key=RuntimeKey("x", "cuda", codec_precision="fp32"))
+            self.assertEqual(codec_fp16.install(runtime, decoder=decoder, encoder=True), decoder)
+            parts = (codec.model.encoder, codec.model.quantizer.in_proj)
+            self.assertEqual({p.dtype for m in parts for p in m.parameters()}, {torch.float16})
+            self.assertEqual((codec.dtype, runtime.key.codec_precision), (torch.bfloat16, "bf16"))
+            if not decoder:  # 予備のデコーダは BF16 のまま
+                self.assertEqual({p.dtype for p in codec.model.decoder.parameters()}, {torch.bfloat16})
+            vram_trim.repack(codec.model)  # 起動時に重みを置き直しても使える
+            actual = codec.encode_waveform(wav, 48000)
+            self.assertEqual(actual.dtype, torch.float16)
+            self.assertLess(((expected - actual).norm() / expected.norm()).item(), 0.01)
+
+    def test_fp16_encoder_only_for_v5(self):
+        self.assertTrue(codec_fp16.encoder_wanted("v5"))
+        self.assertFalse(codec_fp16.encoder_wanted("v4"))
+        with mock.patch.dict(os.environ, {"IRODORI_FP16": "0"}):
+            self.assertFalse(codec_fp16.encoder_wanted("v5"))
 
     def test_wanted_only_for_the_full_decoder(self):
         for value, expected in (("full", True), ("", True), ("w768-48k", False), ("fast-24k", False)):

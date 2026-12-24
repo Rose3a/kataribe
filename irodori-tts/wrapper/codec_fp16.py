@@ -6,10 +6,13 @@
 - 音の並びを (B, 1, 時間, チャンネル) にし、畳み込みは 2 次元で行う
 - Snake と、その前の畳み込みの bias、または残差の足し算を 1 つのカーネルにまとめる（中は FP32）
 
-参照音声のエンコーダは BF16 のまま（話者の声が変わらないように）。考え方は本家 #77 による。
+参照音声のエンコーダも、v5 では FP16 で流す（TensorRT でも同じ。v4 系は BF16 のまま）。BF16 では音の値も
+8 bit に丸めるので、latent が FP32 と約 22% ずれていた（FP16 は約 5%、JVNV の録音など 15 本の中央値）。
+考え方は本家 #77 による。
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import gc
 import os
@@ -121,32 +124,66 @@ def wanted() -> bool:
     return (os.environ.get("IRODORI_CODEC_DECODER", "full") or "full") == "full" and gpu_kernels.supported()
 
 
-def install(runtime) -> bool:
-    """FP32 で読んだ codec のデコーダを FP16 版にし、残り（参照音声のエンコーダ）を BF16 にする。"""
+def encoder_wanted(generation: str) -> bool:
+    """参照音声のエンコーダを FP16 で流すか（v5 だけ）。True なら codec を FP32 で読み、install() に渡す。"""
+    return generation == "v5" and gpu_kernels.supported()
+
+
+def _install_encoder(codec, encoder, in_proj) -> None:
+    """FP32 で読んだエンコーダを FP16 にして codec に戻し、encode_waveform が音を FP16 で渡すようにする。
+
+    途中の値は、最大音量の雑音でも 5,415 までで FP16 に収まる。
+    """
+    for module in (*encoder.modules(), in_proj):
+        if "weight_g" in module._parameters:  # 毎回の重みの計算を、FP32 で先に済ませる
+            nn.utils.remove_weight_norm(module)
+    codec.model.encoder, codec.model.quantizer.in_proj = encoder.half(), in_proj.half()
+    view = copy.copy(codec)  # 同じ部品を使い、型だけ違う（codec.dtype はデコーダの型のまま）
+    view.dtype = torch.float16
+    codec.encode_waveform = view.encode_waveform
+
+
+def install(runtime, *, decoder: bool = True, encoder: bool = False) -> bool:
+    """FP32 で読んだ codec のデコーダ（decoder）と参照音声のエンコーダ（encoder）を FP16 にし、残りを BF16 にする。
+
+    デコーダを FP16 版に替えられたら True。
+    """
     codec = runtime.codec
-    decoder = None
-    try:
-        decoder = Decoder(codec.model)
-        hop = int(codec.model.hop_length)
-        shape = tuple(decoder(torch.zeros(1, 2, codec.latent_dim)).shape)
-        if shape != (1, 1, 2 * hop):
-            raise ValueError(f"unexpected output {shape}")
-    except Exception as exc:  # noqa: BLE001 - 今までの BF16 で動かす
-        decoder = None
-        print(f"[torch] FP16 codec decoder unavailable, using BF16: {exc}", file=sys.stderr, flush=True)
-    if decoder is not None:
-        codec.model.quantizer.out_proj = nn.Identity()
-        codec.model.decoder = nn.Identity()  # 元の重みは手放す
-        codec.decode_latent = decoder
-    codec.model.to(torch.bfloat16)
-    for module in codec.model.modules():
+    model = codec.model
+    fast = None
+    if decoder:
+        try:
+            fast = Decoder(model)
+            hop = int(model.hop_length)
+            shape = tuple(fast(torch.zeros(1, 2, codec.latent_dim)).shape)
+            if shape != (1, 1, 2 * hop):
+                raise ValueError(f"unexpected output {shape}")
+        except Exception as exc:  # noqa: BLE001 - 今までの BF16 で動かす
+            fast = None
+            print(f"[torch] FP16 codec decoder unavailable, using BF16: {exc}", file=sys.stderr, flush=True)
+    if fast is not None:
+        model.quantizer.out_proj = nn.Identity()
+        model.decoder = nn.Identity()  # 元の重みは手放す
+        codec.decode_latent = fast
+    if encoder:
+        parts = model.encoder, model.quantizer.in_proj
+        model.encoder = model.quantizer.in_proj = nn.Identity()
+    model.to(torch.bfloat16)
+    for module in model.modules():
         if isinstance(vars(module).get("weight"), torch.Tensor):  # weight_norm の計算結果は .to() で変わらない
             module.weight = module.weight.to(torch.bfloat16)
     codec.dtype = torch.bfloat16
     # dacvae の Snake は JIT で、型ごとに最初の 1 回だけ値が少し違う。codec の読み込みが FP32 で済ませた空の
-    # エンコードを BF16 でもしておく（しないと、最初に使う参照音声だけ約 1% ずれる）
+    # エンコードを、使う型でもしておく（しないと、最初に使う参照音声だけ約 1% ずれる）
+    if encoder:  # 重みを作り直すので inference_mode の外で（中で作った重みは、あとで置き直すと使えない）
+        _install_encoder(codec, *parts)
     with torch.inference_mode():
-        codec.model.encode(torch.zeros(1, 1, 2048, device=codec.device, dtype=codec.dtype))
+        if encoder:
+            codec.encode_waveform(torch.zeros(1, 1, 2048), codec.sample_rate, normalize_db=None, ensure_max=False)
+            if fast is None:
+                model.decode(torch.zeros(1, codec.latent_dim, 2, device=codec.device, dtype=codec.dtype))
+        else:
+            model.encode(torch.zeros(1, 1, 2048, device=codec.device, dtype=codec.dtype))
     runtime.key = dataclasses.replace(runtime.key, codec_precision="bf16")
     gc.collect()  # dacvae の部品は循環参照を持ち、待つと FP32 の重み（約 300MB）が GPU に残る
-    return decoder is not None
+    return fast is not None

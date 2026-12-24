@@ -32,7 +32,7 @@ import するため、依存が入っていない環境ではコレクション�
 `--out` に残す。`--compare` は2回分の時間差と WAV の一致（`IDENTICAL` はバイト一致）を出す。
 `--plan` で DiT の plan を固定できるので、コード変更だけの効果を同じ plan で比べられる。
 `IRODORI_TRT_CODEC=0` / `IRODORI_CUDA_GRAPHS=0` を付けると、それぞれを外した状態で測れる。
-`IRODORI_FP16=0` で v5 を今までの BF16 に戻せる（TensorRT は plan の方式、TensorRT を使わない CUDA は DiT とデコーダ）。
+`IRODORI_FP16=0` で v5 を今までの BF16 に戻せる（TensorRT は plan の方式、TensorRT を使わない CUDA は DiT とデコーダ、どちらも参照音声のエンコーダ）。
 codec の TensorRT plan は構築時に FP32 の PyTorch codec と比べ、BF16 の PyTorch codec より
 FP32 から離れていたら採用しない（`.cache\trt-codec\<key>\ready.json` に SNR を記録）。
 

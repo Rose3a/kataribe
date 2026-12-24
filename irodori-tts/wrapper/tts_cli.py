@@ -651,9 +651,10 @@ class TorchBackend:
         if self.device == "cuda":
             _avoid_cudnn_attention(self.generation)
         import codec_fp16
-        # フル版デコーダは FP16 版に組み替える（重みを丸めないよう FP32 で読む。エンコーダは後で BF16 にする）
+        # フル版デコーダと、v5 の参照音声のエンコーダは FP16 にする（重みを丸めないよう FP32 で読む）
         fp16_decoder = self.device == "cuda" and codec_fp16.wanted()
-        codec_precision = "bf16" if self.device == "cuda" and not fp16_decoder else "fp32"
+        fp16_encoder = self.device == "cuda" and codec_fp16.encoder_wanted(self.generation)
+        codec_precision = "bf16" if self.device == "cuda" and not (fp16_decoder or fp16_encoder) else "fp32"
         if self.generation == "v5":
             self.runtime = InferenceRuntime.from_key(RuntimeKey(
                 checkpoint=str(checkpoint),
@@ -677,8 +678,8 @@ class TorchBackend:
                 compile_model=False,
                 compile_dynamic=False,
             ))
-        if fp16_decoder:
-            codec_fp16.install(self.runtime)
+        if fp16_decoder or fp16_encoder:
+            codec_fp16.install(self.runtime, decoder=fp16_decoder, encoder=fp16_encoder)
         decoder_variant = os.environ.get("IRODORI_CODEC_DECODER", "full")
         if decoder_variant and decoder_variant != "full":
             import codec_decoder
@@ -872,18 +873,22 @@ class TrtBackend:
         low_vram = os.environ.get("IRODORI_LOW_VRAM") == "1"
 
         if self.generation == "v5":
+            import codec_fp16
             import trt_v5
             _, InferenceRuntime, RuntimeKey, _, _ = _import_runtime("v5")
             _avoid_cudnn_attention("v5")
+            fp16_encoder = codec_fp16.encoder_wanted("v5")
             self.engine = trt_v5.V5Engine(plan_path)
             self.runtime = InferenceRuntime.from_key(RuntimeKey(
                 checkpoint=str(checkpoint),
                 model_device="cuda", model_precision="bf16",
-                codec_device="cuda", codec_precision="bf16",
+                codec_device="cuda", codec_precision="fp32" if fp16_encoder else "bf16",
                 codec_deterministic_encode=True,
                 codec_deterministic_decode=True,
                 split_rare_tokens=False,
             ))
+            if fp16_encoder:  # 音にするのは plan。PyTorch のデコーダ（予備）は BF16 のまま
+                codec_fp16.install(self.runtime, decoder=False, encoder=True)
             self.original_forward = self.runtime.model.velocity
             self.adaln = None
             if self.engine.takes_mod:
