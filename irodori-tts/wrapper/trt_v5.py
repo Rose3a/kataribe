@@ -35,6 +35,8 @@ PLAN_SCHEMA_VERSION = 1
 MAX_RELATIVE_RMSE = 0.1
 MAX_RELATIVE_RMSE_INT4 = 0.05
 PARTS = ("shift", "scale", "gate")
+# BF16 で計算する所を FP16 にした plan（v5_fp16_builder.py）→ 作れなかったときに戻る今までの方式
+FP16_BASE = {"adaln_fp16": "adaln", "fp16": "bf16", "w8a8_fp16": "w8a8", "w8a8_noadaln_fp16": "w8a8_bf16"}
 CHECK_ENV = "IRODORI_ADALN_CHECK"
 LOGGER = None
 _KV_MUTATION_EPOCH: dict[int, int] = {}
@@ -92,9 +94,18 @@ def fp8_mode() -> str:
 
 
 def plan_mode(checkpoint: Path | str, *, allow_adaln: bool = True) -> str:
-    """この v5 チェックポイントに対して使う plan 方式:
-    'adaln' / 'bf16' / 'fp8' / 'fp8_bf16' / 'int4' / 'w8a8' / 'w8a8_bf16'。
+    """この v5 チェックポイントに対して使う plan 方式。
+
+    BF16 と W8A8 は、BF16 の計算を FP16 にした方式（FP16_BASE）を使う（IRODORI_FP16=0 で今までの方式）。
     """
+    mode = _base_plan_mode(checkpoint, allow_adaln=allow_adaln)
+    if os.environ.get("IRODORI_FP16", "1") == "0":
+        return mode
+    return next((fp16 for fp16, base in FP16_BASE.items() if base == mode), mode)
+
+
+def _base_plan_mode(checkpoint: Path | str, *, allow_adaln: bool = True) -> str:
+    """'adaln' / 'bf16' / 'fp8' / 'fp8_bf16' / 'int4' / 'w8a8' / 'w8a8_bf16'。"""
     quant = checkpoint_quantization(checkpoint)
     cfg = _read_config_json(checkpoint)
     flow = str(cfg.get("flow_parameterization") or "rf_velocity").strip().lower()
@@ -120,6 +131,9 @@ def plan_mode(checkpoint: Path | str, *, allow_adaln: bool = True) -> str:
 
 
 def v5_sources(mode: str | None = None) -> dict[str, str]:
+    if mode in FP16_BASE:
+        path = BUILDER_DIR / "v5_fp16_builder.py"
+        return {**v5_sources(FP16_BASE[mode]), str(path.relative_to(BOX)): digest(path)}
     files = [
         BUILDER_DIR / "v5_builder.py",
         V5_RUNTIME_DIR / "irodori_tts_v5" / "model.py",
@@ -205,7 +219,12 @@ def _ensure_plan_mode(checkpoint: Path | str, mode: str, progress, log) -> Path:
         PYTHONUTF8="1",
         PYTHONUNBUFFERED="1",
     )
-    if mode in ("w8a8", "w8a8_bf16"):
+    base = FP16_BASE.get(mode)
+    if base is not None:
+        fp16_builder = str(BUILDER_DIR / "v5_fp16_builder.py")
+        capture_args = [fp16_builder, "capture", "--base", base]
+        export_args = [fp16_builder, "export", "--base", base, "--label", label]
+    elif mode in ("w8a8", "w8a8_bf16"):
         use_adaln = mode == "w8a8"
         capture_args = [str(int8_builder), "capture"] + (["--adaln"] if use_adaln else [])
         export_args = [str(int8_builder), "export", "--label", label] + (["--adaln"] if use_adaln else [])
@@ -222,6 +241,10 @@ def _ensure_plan_mode(checkpoint: Path | str, mode: str, progress, log) -> Path:
         "w8a8": "v5 adaLN 事前計算の W8A8 INT8 ONNX 変換",
         "w8a8_bf16": "v5 W8A8 INT8 ONNX 変換",
         "bf16": "v5 BF16 ONNX 変換",
+        "adaln_fp16": "v5 adaLN 事前計算の FP16 ONNX 変換",
+        "fp16": "v5 FP16 ONNX 変換",
+        "w8a8_fp16": "v5 adaLN 事前計算の W8A8＋FP16 ONNX 変換",
+        "w8a8_noadaln_fp16": "v5 W8A8＋FP16 ONNX 変換",
     }[mode]
     steps = [
         ("v5 変換用の入力を準備", 22, capture_args),
@@ -274,8 +297,14 @@ def _ensure_plan_mode(checkpoint: Path | str, mode: str, progress, log) -> Path:
 
 
 def ensure_plan(checkpoint: Path | str, progress, log) -> Path:
-    """v5 用の TensorRT plan を返す（無ければ構築）。FP8 / adaLN 失敗時は下位方式へ段階的にフォールバック。"""
+    """v5 用の TensorRT plan を返す（無ければ構築）。FP16 / FP8 / adaLN 失敗時は下位方式へ段階的にフォールバック。"""
     mode = plan_mode(checkpoint, allow_adaln=True)
+    if mode in FP16_BASE:
+        try:
+            return _ensure_plan_mode(checkpoint, mode, progress, log)
+        except Exception as exc:  # noqa: BLE001
+            log(f"v5 {mode} plan の構築に失敗したため {FP16_BASE[mode]} plan で再試行します: {exc}")
+            mode = FP16_BASE[mode]
     is_w8a8 = (
         checkpoint_quantization(checkpoint) == W8A8_QUANTIZATION
         and _has_trt_activation_scales(checkpoint)
@@ -358,6 +387,9 @@ class V5Engine:
             trt.int32: torch.int32,
             trt.int64: torch.int64,
         }
+        # FP16 の plan には、BF16 のエンコーダとサンプラーが作った入力をこの型に直して渡す
+        self.input_dtypes = {name: self.dtype_map[self.engine.get_tensor_dtype(name)] for name in self.input_names}
+        self.fp16 = self.input_dtypes["x"] == torch.float16
 
     def drop_buffers(self) -> None:
         self.outputs.clear()
@@ -482,10 +514,31 @@ def compute_v5_adaln_table(cond_module, wd, wu, bu, time_dim: int, t_values):
         return (torch.einsum("slapk,lapdk->slapd", h, wu) + bu + c[:, None, None]).contiguous()
 
 
+def _exact_adaln_weights(cond, weights, checkpoint):
+    """(cond_module, 積んだ重み) を、チェックポイントの FP32 から作った FP16 に替える。FP32 で入っていなければそのまま。"""
+    import torch
+    from safetensors import safe_open
+
+    layers = weights[0].shape[0]
+    stacked = [[f"blocks.{i}.{ada}.{part}_{kind}" for i in range(layers)
+                for ada in ("attention_adaln", "mlp_adaln") for part in PARTS]
+               for kind in ("down.weight", "up.weight", "up.bias")]
+    with safe_open(str(checkpoint), "pt") as handle:
+        names = set(handle.keys())
+        wanted = [f"cond_module.{k}" for k in cond.state_dict()] + [n for group in stacked for n in group]
+        if any(n not in names or handle.get_slice(n).get_dtype() != "F32" for n in wanted):
+            return cond, weights
+        cond.load_state_dict({k: handle.get_tensor(f"cond_module.{k}") for k in cond.state_dict()}, assign=True)
+        exact = tuple(torch.stack([handle.get_tensor(n) for n in group]).view(w.shape).half().to(w.device)
+                      for group, w in zip(stacked, weights))
+    return cond.half().to(weights[0].device), exact
+
+
 class V5AdalnPrecompute:
     """v5 DiT 用の adaLN 事前計算器（plan へ渡す mod: (B, L, 2, 3, D) を一括生成）。"""
 
-    def __init__(self, model, low_vram: bool = False):
+    def __init__(self, model, low_vram: bool = False, checkpoint: Path | str | None = None):
+        """checkpoint を渡すと、読み込み済みの BF16 ではなく FP32 の重みから FP16 で計算する（FP16 の plan 用）。"""
         import torch
 
         if getattr(model, "delta_cond_module", None) is not None:
@@ -497,6 +550,8 @@ class V5AdalnPrecompute:
         with torch.inference_mode(False):
             cond = copy.deepcopy(model.cond_module).eval()
             weights = stack_v5_adaln_weights(model)
+            if checkpoint is not None:
+                cond, weights = _exact_adaln_weights(cond, weights, checkpoint)
             for p in cond.parameters():
                 p.requires_grad_(False)
             if self.low_vram:
@@ -749,6 +804,8 @@ class V5TrtAdapter:
         cached = self.prepared.get(key)
         if cached is None:
             ctx_mask, ctx_k, ctx_v = _pack_context(conditions, context_kv)
+            if self.engine.fp16:
+                ctx_k, ctx_v = (x.to(self.engine.input_dtypes["ctx_k"]) for x in (ctx_k, ctx_v))
             rope_cos, rope_sin = _compute_rope(conditions.target_start, seq_len, self.head_dim)
             cached = (context_kv, ctx_mask, rope_cos, rope_sin, ctx_k, ctx_v)
             self.prepared[key] = cached
@@ -774,6 +831,9 @@ class V5TrtAdapter:
             if delta_t is None:
                 raise ValueError("MeanFlow v5 TensorRT plan requires delta_t")
             xs.append(delta_t.contiguous())
+        if self.engine.fp16:  # 返りは FP32 にして、サンプラーの足し算を丸めない
+            xs = [x.to(self.engine.input_dtypes[name]) for name, x in zip(self.engine.input_names, xs)]
+            return self._run(tuple(xs), seq_len).float()
         return self._run(tuple(xs), seq_len)
 
     def _run(self, xs: tuple, seq_len: int):

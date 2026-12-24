@@ -886,7 +886,8 @@ class TrtBackend:
             self.original_forward = self.runtime.model.velocity
             self.adaln = None
             if self.engine.takes_mod:
-                self.adaln = trt_v5.V5AdalnPrecompute(self.runtime.model, low_vram=low_vram)
+                self.adaln = trt_v5.V5AdalnPrecompute(self.runtime.model, low_vram=low_vram,
+                                                      checkpoint=checkpoint if self.engine.fp16 else None)
                 trt_v5.install_v5_sample_hook(self.runtime.model, self.adaln)
                 print(f"[trt] v5 adaLN precompute: {self.adaln.bytes / 2**20:.0f} MB of weights on "
                       f"{'CPU' if self.adaln.low_vram else 'GPU'}", file=sys.stderr, flush=True)

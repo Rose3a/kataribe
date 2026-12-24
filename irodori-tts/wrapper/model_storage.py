@@ -239,9 +239,16 @@ class ModelStorage:
         digests = known_model_digests()
         active_dir = active_plan.resolve().parent if active_plan else None
         result, unknown = [], False
-        for folder in sorted(self.trt_dir.iterdir()):
-            if not folder.is_dir():
-                continue
+        folders = [folder for folder in sorted(self.trt_dir.iterdir()) if folder.is_dir()]
+        v5_ready = []
+        for folder in folders:
+            try:
+                identity = json.loads((folder / "ready.json").read_text(encoding="utf-8"))["identity"]
+                if identity.get("generation") == "v5":
+                    v5_ready.append(identity)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+        for folder in folders:
             if folder.name.startswith("build-"):
                 result.append(self._build_entry("trt-build", folder, busy))
                 continue
@@ -267,16 +274,26 @@ class ModelStorage:
                     "fp8_bf16": "（v5・FP8）",
                     "int4": "（v5・INT4）",
                     "bf16": "（v5・BF16）",
+                    "adaln_fp16": "（v5・adaLN事前計算・FP16）",
+                    "fp16": "（v5・FP16）",
+                    "w8a8_fp16": "（v5・adaLN事前計算・W8A8＋FP16）",
+                    "w8a8_noadaln_fp16": "（v5・W8A8＋FP16）",
                 }
                 label += v5_labels.get(mode, f"（v5・{mode}）")
                 try:
-                    from trt_v5 import v5_env_identity
+                    from trt_v5 import FP16_BASE, v5_env_identity
                     v5_env = {k: v for k, v in identity.items() if k != "model"}
                     v5_current = v5_env == v5_env_identity(mode)
+                    # FP16 の plan ができていれば、元の方式の plan は使わない（FP16 を作れなかったときの控え）
+                    replaced = v5_current and os.environ.get("IRODORI_FP16", "1") != "0" and any(
+                        other == {**v5_env_identity(fp16), "model": identity.get("model")}
+                        for fp16, base in FP16_BASE.items() if base == mode for other in v5_ready)
                 except Exception:  # noqa: BLE001
-                    v5_current = False
+                    v5_current = replaced = False
                 if active_dir is not None and folder.resolve() == active_dir:
                     status, note = "in_use", "読み込み中のモデルが使っています"
+                elif replaced:
+                    status, note = "stale", "FP16 の plan に置き換わったため、もう使われません"
                 elif v5_current:
                     status, note = "unused", "このモデルを TensorRT で使うときに再利用します（消すと次回変換し直し）"
                 else:

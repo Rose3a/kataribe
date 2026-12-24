@@ -645,6 +645,9 @@ class V5TensorRTTests(unittest.TestCase):
                 "prefix_dim": 768, "flow_parameterization": "meanflow",
             })
             self.assertTrue(trt_v5.is_v5_checkpoint(v5_rf))
+            fp16_env = patch.dict(os.environ, {"IRODORI_FP16": "0"})  # まず元の方式（FP16 は下の別のテスト）
+            fp16_env.start()
+            self.addCleanup(fp16_env.stop)
             with patch.object(trt_v5, "_gpu_supports_fp8", return_value=False):
                 with patch.dict(os.environ, {"IRODORI_ADALN": "1", "IRODORI_FP8": "auto"}):
                     self.assertEqual(trt_v5.plan_mode(v5_rf), "adaln")
@@ -712,12 +715,97 @@ class V5TensorRTTests(unittest.TestCase):
             self.assertEqual(entries[0]["status"], "unused")
             self.assertIn("v5・adaLN事前計算", entries[0]["label"])
 
+    def test_v5_fp16_modes_and_fallback(self):
+        import trt_v5
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rf = _write_checkpoint(Path(tmp) / "rf.safetensors", {"prefix_dim": 768, "flow_parameterization": "rf_velocity"})
+            mf = _write_checkpoint(Path(tmp) / "mf.safetensors", {"prefix_dim": 768, "flow_parameterization": "meanflow"})
+            env = {"IRODORI_FP16": "1", "IRODORI_ADALN": "1", "IRODORI_FP8": "auto"}
+            with patch.dict(os.environ, env), patch.object(trt_v5, "_gpu_supports_fp8", return_value=False):
+                self.assertEqual([trt_v5.plan_mode(rf), trt_v5.plan_mode(mf)], ["adaln_fp16", "fp16"])
+                with patch.object(trt_v5, "checkpoint_quantization", return_value="int4_weight_only"):
+                    self.assertEqual(trt_v5.plan_mode(rf), "int4")
+                with patch.object(trt_v5, "checkpoint_quantization", return_value=trt_v5.W8A8_QUANTIZATION), \
+                     patch.object(trt_v5, "_has_trt_activation_scales", return_value=True):
+                    self.assertEqual([trt_v5.plan_mode(rf), trt_v5.plan_mode(mf)], ["w8a8_fp16", "w8a8_noadaln_fp16"])
+                    with patch.object(trt_v5, "_gpu_supports_fp8", return_value=True):  # RTX 40 系以降は今までどおり FP8
+                        self.assertEqual(trt_v5.plan_mode(rf), "fp8")
+
+                tried = []
+
+                def build(checkpoint, mode, progress, log):
+                    tried.append(mode)
+                    if mode != "bf16":
+                        raise RuntimeError("no")
+                    return Path("ok.plan")
+
+                with patch.object(trt_v5, "_ensure_plan_mode", side_effect=build):
+                    self.assertEqual(trt_v5.ensure_plan(rf, lambda *a: None, lambda m: None), Path("ok.plan"))
+                self.assertEqual(tried, ["adaln_fp16", "adaln", "bf16"])
+
+        # 今までの plan の identity は変わらない。FP16 の plan だけに新しい builder が加わる
+        builder = str(Path("irodori-tts/bf16-fallback/v5_fp16_builder.py"))
+        for mode, base in trt_v5.FP16_BASE.items():
+            self.assertNotIn(builder, trt_v5.v5_sources(base))
+            self.assertEqual(set(trt_v5.v5_sources(mode)) - set(trt_v5.v5_sources(base)), {builder})
+
+    def test_v5_storage_marks_a_plan_replaced_by_fp16(self):
+        import trt_v5
+
+        env = lambda mode: {"generation": "v5", "variant": f"v5_{mode}", "mode": mode, "gpu": "RTX", "trt": "11.3"}
+        with tempfile.TemporaryDirectory() as tmp:
+            box = Path(tmp) / "box"
+            for mode, model in (("adaln", "a"), ("adaln_fp16", "a"), ("adaln", "b")):
+                folder = box / ".cache" / "trt" / f"{model}-{mode}"
+                folder.mkdir(parents=True)
+                (folder / "ready.json").write_text(json.dumps({"identity": {**env(mode), "model": model}}), encoding="utf-8")
+            with patch.object(model_storage, "BOX", box), patch.object(trt_v5, "v5_env_identity", side_effect=env), \
+                 patch("trt_cache.known_model_digests", return_value={"a": "a/model.safetensors", "b": "b/model.safetensors"}), \
+                 patch("trt_cache.env_identity", return_value={}), patch.dict(os.environ, {"IRODORI_FP16": "1"}):
+                storage = model_storage.ModelStorage(box / "models", box / ".cache/huggingface", box / "models/asr")
+                status = [e["status"] for e in storage._plan_entries(active_plan=None, busy=False)]
+                self.assertEqual(status, ["stale", "unused", "unused"])  # a の元の plan だけが要らなくなる
+                with patch.dict(os.environ, {"IRODORI_FP16": "0"}):
+                    status = [e["status"] for e in storage._plan_entries(active_plan=None, busy=False)]
+                    self.assertEqual(status[0], "unused")
+
+    def test_v5_adapter_gives_a_fp16_plan_fp16_inputs(self):
+        import torch
+        import trt_v5
+
+        seen = {}
+
+        class Engine:
+            input_names = ["x", "t", "latent_mask", "ctx_mask", "rope_cos", "rope_sin", "ctx_k", "ctx_v", "delta_t"]
+            has_delta_t, fp16, max_batch = True, True, 5
+            # MeanFlow の plan は時刻（t・delta_t）を FP32 で受け取る
+            input_dtypes = {**dict.fromkeys(input_names, torch.float32), "x": torch.float16, "ctx_k": torch.float16,
+                            "ctx_v": torch.float16, "latent_mask": torch.bool, "ctx_mask": torch.bool}
+
+            def __call__(self, xs):
+                seen.update({n: x.dtype for n, x in zip(self.input_names, xs)})
+                return xs[0]
+
+        ones = torch.ones(1, 3, dtype=torch.bool)
+        cond = types.SimpleNamespace(text_mask=ones, speaker_mask=ones, voice_mask=ones, style_mask=ones,
+                                     prefix_mask=ones, target_start=torch.zeros(1, dtype=torch.long))
+        kv = [tuple(torch.ones(1, 3, 2, 4, dtype=torch.bfloat16) for _ in range(10))]
+        model = types.SimpleNamespace(blocks=[types.SimpleNamespace(attention=types.SimpleNamespace(head_dim=4))])
+        t = torch.ones(1, dtype=torch.bfloat16)
+        for x_type in (torch.bfloat16, torch.float32):
+            out = trt_v5.V5TrtAdapter(model, Engine())(
+                torch.ones(1, 5, 32, dtype=x_type), t, cond, torch.ones(1, 5, dtype=torch.bool), t, kv)
+            self.assertEqual(out.dtype, torch.float32)
+            self.assertEqual(seen, Engine.input_dtypes)
+
     def test_v5_adapter_batch_slicing_and_kv_park(self):
         import trt_v5
 
         class FakeEngine:
             input_names = ["x", "t", "latent_mask", "ctx_mask", "rope_cos", "rope_sin", "ctx_k", "ctx_v"]
             has_delta_t = False
+            fp16 = False
             max_batch = 3
 
             def __init__(self):
