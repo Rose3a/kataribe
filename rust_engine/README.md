@@ -21,6 +21,9 @@ kataribe の音声合成エンジン（Python の `irodori-tts/wrapper/editor_en
 - **声づくりの保存**：`POST /irodori/voices/save`・`update`・`delete`（エンジンが作った音声から声を保存。latent は plan 側に safetensors で持つ）。
 - **使えない機能**：話者の学習（`/irodori/speaker-train*`・`/irodori/pick-folder`）は 501 と理由を返す。
 - **口パク・文字ごとの表示の時刻**（`/irodori/timeline`）：Python 版と同じ Haas-ja-v1.5（ONNX int8）を CPU で動かす（`src/asr_timeline.rs`）。モデルは Python 版と同じ `models\asr`（無ければ初回に取得）、onnxruntime は TensorRT 版では Python 版の venv のものを読む。リサンプル・特徴量・TDT 探索・文字の置き方まで Python 版に合わせてあり、同じ音声なら同じ時刻になる（`kataribe-rs asr-timeline <list.tsv>` で確かめられる）。スレッド数（`asr_threads`）と、使わないときに手放すまでの分（`asr_idle_minutes`）も Python 版と同じ設定で効く。
+- **v5 の計算の型**：DiT の plan は Python 版と共有で、BF16 で計算していた所を FP16 にしたもの（`v5_adaln_fp16.plan` など）を使う。
+  FP16 の plan には x・adaLN の行・文脈の K/V を FP16 で渡し、ガイダンスとステップの足し算は FP32 で行う（Python 版と同じ順番・同じ丸め）。
+  plan の入力の型を見て決めるので、BF16 の plan を置いたままのモデルも前と同じ計算で動く。
 - **v5 の分け方辞書**：Python 版と同じく、専用のリポジトリ [irodori-v5-split-dict](https://github.com/Rose3a/irodori-v5-split-dict) から取る（`src/server/v5_split_dict.rs`）。
   エンジンの起動、モデル・デコーダ・省VRAM の変更、語彙分割をオンにしたときに、公開中の辞書が手元と違うかを裏で確かめ、違えば受け取ってそこから使う（変わっていなければ中身は送られてこない）。
   置き場所は Python 版と共通の `<kataribe>/.cache/irodori-v5-split-dict/`。セリフが待つのは確かめ始めてから最大 5 秒で、取れないときは手元の辞書のまま、手元にも無ければ分けずに合成する。
@@ -101,6 +104,13 @@ plans/                         全モデル共通：codec_encoder.*・watermark.
 ```
   encoders（text/dur/kv/adaln/caption/speaker/prefix の ONNX と plan）→ dit（adaLN 事前計算の DiT の ONNX）→ build（`kataribe-rs build-plans` で dit.plan）→ json の順。
   checkpoint のメタデータから bf16 / W8A8・Blockwise かどうかを読む。利用者の PC では ONNX から `build-plans <onnx> <plans/models/id>` で plan を作る。
+
+- v5 のモデルは別の道具で書き出す。DiT は Python 版の plan（無ければ作る）をハードリンクで共有する：
+```
+../../kataribe/.local/venv/Scripts/python.exe -X utf8 tools/export_v5_model.py --model Aratako/Irodori-TTS-v5-Small
+```
+  FP16 の plan ができる前に書き出したモデルを移すときは、変わる部品だけでよい（`--steps onnx,assets,dit,build,json --only v5_adaln --onnx <空のフォルダ>`）。
+  FP16 の plan を扱えない古い `kataribe-rs.exe` に渡すと型を取り違えるので、exe とモデルのフォルダは一緒に入れ替える。
 
 ## フォルダ
 - `src/`：エンジン本体（`server/` が HTTP、`pipeline.rs` が合成、`engine.rs` が DiT と codec、`model.rs` が TensorRT / onnxruntime の切り替え）

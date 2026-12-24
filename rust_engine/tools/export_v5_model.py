@@ -18,6 +18,9 @@ Steps (``--steps``, all by default):
   build   kataribe-rs build-plans <onnx> <model folder> (TensorRT plans of the ONNX parts, on this PC)
   json    model.json
 
+A model exported before the DiT plans went to FP16 keeps running as it is; to move it to the FP16 plan, export
+``--steps onnx,assets,dit,build,json --only v5_adaln --onnx <empty folder>`` again (the other parts do not change).
+
 Needs kataribe's venv (torch, tensorrt) and a free GPU.
 """
 from __future__ import annotations
@@ -153,7 +156,7 @@ def real_rope_patches(model):
     return restore
 
 
-def export_all(model, cfg, onnx_dir: Path, only: set[str]) -> None:
+def export_all(model, cfg, onnx_dir: Path, only: set[str], fp16_from: Path | None = None) -> None:
     import torch
     import torch.nn.functional as F
     from irodori_tts_v5.layers import half_rotary
@@ -315,9 +318,7 @@ def export_all(model, cfg, onnx_dir: Path, only: set[str]) -> None:
         restore()
 
     if "v5_adaln" in only and getattr(model, "delta_cond_module", None) is None:
-        import trt_v5
-
-        wd, wu, bu = trt_v5.stack_v5_adaln_weights(model)
+        cond, wd, wu, bu = adaln_parts(model, fp16_from)
         time_dim = int(cfg.timestep_embed_dim)
 
         class Adaln(torch.nn.Module):
@@ -339,12 +340,21 @@ def export_all(model, cfg, onnx_dir: Path, only: set[str]) -> None:
                 h = torch.einsum("spd,lapkd->slapk", sc, self.wd)
                 return torch.einsum("slapk,lapdk->slapd", h, self.wu) + self.bu + c[:, None, None]
 
-        export_onnx(Adaln(model.cond_module, wd, wu, bu).eval(), (torch.full((8,), 0.5, dtype=bf, device=dev),),
+        export_onnx(Adaln(cond, wd, wu, bu).eval(), (torch.full((8,), 0.5, dtype=bf, device=dev),),
                     onnx_dir / "v5_adaln.onnx", ["t"], ["mod"],
                     dynamic_axes={"t": {0: "steps"}, "mod": {0: "steps"}})
 
 
-def write_assets(rt, model, cfg, out: Path, pdd_steps: int | None) -> dict:
+def adaln_parts(model, fp16_from: Path | None):
+    """(cond_module, down, up, up bias) the adaLN rows are computed with: the loaded bf16 weights, or for a DiT plan in
+    FP16 the ones V5AdalnPrecompute makes from the checkpoint's FP32 weights."""
+    import trt_v5
+
+    pre = trt_v5.V5AdalnPrecompute(model, **({"checkpoint": fp16_from} if fp16_from else {}))
+    return pre._cond, *pre._weights
+
+
+def write_assets(rt, model, cfg, out: Path, pdd_steps: int | None, fp16_from: Path | None = None) -> dict:
     import torch
     from safetensors.torch import save_file
     import trt_v5
@@ -353,7 +363,7 @@ def write_assets(rt, model, cfg, out: Path, pdd_steps: int | None) -> dict:
     info = {}
     # exact adaLN tables, one per schedule: the torch computation the Python engine does per synthesis
     if getattr(model, "delta_cond_module", None) is None:
-        pre = trt_v5.V5AdalnPrecompute(model)
+        pre = trt_v5.V5AdalnPrecompute(model, **({"checkpoint": fp16_from} if fp16_from else {}))
         tables = []
         for mode, counts in RF_TABLE_STEPS.items():
             for n in counts:
@@ -366,7 +376,7 @@ def write_assets(rt, model, cfg, out: Path, pdd_steps: int | None) -> dict:
         rows = 0
         for name, tv in tables:
             assets[f"adaln.{name}.t"] = tv.cpu().contiguous()
-            assets[f"adaln.{name}.rows"] = pre.table(tv).to(torch.bfloat16).cpu().contiguous()
+            assets[f"adaln.{name}.rows"] = pre.table(tv).to(torch.float16 if fp16_from else torch.bfloat16).cpu().contiguous()
             rows += int(tv.shape[0])
         info["adaln_rows"] = rows
         info["adaln_tables"] = [name for name, _ in tables]
@@ -412,6 +422,13 @@ def link_or_copy(src: Path, dst: Path) -> None:
         log(f"{dst.name}: copied from {src}")
 
 
+def fresh(*paths: Path) -> None:
+    """Remove outputs before writing them again: an installed engine may hold the same files as hard links, and writing
+    in place would change them under it."""
+    for p in paths:
+        p.unlink(missing_ok=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True, help="the editor's `model` string (HF repo id or path under models/)")
@@ -442,6 +459,9 @@ def main() -> None:
 
     info: dict = {}
     dit_mode = None
+    # a DiT plan in FP16 takes FP16 adaLN rows; older kataribe versions only have bf16 plans
+    import trt_v5
+    fp16_from = checkpoint if trt_v5.plan_mode(checkpoint) in getattr(trt_v5, "FP16_BASE", {}) else None
     if steps & {"onnx", "assets", "dit"}:
         import torch
         import v5_builder as vb
@@ -476,9 +496,10 @@ def main() -> None:
                      "v5_prefix", "v5_speaker", "v5_adaln"}
             if args.only:
                 stems &= set(args.only.split(","))
-            export_all(model, cfg, onnx_dir, stems)
+            export_all(model, cfg, onnx_dir, stems, fp16_from)
         if "assets" in steps:
-            info.update(write_assets(rt, model, cfg, out, pdd_steps))
+            fresh(*(out / n for n in ("v5_assets.safetensors", "tokenizer.json", "tokenizer_meta.json")))
+            info.update(write_assets(rt, model, cfg, out, pdd_steps, fp16_from))
             write_tokenizer(rt, out)
         del model, rt
         import gc
@@ -486,7 +507,6 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     if "dit" in steps:
-        import trt_v5
         mode = trt_v5.plan_mode(checkpoint)
         plan = trt_v5.ensure_plan(checkpoint, lambda msg, pct=None: log(f"{msg} ({pct}%)"), log)
         dit_mode = Path(plan).stem.replace("v5_", "")
@@ -496,6 +516,7 @@ def main() -> None:
         log(f"DiT plan mode {dit_mode} (requested {mode})")
 
     if "build" in steps:
+        fresh(*(out / f"{p.stem}.plan" for p in onnx_dir.glob("*.onnx")))
         cmd = [str(args.exe), "build-plans", str(onnx_dir), str(out)]
         log("run: " + " ".join(cmd))
         subprocess.run(cmd, check=True, env=dict(os.environ, KATARIBE_HOME=str(BOX)))
@@ -523,6 +544,7 @@ def main() -> None:
         if dit_mode:
             doc["dit_mode"] = dit_mode
         doc.pop("checkpoint_sha", None)
+        fresh(out / "model.json")
         (out / "model.json").write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
         log(f"model.json written ({mid})")
 
