@@ -749,6 +749,7 @@ class EditorAdapter:
         "context_kv": "文脈 K/V",
         "prefix_kv": "前の行 K/V",
         "prefix_encoder": "前の行の符号化",
+        "velocity": "DiT",
     }
 
     def _cuda_graph_counters(self):
@@ -771,7 +772,7 @@ class EditorAdapter:
         if after["backend"] is None:
             return {"enabled": False, "reason": "エンジン未読み込み", "parts": []}
         if not after["has_graphs"]:
-            return {"enabled": False, "reason": "このバックエンドでは使わない（TensorRT 版のみ）", "parts": []}
+            return {"enabled": False, "reason": "このバックエンドでは使わない（TensorRT 版と、CUDA の v5 のみ）", "parts": []}
         if not after["counters"]:
             with self.state_lock:
                 low_vram = bool(self.settings.get("low_vram", False))
@@ -1703,14 +1704,14 @@ class EditorAdapter:
 
     # ---- CUDA Graph のウォーミングアップ ----
     def _warmup_support(self):
-        """(使えるか, 使えない理由)。CUDA Graph を使っている TensorRT 版だけが対象。"""
+        """(使えるか, 使えない理由)。CUDA Graph を使っている TensorRT 版と、CUDA の v5 が対象。"""
         delegate = self.delegate
         if delegate is None:
             return False, "モデルの読み込み前"
         backend = getattr(getattr(delegate, "tts", None), "backend", None)
         graphs = getattr(backend, "graphs", None)
         if graphs is None:
-            return False, "このバックエンドでは使わない（TensorRT 版のみ）"
+            return False, "このバックエンドでは使わない（TensorRT 版と、CUDA の v5 のみ）"
         if not graphs:
             return False, "CUDA Graph を使っていない（省VRAM など）"
         if self.speaker_train.running():
@@ -1805,7 +1806,7 @@ class EditorAdapter:
                 "volumeScale": 1.0, "prePhonemeLength": 0.1, "postPhonemeLength": 0.1,
                 "outputSamplingRate": 48000, "outputStereo": False,
                 "kana": text, "irodori_text": text,
-                # グラフの形はステップ数によらない（DiT は TensorRT で、グラフの外）。短く済ませる
+                # グラフの形はステップ数によらない。4 ステップなら CFG あり・なしの両方の DiT を通る
                 "irodori_steps": min(4, int(self.settings.get("default_steps", DEFAULT_STEPS_RF))),
             }
             if context_wav is not None:

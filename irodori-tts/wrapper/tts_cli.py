@@ -649,13 +649,17 @@ class TorchBackend:
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         if self.device == "cuda":
             _avoid_cudnn_attention(self.generation)
+        import codec_fp16
+        # フル版デコーダは FP16 版に組み替える（重みを丸めないよう FP32 で読む。エンコーダは後で BF16 にする）
+        fp16_decoder = self.device == "cuda" and codec_fp16.wanted()
+        codec_precision = "bf16" if self.device == "cuda" and not fp16_decoder else "fp32"
         if self.generation == "v5":
             self.runtime = InferenceRuntime.from_key(RuntimeKey(
                 checkpoint=str(checkpoint),
                 model_device=self.device,
                 model_precision="bf16" if self.device == "cuda" else "fp32",
                 codec_device=self.device,
-                codec_precision="bf16" if self.device == "cuda" else "fp32",
+                codec_precision=codec_precision,
                 codec_deterministic_encode=True,
                 codec_deterministic_decode=True,
                 split_rare_tokens=False,
@@ -666,12 +670,14 @@ class TorchBackend:
                 model_device=self.device,
                 model_precision="bf16" if self.device == "cuda" else "fp32",
                 codec_device=self.device,
-                codec_precision="bf16" if self.device == "cuda" else "fp32",
+                codec_precision=codec_precision,
                 codec_deterministic_encode=True,
                 codec_deterministic_decode=True,
                 compile_model=False,
                 compile_dynamic=False,
             ))
+        if fp16_decoder:
+            codec_fp16.install(self.runtime)
         decoder_variant = os.environ.get("IRODORI_CODEC_DECODER", "full")
         if decoder_variant and decoder_variant != "full":
             import codec_decoder
@@ -688,6 +694,31 @@ class TorchBackend:
         self.idle_release = None
         if self.device == "cuda":
             self._trim_vram()
+            if self.generation == "v5":
+                self._install_graphs()
+
+    def _install_graphs(self):
+        """v5 の条件エンコーダ・時間予測・文脈 K/V と DiT を CUDA Graph で流す（IRODORI_CUDA_GRAPHS=0 で止める）。
+
+        省VRAM では重みを CPU と行き来させる（グラフは記録時の置き場所を直接読む）ので使わない。
+        """
+        self.graphs = {}
+        import vram_trim
+        choice = os.environ.get("IRODORI_CUDA_GRAPHS")
+        if choice is None:
+            low_vram = os.environ.get("IRODORI_LOW_VRAM") == "1"
+            off = (low_vram or vram_trim.text_on_cpu_enabled(low_vram)
+                   or vram_trim.low_vram_flag("IRODORI_KV_ON_DEMAND", low_vram)
+                   or vram_trim.has_quantized_weights_outside_plan(self.runtime.model))
+            choice = "0" if off else "1"
+        if choice == "0":
+            return
+        import cuda_graphs
+        import velocity_graphs
+        self.graphs = cuda_graphs.install(self.runtime.model)
+        # 量子化した DiT（torchao の W8A8 など）は記録できないので素のまま
+        if all(vram_trim._is_plain(p) for p in self.runtime.model.blocks.parameters()):
+            self.graphs["velocity"] = velocity_graphs.install(self.runtime.model, checkpoint=self.runtime.key.checkpoint)
 
     def _trim_vram(self):
         """CUDA の VRAM を抑える。
@@ -743,6 +774,9 @@ class TorchBackend:
                     result, info = self._worker.run(
                         lambda: self.runtime.synthesize(request, log_fn=log_fn)), {}
         finally:
+            velocity = (getattr(self, "graphs", None) or {}).get("velocity")
+            if velocity is not None:
+                velocity.release()
             if self.idle_release is not None:
                 self.idle_release.touch()
         write_wav(out_wav, result.audio, result.sample_rate)
@@ -758,6 +792,11 @@ class TorchBackend:
         if worker is not None:
             worker.close()
             self._worker = None
+        graphs = getattr(self, "graphs", None)
+        if graphs:
+            for wrap in graphs.values():
+                wrap.clear()
+            graphs.clear()
         self.stream_decoder = None
         self.runtime = None
 

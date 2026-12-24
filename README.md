@@ -82,6 +82,9 @@ TensorRT バックエンドでは、音声を波形に戻す codec も FP16 の 
 変換結果は FP32 基準で今までの BF16 codec 以上の精度が出ることを確かめたうえで `.cache\trt-codec` に保存されます。
 変換に失敗した場合は従来の PyTorch codec のまま動きます。`IRODORI_TRT_CODEC=0` で codec の TensorRT 化を、
 `IRODORI_CUDA_GRAPHS=0` で条件エンコーダと長さの予測の CUDA Graph 化を止められます（比較用）。
+TensorRT を使わない CUDA 環境でも、v5 モデルでは DiT を含めて CUDA Graph を使います（省VRAM ではオフ。同じ変数で止められます）。
+同じ環境の RTX 30 系以降では、v5 の DiT とフル版デコーダを BF16 ではなく FP16 で計算します（約 1.6 倍速く、FP32 との差も小さくなります）。
+`IRODORI_FP16=0` で今までの BF16 に戻せます（比較用）。
 
 TensorRT バックエンドは、TensorRT 側が持っている重みの PyTorch 側の複製を CPU メモリへ移し、生成が
 5 秒止まるとキャッシュした VRAM をドライバへ返します（RTX 3060・MF モデルで待機時の使用量が
