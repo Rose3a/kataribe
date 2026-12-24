@@ -92,7 +92,12 @@ from .speaker_inversion import (
     speaker_inversion_batch_tensors,
 )
 from .token_split import SPLIT_TOKENIZER_REPO
-from .tokenizer import PretrainedTextTokenizer, encode_strict, encode_text_conditions
+from .tokenizer import (
+    PretrainedTextTokenizer,
+    TextTooLong,
+    encode_strict,
+    encode_text_conditions,
+)
 from .watermark import SilentCipherWatermarker
 
 __all__ = [
@@ -895,6 +900,11 @@ class InferenceRuntime:
         min_frames = max(1, math.ceil(plan.min_seconds * self.codec.sample_rate / hop_length))
         max_frames = math.inf if max_samples is None else max(1, max_samples // hop_length)
         target_frames = int(round(predicted_frames * plan.duration_scale))
+        if plan.req.raise_if_too_long and target_frames > max_frames:
+            raise TextTooLong(
+                f"predicted length {self._frames_to_seconds(target_frames):.1f}s exceeds "
+                f"{self._frames_to_seconds(max_frames):.1f}s"
+            )
         target_frames = max(min_frames, min(max_frames, target_frames))
         target_samples = int(target_frames * hop_length)
         # The minimum and maximum can fall inside the same codec frame.

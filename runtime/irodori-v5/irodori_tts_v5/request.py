@@ -52,7 +52,8 @@ class SamplingRequest:
     # Paths. The plural forms are concatenated in the given order.
     ref_wav: str | None = None
     ref_wavs: list[str] | None = None
-    ref_latent: str | None = None
+    # A path, or the latent itself (frames, latent_dim).
+    ref_latent: str | torch.Tensor | None = None
     ref_latents: list[str] | None = None
     ref_embed: str | torch.Tensor | None = None
     # Loudness target of reference waveforms before encoding; None leaves the level alone,
@@ -90,6 +91,9 @@ class SamplingRequest:
     min_seconds: float = 0.5
     # None uses the training clip length, which is also the upper bound.
     max_seconds: float | None = None
+    # Raise tokenizer.TextTooLong instead of squeezing a transcript whose predicted length
+    # exceeds the maximum into it, so the caller can split the text.
+    raise_if_too_long: bool = False
 
     # --- sampling
     # None: 40 steps for an RF model, 4 for a MeanFlow model.
@@ -143,7 +147,7 @@ class SamplingRequest:
         embedding), ``"reference"`` (reference audio) or ``"none"``."""
         if self.ref_embed is not None:
             return "embed"
-        if any((self.ref_wav, self.ref_wavs, self.ref_latent, self.ref_latents)):
+        if self.ref_latent is not None or any((self.ref_wav, self.ref_wavs, self.ref_latents)):
             return "reference"
         return "none"
 

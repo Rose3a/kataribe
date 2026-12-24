@@ -25,7 +25,8 @@ import torch
 DEFAULT_LIMIT = 64
 # prefix に使うのは末尾の 10 秒（学習と同じ）。エンコードし直すときも、その少し前からで足りる。
 ENCODE_TAIL_SECONDS = 10.5
-MAX_CONTEXT_BYTES = 10 * 1024 * 1024
+# 60 秒を超える行は分けて作ってつなぐ（long_text.py）ので、数分の音声も来る（48kHz で約 7 分）
+MAX_CONTEXT_BYTES = 40 * 1024 * 1024
 
 
 def decode_data_url(value, label: str) -> bytes:
@@ -122,16 +123,22 @@ class ContextLatentStore:
     def __init__(self, limit: int = DEFAULT_LIMIT):
         self.limit = limit
         self._items: OrderedDict[str, tuple[torch.Tensor, bool]] = OrderedDict()
+        self._tail_texts: dict[str, str] = {}
         self._lock = threading.Lock()
 
-    def put(self, digest: str | None, latent: torch.Tensor | None, watermarked: bool) -> None:
+    def put(self, digest: str | None, latent: torch.Tensor | None, watermarked: bool,
+            tail_text: str | None = None) -> None:
+        """tail_text: 分けて作った長い行なら、latent にあたる最後の塊の文。"""
         if digest is None or latent is None:
             return
         with self._lock:
             self._items.pop(digest, None)
             self._items[digest] = (latent.detach().float().cpu(), bool(watermarked))
+            self._tail_texts.pop(digest, None)
+            if tail_text:
+                self._tail_texts[digest] = tail_text
             while len(self._items) > self.limit:
-                self._items.popitem(last=False)
+                self._tail_texts.pop(self._items.popitem(last=False)[0], None)
 
     def alias(self, digest: str, other: str) -> None:
         """同じ音声の別の PCM（ストリーミングで送った分など）でも引けるようにする。"""
@@ -139,8 +146,17 @@ class ContextLatentStore:
             return
         with self._lock:
             value = self._items.get(digest)
+            tail_text = self._tail_texts.get(digest)
         if value is not None:
-            self.put(other, *value)
+            self.put(other, *value, tail_text=tail_text)
+
+    def tail_text(self, wav: bytes) -> str | None:
+        """分けて作った長い行の音声なら、覚えている latent（最後の塊）の文。"""
+        if not self._tail_texts:
+            return None
+        digest = pcm_digest(wav)
+        with self._lock:
+            return self._tail_texts.get(digest)
 
     def get(self, digest: str | None):
         if digest is None:
@@ -154,6 +170,7 @@ class ContextLatentStore:
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
+            self._tail_texts.clear()
 
 
 def context_latent(store: ContextLatentStore, raw: bytes, runtime, log=print):

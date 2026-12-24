@@ -61,7 +61,7 @@ from speaker_catalog import blink_thumbnail_for, credit_for, display_name_for, p
 ENGINE_VERSION = "0.1.3"
 ENGINE_UUID_NAMESPACE = uuid.UUID("1d9f9d29-5a2a-4a4d-81e9-bb5f78a89d4b")
 DEFAULT_SPEAKER_NAME = "tsukuyomi"
-MAX_BODY_BYTES = 16 * 1024 * 1024
+MAX_BODY_BYTES = 64 * 1024 * 1024  # 続き生成では前のセリフの音声（最大 40MB の WAV を base64 で）が付く
 # /connect_waves は全セリフの WAV を base64 で受けるので、長い作品でも通るよう大きくとる。
 MAX_CONNECT_BODY_BYTES = 1024 * 1024 * 1024
 
@@ -96,7 +96,7 @@ def _connect_waves(waves) -> bytes:
 # 30秒前後の日本語音声（目安180〜240文字）を収めつつ、
 # DirectMLワーカーのメモリ使用量が急増する長文を防ぐ。
 MAX_TEXT_CHARS = 256
-# v5 モデルは最大 60 秒（max_text_len=1024）まで 1 パスで生成できる。
+# v5 モデルは最大 60 秒（max_text_len=1024）まで 1 パスで生成できる。超える行は分けて作る（long_text.py）。
 MAX_TEXT_CHARS_V5 = 1024
 SESSION_TOKEN = secrets.token_urlsafe(32)
 ALLOWED_ORIGINS = frozenset({
@@ -1162,6 +1162,10 @@ class VoicevoxAdapter:
                 str(query.get("irodori_prev_text") or ""), acting_tags, preserve_tags=is_v5)
             if is_v5 and prev_text:
                 prev_text = READING_DICTIONARY.convert(prev_text, **convert_kwargs)
+            if is_v5 and prefix_latent is not None:
+                # 前のセリフが分けて作った長い行なら、覚えている latent は最後の塊だけ。文もそこに合わせる
+                prev_text = self._context_store().tail_text(
+                    decode_data_url(query["irodori_context_audio"], "irodori context audio")) or prev_text
             # The runtime reads reference audio from a file, so only that case
             # needs a temporary folder; the output WAV stays in memory.
             with (tempfile.TemporaryDirectory(prefix="irodori-vv-", dir=str(ROOT / "wrapper"))
@@ -1217,7 +1221,8 @@ class VoicevoxAdapter:
                 if self.supports_prefix:
                     # 次のセリフがこの音声の続きとして作れるよう、latent を覚えておく
                     self._context_store().put(pcm_digest(data), (info or {}).get("latent"),
-                                             (info or {}).get("watermarked", bool(ref_wav)))
+                                             (info or {}).get("watermarked", bool(ref_wav)),
+                                             tail_text=(info or {}).get("tail_text"))
                 return data
 
 

@@ -23,6 +23,7 @@ from typing import Iterable, Optional
 import torch
 import adaln_pre
 import console_ui
+import long_text
 from stream_decode import StreamingDecode, current_sink
 
 # ---------------------------------------------------------------- defaults
@@ -1719,7 +1720,7 @@ class IrodoriTTS:
                 ref_embed=(speaker_tensor.detach().contiguous()
                            if (ref_wav is None and voice_latent is None and speaker_tensor is not None) else None),
                 num_candidates=1, decode_mode="batch",
-                seconds=seconds, duration_scale=float(duration_scale),
+                seconds=seconds, duration_scale=float(duration_scale), raise_if_too_long=True,
                 num_steps=num_steps, t_schedule_mode=t_schedule_mode, sway_coeff=float(sway_coeff),
                 cfg_scale_text=float(cfg_scale_text),
                 cfg_scale_speaker=float(cfg_scale_speaker),
@@ -1814,9 +1815,14 @@ class IrodoriTTS:
         try:
             try:
                 result = self.backend.synthesize(request, speaker_tensor, out_wav, log_fn=log_fn, **extra)
-            except Exception as exc:  # noqa: BLE001 - 先読みの境目が見つからないときだけ作り直す
-                if not getattr(exc, "lookahead_no_gap", False):
+            except Exception as exc:  # noqa: BLE001 - 長すぎる行と、先読みの境目が見つからないときだけ作り直す
+                if is_v5 and long_text.too_long(exc):
+                    result = self._synthesize_long(request, speaker_tensor, out_wav, log_fn, stream, decoder)
+                elif not getattr(exc, "lookahead_no_gap", False):
                     raise
+                else:
+                    result = None
+            if result is None:
                 # 次の行と間を置かずにつながった（笑い声など）。先読みをやめて、この行だけで作る
                 console_ui.notice("irodori", "次のセリフとの切れ目がはっきりしないので、このセリフだけで作り直します",
                                   stderr=True, style="dim")
@@ -1837,8 +1843,37 @@ class IrodoriTTS:
             # 返した音声の latent（PyTorch・TensorRT のバックエンド）。次のセリフの prefix に使う。
             "latent": result.get("latent"),
             "watermarked": bool(request.watermark),
+            # 60 秒を超えて分けて作った行なら、latent にあたる最後の塊の文
+            "tail_text": result.get("tail_text"),
             "length_check": result.get("length_check", "off"),
         }
+
+    def _synthesize_long(self, request, speaker_tensor, out_wav, log_fn, stream, decoder) -> dict:
+        """1 回の上限（60 秒）を超える v5 の行を、分けて作ってつなぐ（long_text.py）。"""
+        import io
+        import soundfile as sf
+        from irodori_tts_v5.text_normalization import normalize_text
+
+        def run(part):
+            # 続きの行と参照音声の行は、作り終わるまで音が決まらない（窓ごとには送らない）
+            windowed = (stream is not None and decoder is not None
+                        and part.continuation_latent is None and not part.watermark)
+            if decoder is not None:
+                decoder.end()
+                if windowed:
+                    decoder.begin(stream)
+            wav = io.BytesIO()
+            result = self.backend.synthesize(part, speaker_tensor, wav, log_fn=log_fn)
+            wav.seek(0)
+            pcm, rate = sf.read(wav, dtype="int16", always_2d=True)
+            return pcm[:, 0], rate, decoder.sent_samples if windowed else 0, result
+
+        pcm, rate, tail_text, results = long_text.synthesize_parts(
+            request, normalize_text(request.text, preserve_tags=True), run, emit=stream,
+            notice=lambda message: console_ui.notice("irodori", message, stderr=True, style="dim"))
+        sf.write(out_wav, pcm, rate, format="WAV", subtype="PCM_16")
+        return {**results[-1], "wall_s": sum(r["wall_s"] for r in results),
+                "audio_s": len(pcm) / rate, "tail_text": tail_text}
 
     def close(self) -> None:
         backend = getattr(self, "backend", None)

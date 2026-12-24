@@ -138,6 +138,12 @@ class PretrainedTextTokenizer:
         return torch.tensor(token_ids, dtype=torch.long)
 
 
+class TextTooLong(ValueError):
+    """The transcript does not fit in one pass (tokens, or the predicted length)."""
+
+    text_too_long = True
+
+
 def encode_strict(
     tokenizer: PretrainedTextTokenizer, texts: Sequence[str], limit: int, name: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -151,7 +157,8 @@ def encode_strict(
     encoded = [tokenizer.encode(text) for text in texts]
     for row, ids in enumerate(encoded):
         if ids.numel() == 0 or ids.numel() > limit:
-            raise ValueError(
+            error = TextTooLong if name == "text" and ids.numel() else ValueError
+            raise error(
                 f"{name} row {row}: {ids.numel()} tokens outside [1,{limit}]; truncation is disabled"
             )
     ids = pad_sequence(encoded, batch_first=True, padding_value=tokenizer.pad_token_id)

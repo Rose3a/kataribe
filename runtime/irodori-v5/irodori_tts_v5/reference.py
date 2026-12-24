@@ -35,7 +35,10 @@ def reference_paths(req: SamplingRequest) -> tuple[list[str], list[str]]:
         raise ValueError("Waveform and latent reference inputs cannot be mixed.")
     if any(not isinstance(path, str) or not path.strip() for path in wav_paths):
         raise ValueError("Reference waveform paths must be non-empty strings.")
-    if any(not isinstance(path, str) or not path.strip() for path in latent_paths):
+    if any(
+        not isinstance(path, torch.Tensor) and (not isinstance(path, str) or not path.strip())
+        for path in latent_paths
+    ):
         raise ValueError("Reference latent paths must be non-empty strings.")
     return wav_paths, latent_paths
 
@@ -65,7 +68,11 @@ def load_reference_latents(
     """
     pieces: list[torch.Tensor] = []
     for path in latent_paths:
-        stored = torch.load(path, map_location="cpu", weights_only=True)
+        stored = (
+            path
+            if isinstance(path, torch.Tensor)
+            else torch.load(path, map_location="cpu", weights_only=True)
+        )
         piece = coerce_latent_shape(stored, latent_dim=latent_dim).unsqueeze(0)
         if piece.shape[1] == 0:
             raise ValueError(f"Reference latent is empty: {path}")
