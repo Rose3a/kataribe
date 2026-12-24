@@ -198,3 +198,93 @@ extern "C" __global__ void v5_cfg_euler(unsigned short* x, const unsigned short*
     unsigned short step = to_bf(__fmul_rn(bf(vv), dt));
     x[j] = to_bf(__fadd_rn(bf(x[j]), bf(step)));
 }
+
+// ---- DiT plans whose floating-point side is FP16 (dit_mode "*_fp16") ----
+// Python gives such a plan x, the adaLN rows and the context K/V as FP16 and takes the velocities back as FP32, so
+// guidance and the Euler steps run in FP32 here: every op rounds once, no FMA (torch runs them as separate kernels).
+__device__ __forceinline__ float hf(unsigned short h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
+__device__ __forceinline__ unsigned short to_hf(float f) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+
+// dst = src in the other 16-bit type: bf16 -> f16 (to_f16) or f16 -> bf16. May work in place.
+extern "C" __global__ void cast16(const unsigned short* src, unsigned short* dst, long long n, int to_f16) {
+    long long j = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    dst[j] = to_f16 ? to_hf(bf(src[j])) : to_bf(hf(src[j]));
+}
+
+// v5_zero_scales on FP16 velocities; the scale stays f32.
+extern "C" __global__ void v5_zero_scales_f16(const unsigned short* v, long long n, int k, int zero_mask, float* out) {
+    __shared__ float sh_dot[256];
+    __shared__ float sh_den[256];
+    int tid = threadIdx.x;
+    for (int i = 0; i < k && i < 5; i++) {
+        if (!((zero_mask >> i) & 1)) {
+            if (tid == 0) out[i] = 1.0f;
+            continue;
+        }
+        float dot = 0.0f;
+        float den = 0.0f;
+        const unsigned short* ci = v + (long long)(i + 1) * n;
+        for (long long j = tid; j < n; j += blockDim.x) {
+            float c0 = hf(v[j]);
+            float cv = hf(ci[j]);
+            dot = __fadd_rn(dot, __fmul_rn(c0, cv));
+            den = __fadd_rn(den, __fmul_rn(cv, cv));
+        }
+        sh_dot[tid] = dot;
+        sh_den[tid] = den;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                sh_dot[tid] = __fadd_rn(sh_dot[tid], sh_dot[tid + s]);
+                sh_den[tid] = __fadd_rn(sh_den[tid], sh_den[tid + s]);
+            }
+            __syncthreads();
+        }
+        if (tid == 0) out[i] = __fdiv_rn(sh_dot[0], sh_den[0] > 1e-8f ? sh_den[0] : 1e-8f);
+        __syncthreads();
+    }
+}
+
+// v5_cfg_euler in FP32 on FP16 velocities. x is the FP32 state; x16 gets the next FP16 input of the plan, rounded to
+// bf16 first when via_bf16 (the RF sampler hands the model x in the model's dtype, MeanFlow hands it over as it is).
+extern "C" __global__ void v5_cfg_euler_f32(float* x, unsigned short* x16, const unsigned short* v, long long n, int k,
+                                            float k0, float k1, float k2, float k3, float k4, int zero_mask,
+                                            const float* z_scales, float dt, int via_bf16) {
+    long long j = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    float c0 = hf(v[j]);
+    float vv = c0;
+    float coef[5] = {k0, k1, k2, k3, k4};
+    for (int i = 0; i < k && i < 5; i++) {
+        float ci = hf(v[(long long)(i + 1) * n + j]);
+        if ((zero_mask >> i) & 1) ci = __fmul_rn(z_scales[i], ci);
+        vv = __fadd_rn(vv, __fmul_rn(coef[i], __fsub_rn(c0, ci)));
+    }
+    float nx = __fadd_rn(x[j], __fmul_rn(vv, dt));
+    x[j] = nx;
+    x16[j] = to_hf(via_bf16 ? bf(to_bf(nx)) : nx);
+}
+
+// pdd_euler_step on FP16 velocities: x16 gets the next FP16 input of the plan (the bf16 state, as Python casts it).
+extern "C" __global__ void pdd_euler_step_f16(float* x_f32, unsigned short* x_bf16, unsigned short* x16,
+                                              const unsigned short* v_all, long long n_elems, int num_heads,
+                                              int head_idx, float dt, int first_step) {
+    long long j = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n_elems) return;
+    long long v_idx = ((j >> 5) * (long long)num_heads + (long long)head_idx) * 32 + (j & 31);
+    float cur = first_step ? bf(x_bf16[j]) : x_f32[j];
+    float nx = __fadd_rn(cur, __fmul_rn(dt, hf(v_all[v_idx])));
+    x_f32[j] = nx;
+    x_bf16[j] = to_bf(nx);
+    x16[j] = to_hf(bf(x_bf16[j]));
+}

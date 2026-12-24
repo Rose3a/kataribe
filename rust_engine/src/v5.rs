@@ -3,7 +3,7 @@
 //! Mirrors irodori_tts_v5's InferenceRuntime (duration, continuation, decode, cutoff retry), generation, the rf
 //! (independent CFG with CFG-Zero* and the tag branch) and pdd samplers, and kataribe's trt_v5 adapter (packed
 //! context K/V, RoPE, the adaLN table), for one candidate.
-use crate::engine::{Codec, LATENT_DIM, bf, find_flattening_point, to_bf};
+use crate::engine::{Codec, LATENT_DIM, bf, flattening_point, to_bf};
 use crate::gpu::{DevBuf, Gpu, Pool, as_bytes, from_bytes};
 use crate::model::Model;
 use crate::tensors::Capture;
@@ -86,7 +86,7 @@ impl V5Info {
         self.heads * self.head_dim
     }
 
-    /// bytes of one adaLN row (layers, 2, 3, model_dim) bf16
+    /// bytes of one adaLN row (layers, 2, 3, model_dim), bf16 or FP16
     fn mod_bytes(&self) -> usize {
         self.layers * 6 * self.row_elems() * 2
     }
@@ -191,6 +191,41 @@ pub struct V5Output {
     pub times: V5Times,
 }
 
+/// The sampled latent (frames x 32) and whether its dtype in Python is bf16: a plan in BF16 and the PDD sampler
+/// return bf16, the RF and MeanFlow samplers on a plan in FP16 return FP32.
+struct Latent {
+    values: Vec<f32>,
+    bf16: bool,
+}
+
+impl Latent {
+    fn from_bf16(bits: &[u16]) -> Self {
+        Latent { values: bits.iter().map(|&b| bf(b)).collect(), bf16: true }
+    }
+
+    /// a value as the latent's dtype holds it
+    fn round(&self, v: f32) -> f32 {
+        if self.bf16 { bf(to_bf(v)) } else { v }
+    }
+
+    /// the bytes of the tensor Python has at this point (v5-check)
+    fn bytes(&self) -> Vec<u8> {
+        if self.bf16 { as_bytes(&self.values.iter().map(|&v| to_bf(v)).collect::<Vec<u16>>()).to_vec() } else { as_bytes(&self.values).to_vec() }
+    }
+}
+
+/// adaLN rows stored as `rows_f16` ? FP16 : bf16 -> the type the DiT plan takes. The two differ only when the model
+/// folder's v5_assets and dit.plan come from exports of different kinds.
+fn fit_rows(rows: &[u8], rows_f16: bool, plan_f16: bool) -> std::borrow::Cow<'_, [u8]> {
+    if rows_f16 == plan_f16 {
+        return rows.into();
+    }
+    let fitted: Vec<u16> = from_bytes::<u16>(rows).into_iter().map(|b| {
+        if plan_f16 { half::f16::from_f32(bf(b)).to_bits() } else { to_bf(half::f16::from_bits(b).to_f32()) }
+    }).collect();
+    as_bytes(&fitted).to_vec().into()
+}
+
 /// One packed DiT batch of an RF step (or the single row of PDD / an unguided step): the rows' masks, RoPE,
 /// latent mask and packed context, split into chunks the plan takes.
 struct Pack {
@@ -231,10 +266,13 @@ pub struct V5Pipeline {
     speaker_enc: Option<Model>,
     adaln: Option<Model>,
     pub dit: Model,
+    /// the DiT plan's floating-point side is FP16 (trt_v5.FP16_BASE; the encoders stay bf16): x, the adaLN rows and
+    /// the context go in as FP16, the velocities come out as FP16 and are added up in FP32
+    pub dit_f16: bool,
     pub codec: Codec,
     pub scratch: Pool,
     pub bufs: Pool,
-    /// adaLN tables of the Python engine's schedules: (t bf16 bits of the steps, rows)
+    /// adaLN tables of the Python engine's schedules: (t bf16 bits of the steps, rows in the DiT plan's type)
     adaln_tables: Vec<(Vec<u16>, Vec<u8>)>,
     /// the rows last put on the device: (t sequence, buffer)
     adaln_dev: Option<(Vec<u16>, DevBuf)>,
@@ -360,11 +398,15 @@ impl V5Pipeline {
                  k.join().unwrap(), l.join().unwrap())
             });
         load_times.push(("plans".to_string(), tw.elapsed().as_secs_f64()));
+        let dit = dit?;
+        let dit_f16 = dit.is_f16("x");
         let assets = Capture::open(&dir.join("v5_assets.safetensors"))?;
         let mut adaln_tables = Vec::new();
         for name in assets.names() {
             if let Some(stem) = name.strip_prefix("adaln.").and_then(|n| n.strip_suffix(".t")) {
-                adaln_tables.push((assets.get(&name)?.u16s(), assets.get(&format!("adaln.{stem}.rows"))?.data));
+                let rows = assets.get(&format!("adaln.{stem}.rows"))?;
+                let rows_f16 = rows.dtype == safetensors::Dtype::F16;
+                adaln_tables.push((assets.get(&name)?.u16s(), fit_rows(&rows.data, rows_f16, dit_f16).into_owned()));
             }
         }
         let rc = assets.get("rope_cos")?;
@@ -398,7 +440,8 @@ impl V5Pipeline {
             prefix: prefix?,
             speaker_enc: speaker_enc?,
             adaln: adaln?,
-            dit: dit?,
+            dit,
+            dit_f16,
             codec: Codec::from_engine(codec?, info.hop),
             scratch: Pool::default(),
             bufs: Pool::default(),
@@ -729,6 +772,9 @@ impl V5Pipeline {
                 let outs = plan.run(&self.gpu, &[("t", vec![ts.len() as i64], tp)], &mut self.bufs, "adaln.", &mut self.scratch)?;
                 let buf = self.gpu.alloc(ts.len() * rb)?;
                 self.gpu.dtod(buf.ptr(&self.gpu), outs[0].2, ts.len() * rb)?;
+                if plan.is_f16("mod") != self.dit_f16 {
+                    self.gpu.cast16(buf.ptr(&self.gpu), ts.len() * rb / 2, self.dit_f16)?;
+                }
                 buf
             }
         };
@@ -821,6 +867,10 @@ impl V5Pipeline {
                     self.gpu.dtod(cv.ptr(&self.gpu) + dst, uv + src, tw * re * 2)?;
                 }
             }
+            if self.dit_f16 {
+                self.gpu.cast16(ck.ptr(&self.gpu), bytes / 2, true)?;
+                self.gpu.cast16(cv.ptr(&self.gpu), bytes / 2, true)?;
+            }
             let mask = self.gpu.upload(&masks[start * c..(start + nb) * c])?;
             let (rc, rs) = (self.gpu.alloc(nb * rope_row)?, self.gpu.alloc(nb * rope_row)?);
             for r in 0..nb {
@@ -835,7 +885,7 @@ impl V5Pipeline {
     }
 
     /// One DiT evaluation of every row of `pack` at the same x and adaLN row: velocities (rows, frames, out_dim)
-    /// at the returned pointer.
+    /// at the returned pointer. x and the velocities are in the plan's type (bf16 or FP16).
     fn run_pack(&mut self, pack: &Pack, x: u64, mod_row: u64, frames: usize, out_dim: usize, call: usize) -> Result<u64> {
         self.run_pack_with(pack, x, mod_row, frames, out_dim, call, None)
     }
@@ -1089,11 +1139,10 @@ impl V5Pipeline {
     }
 
     /// generation.generate_latents for one row: crop the history to the clip, encode it, sample.
-    /// Returns the latent (frames x 32) as bf16 bits.
     #[allow(clippy::too_many_arguments)]
     fn generate(&mut self, req: &V5Request, frames: usize, history: &[f32], speaker: Option<(u64, usize, u64, u64)>,
                 text_kv: &Kv, untag_kv: Option<&Kv>, voice_kv: Option<&Kv>, style_kv: Option<&Kv>,
-                times: &mut V5Times) -> Result<Vec<u16>> {
+                times: &mut V5Times) -> Result<Latent> {
         let info = self.info.clone();
         let t = Instant::now();
         // generation._crop_histories: history and target together stay within the clip
@@ -1121,6 +1170,15 @@ impl V5Pipeline {
         self.trace_host("noise", as_bytes(&noise));
         let x_bf = self.bufs.ptr(&self.gpu, "x_bf", n * 2)?;
         self.gpu.write_raw(x_bf, as_bytes(&noise))?;
+        // a plan in FP16: its own copy of x, next to the state (f32 in the RF and MeanFlow samplers)
+        let x16 = self.bufs.ptr(&self.gpu, "x_f16", n * 2)?;
+        let x32 = self.bufs.ptr(&self.gpu, "x_f32", n * 4)?;
+        if self.dit_f16 {
+            let wide: Vec<f32> = noise.iter().map(|&b| bf(b)).collect();
+            self.gpu.write_raw(x32, as_bytes(&wide))?;
+            self.gpu.write_raw(x16, as_bytes(&wide.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect::<Vec<u16>>()))?;
+        }
+        let x_in = if self.dit_f16 { x16 } else { x_bf };
         let spk = speaker.map(|(_, n, k, v)| (k, v, n));
         let z = if let Some(heads) = info.pdd_steps {
             // pdd.sample_pdd: cosine grid in float64 -> float32, heads picked per step, FP32 accumulation
@@ -1137,18 +1195,23 @@ impl V5Pipeline {
             let ts: Vec<u16> = grid[..steps].iter().map(|&v| to_bf(v)).collect();
             let mods = self.mod_rows(&ts)?;
             let pack = self.make_pack(&["cond"], text_kv, None, spk, voice_kv, style_kv, prefix_kv.as_ref(), frames, target_start)?;
-            let x32 = self.bufs.ptr(&self.gpu, "x_f32", n * 4)?;
             let rb = info.mod_bytes();
             for i in 0..steps {
-                let v = self.run_pack(&pack, x_bf, mods + (i * rb) as u64, frames, heads * LATENT_DIM, i)?;
+                let v = self.run_pack(&pack, x_in, mods + (i * rb) as u64, frames, heads * LATENT_DIM, i)?;
                 let head = if steps == heads { i } else { (heads - 1).min(i * heads / steps) };
-                self.gpu.pdd_euler_step(x32, x_bf, v, n, heads as i32, head as i32, grid[i + 1] - grid[i], i == 0)?;
+                let dt = grid[i + 1] - grid[i];
+                if self.dit_f16 {
+                    self.gpu.pdd_euler_step_f16(x32, x_bf, x16, v, n, heads as i32, head as i32, dt, i == 0)?;
+                } else {
+                    self.gpu.pdd_euler_step(x32, x_bf, v, n, heads as i32, head as i32, dt, i == 0)?;
+                }
                 times.dit_calls += 1;
             }
-            from_bytes(&self.gpu.read_raw(x_bf, n * 2)?)
+            Latent::from_bf16(&from_bytes::<u16>(&self.gpu.read_raw(x_bf, n * 2)?))
         } else if info.meanflow {
             // meanflow.sample_euler_meanflow: schedule torch.linspace(1, 0, steps + 1) in float32, one conditional
-            // evaluation per step with delta_t = t - next, x += v * (next - t) in the model dtype (bf16)
+            // evaluation per step with delta_t = t - next, x += v * (next - t) in the model dtype (bf16; FP32 when the
+            // plan is in FP16)
             let steps = req.steps.max(1);
             let count = steps + 1;
             let step = (0.0f32 - 1.0) / steps as f32;
@@ -1171,24 +1234,42 @@ impl V5Pipeline {
             let pack = self.make_pack(&["cond"], text_kv, None, spk, voice_kv, style_kv, prefix_kv.as_ref(), frames, target_start)?;
             let zs = self.bufs.ptr(&self.gpu, "z_scales", 8 * 4)?;
             for i in 0..steps {
-                let v = self.run_pack_with(&pack, x_bf, tp + (i * te) as u64, frames, LATENT_DIM, i, Some(dp + (i * de) as u64))?;
-                self.gpu.v5_cfg_euler(x_bf, v, n, &[], &[], zs, bf(to_bf(sched[i + 1] - sched[i])))?;
+                let v = self.run_pack_with(&pack, x_in, tp + (i * te) as u64, frames, LATENT_DIM, i, Some(dp + (i * de) as u64))?;
+                let dt = sched[i + 1] - sched[i];
+                if self.dit_f16 {
+                    self.gpu.v5_cfg_euler_f32(x32, x16, v, n, &[], &[], zs, dt, false)?;
+                } else {
+                    self.gpu.v5_cfg_euler(x_bf, v, n, &[], &[], zs, bf(to_bf(dt)))?;
+                }
                 times.dit_calls += 1;
             }
-            from_bytes(&self.gpu.read_raw(x_bf, n * 2)?)
+            self.final_latent(x_bf, x32, n)?
         } else {
-            self.sample_rf(req, frames, x_bf, text_kv, untag_kv, spk, voice_kv, style_kv, prefix_kv.as_ref(), target_start, times)?
+            self.sample_rf(req, frames, (x_bf, x16, x32), text_kv, untag_kv, spk, voice_kv, style_kv, prefix_kv.as_ref(), target_start, times)?
         };
         times.sample += t.elapsed().as_secs_f64() * 1e3;
-        self.trace_host("z", as_bytes(&z));
+        if self.trace.is_some() {
+            self.trace_host("z", &z.bytes());
+        }
         Ok(z)
     }
 
-    /// rf.sample_euler_rf_cfg (independent CFG, Euler, CFG-Zero*) for one row.
+    /// The state of the RF and MeanFlow samplers after the last step.
+    fn final_latent(&self, x_bf: u64, x32: u64, n: usize) -> Result<Latent> {
+        Ok(if self.dit_f16 {
+            Latent { values: from_bytes(&self.gpu.read_raw(x32, n * 4)?), bf16: false }
+        } else {
+            Latent::from_bf16(&from_bytes::<u16>(&self.gpu.read_raw(x_bf, n * 2)?))
+        })
+    }
+
+    /// rf.sample_euler_rf_cfg (independent CFG, Euler, CFG-Zero*) for one row. `x`: the buffers holding the noise,
+    /// (bf16 state, FP16 plan input, f32 state); the last two only for a plan in FP16.
     #[allow(clippy::too_many_arguments)]
-    fn sample_rf(&mut self, req: &V5Request, frames: usize, x_bf: u64, text_kv: &Kv, untag_kv: Option<&Kv>,
+    fn sample_rf(&mut self, req: &V5Request, frames: usize, x: (u64, u64, u64), text_kv: &Kv, untag_kv: Option<&Kv>,
                  spk: Option<(u64, u64, usize)>, voice_kv: Option<&Kv>, style_kv: Option<&Kv>, prefix_kv: Option<&Kv>,
-                 target_start: usize, times: &mut V5Times) -> Result<Vec<u16>> {
+                 target_start: usize, times: &mut V5Times) -> Result<Latent> {
+        let (x_bf, x16, x32) = x;
         let g = &req.guidance;
         let steps = req.steps.max(1);
         let schedule = crate::pipeline::t_schedule(steps, req.sway.unwrap_or(0.0) as f32);
@@ -1234,38 +1315,43 @@ impl V5Pipeline {
                 }
             };
             let pack = &packs[pos].1;
-            let v = self.run_pack(pack, x_bf, mods + (j * rb) as u64, frames, LATENT_DIM, times.dit_calls)?;
+            let v = self.run_pack(pack, if self.dit_f16 { x16 } else { x_bf }, mods + (j * rb) as u64, frames, LATENT_DIM, times.dit_calls)?;
             times.dit_calls += 1;
             let coefs: Vec<f32> = names.iter().map(|&nm| if nm == "tag" { tag_coefs[i] as f32 } else {
                 scales.iter().find(|s| s.0 == nm).unwrap().1 as f32
             }).collect();
             let zero: Vec<bool> = names.iter().map(|&nm| nm != "tag").collect();
-            let dt = bf(to_bf(schedule[i + 1] - schedule[i]));
+            let dt = schedule[i + 1] - schedule[i];
+            let dt = if self.dit_f16 { dt } else { bf(to_bf(dt)) };
             if self.trace.is_some() {
                 let mut rec: Vec<f32> = vec![dt];
                 rec.extend(coefs.iter().zip(&zero).flat_map(|(&c, &z)| [c, if z { 1.0 } else { 0.0 }]));
                 self.trace_host(&format!("cfg{}", times.dit_calls - 1), as_bytes(&rec));
             }
-            self.gpu.v5_cfg_euler(x_bf, v, n, &coefs, &zero, zs, dt)?;
+            if self.dit_f16 {
+                self.gpu.v5_cfg_euler_f32(x32, x16, v, n, &coefs, &zero, zs, dt, true)?;
+            } else {
+                self.gpu.v5_cfg_euler(x_bf, v, n, &coefs, &zero, zs, dt)?;
+            }
         }
-        Ok(from_bytes(&self.gpu.read_raw(x_bf, n * 2)?))
+        self.final_latent(x_bf, x32, n)
     }
 
     /// InferenceRuntime._decode + _decode_candidates for one row: decode (a continuation with one second of
     /// its history as left context), keep up to the flattening point, trim a continuation's leading silence.
     /// Returns (audio, kept latent, hit_cutoff).
-    fn decode(&mut self, req: &V5Request, z: &[u16], frames: usize, target_samples: usize, history: &[f32])
+    fn decode(&mut self, req: &V5Request, z: &Latent, frames: usize, target_samples: usize, history: &[f32])
               -> Result<(Vec<f32>, Vec<f32>, bool)> {
         let hop = self.info.hop;
         let sr = self.info.sample_rate;
         let hist_frames = history.len() / LATENT_DIM;
         let ctx = hist_frames.min(FRAMES_PER_SECOND);
         let mut lat: Vec<f32> = Vec::with_capacity((ctx + frames) * LATENT_DIM);
-        lat.extend(history[(hist_frames - ctx) * LATENT_DIM..].iter().map(|&v| bf(to_bf(v))));
-        lat.extend(z[..frames * LATENT_DIM].iter().map(|&b| bf(b)));
+        lat.extend(history[(hist_frames - ctx) * LATENT_DIM..].iter().map(|&v| z.round(v)));
+        lat.extend_from_slice(&z.values[..frames * LATENT_DIM]);
         let decoded = self.codec.decode(&self.gpu, &lat, ctx + frames, &mut self.scratch)?;
         let mut audio = decoded[ctx * hop..].to_vec();
-        let flat = find_flattening_point(z, frames, 20, 0.05, 0.1);
+        let flat = flattening_point(&z.values, frames, 20, 0.05, 0.1, |v| z.round(v));
         let flat_samples = flat * hop;
         let kept = if flat_samples > 0 { target_samples.min(flat_samples) } else { target_samples };
         let trimmed_early = kept < target_samples;
@@ -1273,7 +1359,7 @@ impl V5Pipeline {
         let tail = silence_seconds(&audio, sr, -40.0, true);
         let hit_cutoff = !trimmed_early && tail < 0.06;
         let kept_frames = frames.min(kept.div_ceil(hop)).max(1);
-        let mut kept_lat: Vec<f32> = z[..kept_frames * LATENT_DIM].iter().map(|&b| bf(b)).collect();
+        let mut kept_lat = z.values[..kept_frames * LATENT_DIM].to_vec();
         if let Some(gap) = req.gap_max.filter(|_| hist_frames > 0 && kept_frames > 1) {
             let head = silence_seconds(&audio, sr, -42.0, false);
             let keep = 0.06f64.max(gap - req.tail_seconds.max(0.0));

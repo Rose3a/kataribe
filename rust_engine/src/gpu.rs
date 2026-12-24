@@ -21,6 +21,11 @@ pub struct Cuda {
     concat_kv: CudaFunction,
     v5_zero: CudaFunction,
     v5_euler: CudaFunction,
+    /// the same steps for a DiT plan in FP16
+    cast16: CudaFunction,
+    v5_zero_f16: CudaFunction,
+    v5_euler_f32: CudaFunction,
+    pdd_euler_f16: CudaFunction,
 }
 
 pub struct Gpu {
@@ -42,7 +47,12 @@ impl Gpu {
         let concat_kv = module.load_function("concat_kv_layers")?;
         let v5_zero = module.load_function("v5_zero_scales")?;
         let v5_euler = module.load_function("v5_cfg_euler")?;
-        Ok(Gpu { cuda: Some(Cuda { ctx, stream, euler, cfg_zero_scales, euler_zero, scale, pdd_euler, concat_kv, v5_zero, v5_euler }) })
+        let cast16 = module.load_function("cast16")?;
+        let v5_zero_f16 = module.load_function("v5_zero_scales_f16")?;
+        let v5_euler_f32 = module.load_function("v5_cfg_euler_f32")?;
+        let pdd_euler_f16 = module.load_function("pdd_euler_step_f16")?;
+        Ok(Gpu { cuda: Some(Cuda { ctx, stream, euler, cfg_zero_scales, euler_zero, scale, pdd_euler, concat_kv, v5_zero, v5_euler,
+                                   cast16, v5_zero_f16, v5_euler_f32, pdd_euler_f16 }) })
     }
 
     /// Host memory only (ONNX Runtime backends). No CUDA driver is touched.
@@ -219,6 +229,58 @@ impl Gpu {
             b.arg(coef);
         }
         b.arg(&mask).arg(&z_scales).arg(&dt);
+        unsafe { b.launch(cfg)? };
+        Ok(())
+    }
+
+    /// n bf16 values at `p` to FP16 in place (`to_f16`), or back.
+    pub fn cast16(&self, p: u64, n: usize, to_f16: bool) -> Result<()> {
+        let c = self.cuda();
+        let (n64, dir) = (n as i64, to_f16 as i32);
+        let cfg = LaunchConfig { grid_dim: ((n as u64).div_ceil(256).max(1) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = c.stream.launch_builder(&c.cast16);
+        b.arg(&p).arg(&p).arg(&n64).arg(&dir);
+        unsafe { b.launch(cfg)? };
+        Ok(())
+    }
+
+    /// `v5_cfg_euler` for a DiT plan in FP16: `v` holds FP16 rows, the state `x` is f32 and the step is computed in
+    /// f32. `x16` gets the plan's next input, through bf16 when `via_bf16` (the RF sampler).
+    #[allow(clippy::too_many_arguments)]
+    pub fn v5_cfg_euler_f32(&self, x: u64, x16: u64, v: u64, n: usize, coefs: &[f32], zero: &[bool], z_scales: u64, dt: f32,
+                            via_bf16: bool) -> Result<()> {
+        assert!(coefs.len() <= 5 && coefs.len() == zero.len());
+        let c = self.cuda();
+        let mut kk = [0f32; 5];
+        kk[..coefs.len()].copy_from_slice(coefs);
+        let mask: i32 = zero.iter().enumerate().map(|(i, &z)| (z as i32) << i).sum();
+        let (n64, k, via) = (n as i64, coefs.len() as i32, via_bf16 as i32);
+        if mask != 0 {
+            let red = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut rb = c.stream.launch_builder(&c.v5_zero_f16);
+            rb.arg(&v).arg(&n64).arg(&k).arg(&mask).arg(&z_scales);
+            unsafe { rb.launch(red)? };
+        }
+        let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = c.stream.launch_builder(&c.v5_euler_f32);
+        b.arg(&x).arg(&x16).arg(&v).arg(&n64).arg(&k);
+        for coef in &kk {
+            b.arg(coef);
+        }
+        b.arg(&mask).arg(&z_scales).arg(&dt).arg(&via);
+        unsafe { b.launch(cfg)? };
+        Ok(())
+    }
+
+    /// `pdd_euler_step` for a DiT plan in FP16; `x16` gets the plan's next input.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pdd_euler_step_f16(&self, x_f32: u64, x_bf16: u64, x16: u64, v_all: u64, n_elems: usize,
+                              num_heads: i32, head_idx: i32, dt: f32, first_step: bool) -> Result<()> {
+        let c = self.cuda();
+        let (n64, first) = (n_elems as i64, first_step as i32);
+        let cfg = LaunchConfig { grid_dim: ((n_elems as u32).div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut b = c.stream.launch_builder(&c.pdd_euler_f16);
+        b.arg(&x_f32).arg(&x_bf16).arg(&x16).arg(&v_all).arg(&n64).arg(&num_heads).arg(&head_idx).arg(&dt).arg(&first);
         unsafe { b.launch(cfg)? };
         Ok(())
     }

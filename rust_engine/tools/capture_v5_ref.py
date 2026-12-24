@@ -117,7 +117,7 @@ def install_hooks():
     orig_call = trt_v5.V5TrtAdapter.__call__
 
     def dit_call(self, x_t, t, conditions, latent_mask, delta_t=None, context_kv=None):
-        out = orig_call(self, x_t, t, conditions, latent_mask, delta_t=delta_t, context_kv=context_kv)
+        result = out = orig_call(self, x_t, t, conditions, latent_mask, delta_t=delta_t, context_kv=context_kv)
         i = REC.next("dit")
         # the packed context (mask, k, v, rope) that _run received: the newest prepared entry
         cached = next(reversed(self.prepared.values()))
@@ -132,7 +132,13 @@ def install_hooks():
             REC.put(f"ctx{j}.rope_cos", rope_cos)
             REC.put(f"ctx{j}.rope_sin", rope_sin)
         REC.meta.setdefault("dit_ctx", []).append(REC.ctx_seen[key])
-        REC.put(f"dit{i}.x", x_t)
+        # what the plan saw: a FP16 plan (trt_v5.FP16_BASE) gets x and the adaLN rows cast, and its FP16 output comes
+        # back as FP32 (so .half() here is exact)
+        f16 = getattr(self.engine, "fp16", False)
+        plan_in = (lambda n, v: v.to(self.engine.input_dtypes[n])) if f16 else (lambda n, v: v)
+        out = out.half() if f16 else out
+        REC.meta["dit_f16"] = bool(f16)
+        REC.put(f"dit{i}.x", plan_in("x", x_t))
         if delta_t is not None:
             REC.put(f"dit{i}.delta_t", delta_t)
         REC.put(f"dit{i}.t", t)
@@ -145,8 +151,8 @@ def install_hooks():
                 idx = state["n"] - 1
                 wide = state["by_batch"].get(int(t.shape[0]))
                 if wide is not None and idx >= 0:
-                    REC.put(f"dit{i}.mod", wide[idx])
-        return out
+                    REC.put(f"dit{i}.mod", plan_in("t", wide[idx]))
+        return result
 
     trt_v5.V5TrtAdapter.__call__ = dit_call
 

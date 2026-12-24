@@ -889,12 +889,19 @@ pub fn leading_silence_seconds(samples: &[f32], rate: usize) -> f64 {
 /// inference_runtime.find_flattening_point on a bf16 latent (T, D).
 /// Uses O(T * D) per-frame prefix sums instead of an O(T * window * D) inner scan.
 pub fn find_flattening_point(latent: &[u16], t_len: usize, window: usize, std_thr: f32, mean_thr: f32) -> usize {
+    let values: Vec<f32> = latent.iter().map(|&b| bf(b)).collect();
+    flattening_point(&values, t_len, window, std_thr, mean_thr, |v| bf(to_bf(v)))
+}
+
+/// The same for a latent of any dtype: `round` rounds to it (statistics and thresholds are compared in that dtype).
+pub fn flattening_point(latent: &[f32], t_len: usize, window: usize, std_thr: f32, mean_thr: f32,
+                        round: impl Fn(f32) -> f32) -> usize {
     if t_len == 0 || window == 0 {
         return t_len;
     }
     let d = LATENT_DIM;
-    let std_thr = bf(to_bf(std_thr)); // the python float is compared in the latent dtype
-    let mean_thr = bf(to_bf(mean_thr));
+    let std_thr = round(std_thr); // the python float is compared in the latent dtype
+    let mean_thr = round(mean_thr);
     let mut pref_sum = Vec::with_capacity(t_len + 1);
     let mut pref_sq = Vec::with_capacity(t_len + 1);
     pref_sum.push(0.0f64);
@@ -903,8 +910,8 @@ pub fn find_flattening_point(latent: &[u16], t_len: usize, window: usize, std_th
     for t in 0..t_len {
         let mut rs = 0.0f64;
         let mut rq = 0.0f64;
-        for &bits in &latent[t * d..(t + 1) * d] {
-            let v = bf(bits) as f64;
+        for &v in &latent[t * d..(t + 1) * d] {
+            let v = v as f64;
             rs += v;
             rq += v * v;
         }
@@ -921,7 +928,7 @@ pub fn find_flattening_point(latent: &[u16], t_len: usize, window: usize, std_th
         let mean = sum / n;
         let var = (sq / n - mean * mean).max(0.0);
         let std = var.sqrt() as f32;
-        if bf(to_bf(std)) < std_thr && bf(to_bf(mean as f32)).abs() < mean_thr {
+        if round(std) < std_thr && round(mean as f32).abs() < mean_thr {
             return i;
         }
     }

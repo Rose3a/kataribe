@@ -53,11 +53,22 @@ fn f32_diff(a: &[f32], b: &[f32]) -> (f32, f64) {
 }
 
 fn show_bf16(name: &str, got: &[u8], want: &[u8]) -> String {
+    show_16(name, got, want, false)
+}
+
+/// bf16 values, or FP16 ones (`f16`: what a DiT plan in FP16 takes and returns)
+fn show_16(name: &str, got: &[u8], want: &[u8], f16: bool) -> String {
     let (g, w): (Vec<u16>, Vec<u16>) = (from_bytes(got), from_bytes(want));
     if g.len() != w.len() {
         return format!("{name}: size {} vs {}", g.len(), w.len());
     }
-    let (mism, maxd, rel) = bf16_diff(&g, &w);
+    let (mism, maxd, rel) = if f16 {
+        let wide = |v: &[u16]| -> Vec<f32> { v.iter().map(|&b| half::f16::from_bits(b).to_f32()).collect() };
+        let (m, r) = f32_diff(&wide(&g), &wide(&w));
+        (g.iter().zip(&w).filter(|(x, y)| x != y).count(), m, r)
+    } else {
+        bf16_diff(&g, &w)
+    };
     if mism == 0 { format!("{name}=exact") } else { format!("{name}: {mism}/{} differ rel {rel:.2e} max {maxd:.2e}", g.len()) }
 }
 
@@ -269,29 +280,41 @@ pub fn run(capture_dir: &Path, model_dir: &Path, replay: bool) -> Result<()> {
         let rust_calls = (0..).take_while(|i| trace.contains_key(&format!("dit{i}.out"))).count();
         let skip_py = ctx_of.len().saturating_sub(rust_calls);
         let skip_rs = rust_calls.saturating_sub(ctx_of.len());
+        let f16 = p.dit_f16;
+        if f16 != meta["dit_f16"].as_bool().unwrap_or(false) {
+            bail!("the capture and dit.plan are of different types (FP16 / bf16): capture again or export the model again");
+        }
+        // a plan in FP16 is stepped in f32, which the recording has only at both ends: the state from Python's noise
+        // through every recorded velocity
+        let state = p.gpu.alloc(cap.get("noise0")?.numel() * 4)?;
+        if f16 {
+            p.gpu.write_raw(state.ptr(&p.gpu), as_bytes(&cap.get("noise0")?.f32s()))?;
+        }
         for i in 0..rust_calls.min(ctx_of.len()) {
             let (pi, ri) = (i + skip_py, i + skip_rs);
             let c = ctx_of[pi];
             let mut parts = Vec::new();
             let pmod = if cap.has(&format!("dit{pi}.mod")) { cap.get(&format!("dit{pi}.mod"))? } else { cap.get(&format!("dit{pi}.t"))? };
             let rb = trace[&format!("dit{ri}.mod")].len();
-            parts.push(show_bf16("mod", &trace[&format!("dit{ri}.mod")], &pmod.data[..rb]));
+            parts.push(if p.info.meanflow { show_f32("t", &trace[&format!("dit{ri}.mod")], &pmod.data[..rb]) } else {
+                show_16("mod", &trace[&format!("dit{ri}.mod")], &pmod.data[..rb], f16)
+            });
             let px = cap.get(&format!("dit{pi}.x"))?;
             let xb = trace[&format!("dit{ri}.x")].len();
-            parts.push(show_bf16("x", &trace[&format!("dit{ri}.x")], &px.data[..xb]));
+            parts.push(show_16("x", &trace[&format!("dit{ri}.x")], &px.data[..xb], f16));
             let pk = cap.get(&format!("ctx{c}.k"))?;
             if trace[&format!("dit{ri}.ctx_k")].len() == pk.data.len() {
-                parts.push(show_bf16("ctx_k", &trace[&format!("dit{ri}.ctx_k")], &pk.data));
-                parts.push(show_bf16("ctx_v", &trace[&format!("dit{ri}.ctx_v")], &cap.get(&format!("ctx{c}.v"))?.data));
+                parts.push(show_16("ctx_k", &trace[&format!("dit{ri}.ctx_k")], &pk.data, f16));
+                parts.push(show_16("ctx_v", &trace[&format!("dit{ri}.ctx_v")], &cap.get(&format!("ctx{c}.v"))?.data, f16));
             } else {
                 parts.push(format!("ctx {:?}", pk.shape));
             }
             let pr = cap.get(&format!("ctx{c}.rope_cos"))?;
             let rr = &trace[&format!("dit{ri}.rope_cos")];
             parts.push(show_f32("rope", rr, &pr.data[..rr.len()]));
-            parts.push(show_bf16("out", &trace[&format!("dit{ri}.out")], &cap.get(&format!("dit{pi}.out"))?.data));
+            parts.push(show_16("out", &trace[&format!("dit{ri}.out")], &cap.get(&format!("dit{pi}.out"))?.data, f16));
             // the guidance + Euler step on Python's x and velocities, against Python's next x
-            if let (Some(rec), true) = (trace.get(&format!("cfg{ri}")), pi + 1 < ctx_of.len()) {
+            if let (Some(rec), true) = (trace.get(&format!("cfg{ri}")), f16 || pi + 1 < ctx_of.len()) {
                 let rec: Vec<f32> = from_bytes(rec);
                 let dt = rec[0];
                 let coefs: Vec<f32> = rec[1..].chunks(2).map(|c| c[0]).collect();
@@ -302,10 +325,19 @@ pub fn run(capture_dir: &Path, model_dir: &Path, replay: bool) -> Result<()> {
                     let xbuf = p.gpu.upload(&px.data[..xb])?;
                     let vbuf = p.gpu.upload(&pout.data)?;
                     let zs = p.gpu.alloc(64)?;
-                    p.gpu.v5_cfg_euler(xbuf.ptr(&p.gpu), vbuf.ptr(&p.gpu), n, &coefs, &zero, zs.ptr(&p.gpu), dt)?;
-                    let got = p.gpu.read_raw(xbuf.ptr(&p.gpu), xb)?;
-                    let next = cap.get(&format!("dit{}.x", pi + 1))?;
-                    parts.push(show_bf16("step", &got, &next.data[..xb]));
+                    let (x, v) = (xbuf.ptr(&p.gpu), vbuf.ptr(&p.gpu));
+                    if f16 {
+                        p.gpu.v5_cfg_euler_f32(state.ptr(&p.gpu), x, v, n, &coefs, &zero, zs.ptr(&p.gpu), dt, true)?;
+                    } else {
+                        p.gpu.v5_cfg_euler(x, v, n, &coefs, &zero, zs.ptr(&p.gpu), dt)?;
+                    }
+                    if pi + 1 < ctx_of.len() {
+                        let next = cap.get(&format!("dit{}.x", pi + 1))?;
+                        parts.push(show_16("step", &p.gpu.read_raw(x, xb)?, &next.data[..xb], f16));
+                    } else {
+                        let z = cap.get(&format!("decode{last}.latents"))?;
+                        parts.push(show_f32("last step", &p.gpu.read_raw(state.ptr(&p.gpu), n * 4)?, as_bytes(&z.f32s())));
+                    }
                 } else {
                     parts.push(format!("step: rows {} vs {}", coefs.len() + 1, pout.data.len() / xb));
                 }
@@ -314,7 +346,8 @@ pub fn run(capture_dir: &Path, model_dir: &Path, replay: bool) -> Result<()> {
         }
         let zk = format!("decode{last}.latents");
         if cap.has(&zk) {
-            parts = vec![show_bf16("z", &trace["z"], &cap.get(&zk)?.data)];
+            let pz = cap.get(&zk)?;
+            parts = vec![if pz.dtype == safetensors::Dtype::F32 { show_f32("z", &trace["z"], &pz.data) } else { show_bf16("z", &trace["z"], &pz.data) }];
             let pa = cap.get(&format!("decode{last}.audio"))?.f32s();
             let ra: Vec<f32> = from_bytes(&trace["audio"]);
             let n = ra.len().min(pa.len());

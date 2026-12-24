@@ -50,6 +50,11 @@ impl Model {
         }
     }
 
+    /// Whether an input or output of a TensorRT plan is FP16.
+    pub fn is_f16(&self, name: &str) -> bool {
+        matches!(self, Model::Trt(e) if e.io(name).is_some_and(|io| matches!(io.dtype, crate::trt::DType::F16)))
+    }
+
     /// Largest size of `axis` the model accepts (TensorRT profile max; unlimited for ONNX Runtime).
     pub fn max_dim(&self, name: &str, axis: usize) -> Option<i64> {
         match self {
