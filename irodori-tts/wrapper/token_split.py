@@ -292,9 +292,15 @@ def _encode_low(low, text: str) -> list[tuple[int, int, int]]:
 # アプリには同梱しない。モデルを読み込むたびに、v5_split_dict.py が新しい版を .cache に取ってくる。
 V5_SPLITS_PATH = (Path(__file__).resolve().parents[2] / ".cache" / "irodori-v5-split-dict"
                   / "v5_token_splits.tsv")
+# 語の頭の ▁ は、前に空白がある形のトークン（英語の文の途中の「▁MySQL」など）を指す
+SPACE_MARK = "\u2581"
+# 空白の直後の日本語が「▁送料無料」のように 1 つのトークンになると、v5 はほぼ学習していないので崩れる。
+# 辞書を当てるときは、こうしたトークンを ▁ と残りに切り離す（普通の「▁＋語」と同じ形。2026-12-21）
+_JAPANESE_CHAR = "\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u3005\u30fc"
+_SPACE_JAPANESE = re.compile(rf"\s[{_JAPANESE_CHAR}]")
 _V5_SPLITS: dict[str, tuple[str, ...]] | None = None
 # 下の 2 つは辞書から作るので、作った元の辞書も一緒に覚えておき、辞書が替わったら作り直す。
-_V5_PATTERN: tuple[dict, re.Pattern] | None = None  # (辞書, 分ける語のどれかに当たる正規表現)
+_V5_PATTERN: tuple[dict, dict, re.Pattern] | None = None  # (辞書, 置き換え表, その語のどれかに当たる正規表現)
 # id(元のトークナイザ) -> (元のトークナイザ, 辞書, 区切りを付けない写し, {語のトークンの id: ((片の id, 文字数), ...)})
 _LISTED_CACHE: dict[int, tuple[object, dict, object, dict[int, tuple[tuple[int, int], ...]]]] = {}
 
@@ -318,6 +324,68 @@ def parse_v5_splits(text: str, name: str) -> dict[str, tuple[str, ...]]:
     if not splits:
         raise ValueError(f"{name} に語が 1 つもありません")
     return splits
+
+
+V5_RESPELLINGS_PATH = V5_SPLITS_PATH.with_name("v5_respellings.tsv")
+_V5_RESPELLINGS: dict[str, str] | None = None
+_V5_RESPELL_PATTERN: tuple[dict, re.Pattern] | None = None  # (置き換え表, その語のどれかに当たる正規表現)
+
+
+def load_v5_respellings(path: Path = V5_RESPELLINGS_PATH) -> dict[str, str]:
+    """v5 の置き換え表のファイルを読む。無ければ空。"""
+    return parse_v5_respellings(path.read_text(encoding="utf-8"), path.name) if path.exists() else {}
+
+
+def parse_v5_respellings(text: str, name: str) -> dict[str, str]:
+    """v5 の置き換え表（英字の語 → 読ませるつづり）。分けても言えない英字の語を、英語のまま言えるつづりに替える。"""
+    table: dict[str, str] = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        columns = line.split("\t")
+        word, spelling = columns[0].strip(), columns[1].strip() if len(columns) > 1 else ""
+        if not word or not spelling or word == spelling:
+            raise ValueError(f"{name} の {number} 行目: 語<TAB>読ませるつづり の形で書いてください")
+        table[word] = spelling
+    if not table:
+        raise ValueError(f"{name} に語が 1 つもありません")
+    return table
+
+
+def v5_respellings() -> dict[str, str]:
+    """いま使う置き換え表。決まり方は v5_splits と同じ。"""
+    return reload_v5_respellings() if _V5_RESPELLINGS is None else _V5_RESPELLINGS
+
+
+def reload_v5_respellings() -> dict[str, str]:
+    """手元（.cache）の置き換え表を読み直して使う。無いか読めなければ空。"""
+    table: dict[str, str] = {}
+    try:
+        table = load_v5_respellings(V5_RESPELLINGS_PATH)
+    except (OSError, ValueError) as exc:
+        print(f"手元の v5 の置き換え表を読めません: {exc}", file=sys.stderr)
+    use_v5_respellings(table)
+    return table
+
+
+def use_v5_respellings(table: dict[str, str]) -> None:
+    """使う置き換え表を替える。use_v5_splits と同じく、合成していないときに呼ぶ。"""
+    global _V5_RESPELLINGS
+    _V5_RESPELLINGS = table
+
+
+def _respell(text: str) -> str:
+    """置き換え表の語を、前後が英数字でない所だけ置き換える。[...] / <...> のタグの中は替えない。"""
+    global _V5_RESPELL_PATTERN
+    table = v5_respellings()
+    if not table:
+        return text
+    made = _V5_RESPELL_PATTERN
+    if made is None or made[0] is not table:
+        words = "|".join(re.escape(w) for w in sorted(table, key=len, reverse=True))
+        made = _V5_RESPELL_PATTERN = (table, re.compile(rf"(?<![A-Za-z0-9])(?:{words})(?![A-Za-z0-9])"))
+    in_tag = _tag_char_mask(text)
+    return made[1].sub(lambda m: m.group(0) if in_tag and any(in_tag[m.start():m.end()]) else table[m.group(0)], text)
 
 
 def v5_splits() -> dict[str, tuple[str, ...]]:
@@ -345,15 +413,13 @@ def use_v5_splits(splits: dict[str, tuple[str, ...]]) -> None:
 def _mentions_v5_split(text: str) -> bool:
     """文に辞書の語が出てくるか（出てこなければ元の処理のままエンコードする）。"""
     global _V5_PATTERN
-    splits, made = v5_splits(), _V5_PATTERN
-    if not splits:
-        return False
-    if made is None or made[0] is not splits:
-        # 語の頭の ▁ は、前に空白がある形のトークン（英語の文の途中の「▁HashMap」など）を指す。文の中では空白
-        words = {w.removeprefix("\u2581") for w in splits}
+    splits, table, made = v5_splits(), v5_respellings(), _V5_PATTERN
+    if made is None or made[0] is not splits or made[1] is not table:
+        words = {w.removeprefix(SPACE_MARK) for w in splits} | set(table)
+        words.discard("")
         pattern = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
-        made = _V5_PATTERN = (splits, re.compile(pattern))
-    return bool(made[1].search(text))
+        made = _V5_PATTERN = (splits, table, re.compile(pattern or r"(?!)"))  # 語が無ければ、何にも当たらない
+    return bool(made[2].search(text)) or bool(_SPACE_JAPANESE.search(text))
 
 
 def v5_list_applies(model_tokenizer_repo: str | None, model_generation: str | None) -> bool:
@@ -389,6 +455,22 @@ def _listed_for(tokenizer):
                 out.extend((i, b - a) for i, (a, b) in zip(encoding.ids, encoding.offsets) if a != b)
             if sum(n for _, n in out) == len(word):
                 pieces[word_id] = tuple(out)
+        space_id = plain.token_to_id(SPACE_MARK)
+        japanese = re.compile(rf"[{_JAPANESE_CHAR}]")
+        for token, token_id in plain.get_vocab().items():
+            rest = token[1:]
+            if (space_id is None or token_id in pieces or not token.startswith(SPACE_MARK)
+                    or not rest or not japanese.match(rest)):
+                continue
+            rest_id = plain.token_to_id(rest)
+            if rest_id is not None:
+                tail = pieces.get(rest_id) or ((rest_id, len(rest)),)
+            else:
+                encoding = plain.encode(rest, add_special_tokens=False)
+                tail = tuple(part for i, (a, b) in zip(encoding.ids, encoding.offsets) if a != b
+                             for part in (pieces.get(i) or ((i, b - a),)))
+            if sum(n for _, n in tail) == len(rest):
+                pieces[token_id] = ((space_id, 1),) + tuple(tail)
         _LISTED_CACHE[key] = (tokenizer, splits, plain, pieces)
         return plain, pieces
 
@@ -528,7 +610,7 @@ def _encode_parts(hf_tokenizer, text: str) -> list[int]:
         if low is not None:
             ids.extend(_encode_low_preserving_tags(hf_tokenizer, low, part))
         elif listed is not None:
-            ids.extend(token_id for token_id, _, _, _ in _encode_listed(listed, part))
+            ids.extend(token_id for token_id, _, _, _ in _encode_listed(listed, _respell(part)))
         else:
             ids.extend(hf_tokenizer.encode(part, add_special_tokens=False))
     return ids
@@ -548,7 +630,7 @@ def split_token_groups(hf_tokenizer, text: str) -> list[int | None]:
         for part in text.split(SPLIT_MARK):
             if not part:
                 continue
-            spans = _encode_listed(listed, part)
+            spans = _encode_listed(listed, _respell(part))
             origins = sorted({origin for _, _, _, origin in spans if origin is not None})
             number = {origin: count + k for k, origin in enumerate(origins)}
             count += len(origins)

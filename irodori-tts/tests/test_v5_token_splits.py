@@ -16,20 +16,27 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "wrapper"))
 import token_split  # noqa: E402
 from token_split import (SPLIT_MARK, active_threshold, describe_tokens, find_tokenizer_json,  # noqa: E402
-                         load_v5_splits, split_token_groups, split_token_ids, v5_list_applies, v5_splits)
+                         load_v5_respellings, load_v5_splits, split_token_groups, split_token_ids, v5_list_applies,
+                         v5_respellings, v5_splits)
 
 REPO = token_split.DEFAULT_TOKENIZER_REPO
+RESPELLINGS = "RegExp\tRegEx\narXiv\tarchive\nPCIe\tPCI-E\nGOOGLE\tGoogle\n"
 DICTIONARY = """\
 対応致します\t対応|致します
 キン肉マン\tキン|肉|マン
 松本人志\t松本|人|志
 飲み放題付\t飲み放題|付
+スーパーコピー\tスーパー|コピー
+MySQL\tMy|SQL
+\u2581MySQL\t\u2581My|SQL
 """
 
 
 def setUpModule():
     unittest.addModuleCleanup(setattr, token_split, "_V5_SPLITS", token_split._V5_SPLITS)
     token_split.use_v5_splits(token_split.parse_v5_splits(DICTIONARY, "テスト用の辞書"))
+    unittest.addModuleCleanup(setattr, token_split, "_V5_RESPELLINGS", token_split._V5_RESPELLINGS)
+    token_split.use_v5_respellings(token_split.parse_v5_respellings(RESPELLINGS, "テスト用の置き換え表"))
 
 
 class DictionaryFileTests(unittest.TestCase):
@@ -55,6 +62,17 @@ class DictionaryFileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "1 行目"):
                     load_v5_splits(path)
             self.assertEqual(load_v5_splits(Path(tmp) / "none.tsv"), {})
+
+    def test_respellings_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "respell.tsv"
+            path.write_text("# メモ\n\narXiv\tarchive\t確かめた日\n", encoding="utf-8")
+            self.assertEqual(load_v5_respellings(path), {"arXiv": "archive"})
+            for bad in ("arXiv\n", "arXiv\tarXiv\n", "\tarchive\n"):
+                path.write_text(bad, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "1 行目"):
+                    load_v5_respellings(path)
+            self.assertEqual(load_v5_respellings(Path(tmp) / "none.tsv"), {})
 
     def test_applies_only_to_v5_without_the_threshold_override(self):
         with patch.dict(os.environ, {}, clear=False):
@@ -126,6 +144,14 @@ class RealTokenizerTests(unittest.TestCase):
         self.assertTrue(token_split._mentions_v5_split(text))
         self.assertEqual(self.tokens(self.ids(text, listed=True))[2:4], ["\u2581Hash", "Map"])
 
+    def test_without_a_dictionary_the_other_rules_still_apply(self):
+        # 分け方辞書をまだ取れていなくても、置き換え表と、空白の直後の日本語の切り離しは効く
+        self.use({})
+        self.assertEqual(self.ids("対応致します", listed=True), self.ids("対応致します"))
+        self.assertFalse(token_split._mentions_v5_split("対応致します"))
+        self.assertIn("\u2581archive", self.tokens(self.ids("The paper was posted on arXiv.", listed=True)))
+        self.assertEqual(self.tokens(self.ids("今日は 送料無料です", listed=True)), ["今日は", "\u2581", "送料無料", "です"])
+
     def test_tags_and_split_mark(self):
         text = "[laughing] 対応致します<whisper>キン肉マン</whisper>"
         listed = self.tokens(self.ids(text, listed=True))
@@ -146,6 +172,31 @@ class RealTokenizerTests(unittest.TestCase):
             written = clean_pasted_text(line.format("|".join(pieces)), preserve_tags=True)
             self.assertEqual(self.ids(written), self.ids(line.format(word), listed=True), word)
             self.assertNotEqual(self.ids(written), self.ids(line.format(word)), word)
+
+    def test_space_prefixed_token_and_respellings(self):
+        # 英語の文の途中の MySQL は「▁MySQL」の 1 トークン。▁ 付きの行で割る（文頭・日本語の中の MySQL は ▁ の無い行で割る）
+        self.assertEqual(self.tokens(self.ids("The site stores its data in MySQL.", listed=True))[-3:], ["\u2581My", "SQL", "."])
+        self.assertEqual(self.tokens(self.ids("MySQLで管理", listed=True)), ["My", "SQL", "で", "管理"])
+        # 置き換えは辞書を当てるときだけ。前後が英数字の所とタグの中は替えない
+        self.assertIn("\u2581archive", self.tokens(self.ids("The paper was posted on arXiv.", listed=True)))
+        self.assertNotIn("\u2581archive", self.tokens(self.ids("The paper was posted on arXiv.")))
+        joined = "".join(self.tokens(self.ids("RegExps と <soft>PCIe</soft>", listed=True)))
+        self.assertIn("RegExps", joined)
+        self.assertIn("PCI-E", joined)
+        self.assertIn("<soft>", joined)
+        self.assertIn("RegExp", "".join(self.tokens(self.ids("[RegExp] だけ", listed=True))))
+        for word, spelling in v5_respellings().items():
+            self.assertEqual("".join(self.tokens(self.ids(f"see {word}.", listed=True))).replace("\u2581", " "), f"see {spelling}.", word)
+
+    def test_space_before_japanese_is_detached(self):
+        # 空白の直後の日本語が 1 つのトークン（▁送料無料）になったら ▁ と残りに切り離す。残りには辞書も効く
+        self.assertEqual(self.tokens(self.ids("今日は 送料無料です", listed=True)), ["今日は", "\u2581", "送料無料", "です"])
+        self.assertEqual(self.tokens(self.ids("今日は 送料無料です")), ["今日は", "\u2581送料無料", "です"])
+        self.assertEqual(self.tokens(self.ids("楽天 スーパーコピー", listed=True))[1:], ["\u2581", "スーパー", "コピー"])
+        # 普通の「▁＋語」と英語の ▁ 付きの語、全角空白はそのまま
+        self.assertEqual(self.tokens(self.ids("朝は 天気", listed=True)), ["朝は", "\u2581", "天気"])
+        self.assertEqual(self.tokens(self.ids("are you sure?", listed=True)), ["are", "\u2581you", "\u2581sure", "?"])
+        self.assertEqual(self.tokens(self.ids("今日は\u3000送料無料", listed=True)), ["今日は", "\u3000", "送料無料"])
 
     def test_groups_follow_the_split_tokens(self):
         text = "対応致します。キン肉マン"

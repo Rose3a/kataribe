@@ -1,4 +1,4 @@
-"""v5 の分け方辞書の取得・更新（v5_split_dict.py）と、エンジンがそれを呼ぶ所の契約テスト。
+"""v5 の分け方辞書と置き換え表の取得・更新（v5_split_dict.py）と、エンジンがそれを呼ぶ所の契約テスト。
 
 取得先は手元に立てた HTTP サーバーに差し替える。外へは通信しない。
 """
@@ -21,12 +21,18 @@ import v5_split_dict  # noqa: E402
 
 OLD = "# メモ\nキン肉マン\tキン|肉|マン\t確かめた日\n"
 NEW = OLD + "対応致します\t対応|致します\t確かめた日\n"
+TABLE = "# メモ\nGOOGLE\tGoogle\t確かめた日\n"
 OLD_WORDS, NEW_WORDS = ["キン肉マン"], ["キン肉マン", "対応致します"]
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         server = self.server
+        if self.path.endswith("v5_respellings.tsv"):
+            self.send_response(200 if server.table else 404)
+            self.end_headers()
+            self.wfile.write(server.table)
+            return
         server.seen.append(self.headers.get("If-None-Match"))
         if server.status != 200:
             self.send_error(server.status)
@@ -52,7 +58,7 @@ class Handler(BaseHTTPRequestHandler):
 class LookupTests(unittest.TestCase):
     def setUp(self):
         self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
-        self.server.seen = []
+        self.server.seen, self.server.table = [], b""
         self.publish(NEW, '"new"')
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -62,9 +68,12 @@ class LookupTests(unittest.TestCase):
         self.path = Path(tmp.name) / "cache" / "v5_token_splits.tsv"
         self.state = self.path.with_name("state.json")
         self.addCleanup(setattr, token_split, "_V5_SPLITS", token_split._V5_SPLITS)
+        self.addCleanup(setattr, token_split, "_V5_RESPELLINGS", token_split._V5_RESPELLINGS)
         for item in (
             patch.object(token_split, "V5_SPLITS_PATH", self.path),
-            patch.object(v5_split_dict, "DICT_URL", f"http://127.0.0.1:{self.server.server_address[1]}/dict.tsv"),
+            patch.object(token_split, "V5_RESPELLINGS_PATH", self.path.with_name("v5_respellings.tsv")),
+            patch.object(v5_split_dict, "SOURCES", (v5_split_dict.SPLITS,)),
+            patch.object(v5_split_dict, "BASE_URL", f"http://127.0.0.1:{self.server.server_address[1]}/"),
             patch.dict(os.environ, {"no_proxy": "127.0.0.1"}),
         ):
             item.start()
@@ -108,7 +117,7 @@ class LookupTests(unittest.TestCase):
         self.load()
         self.publish(NEW, '"new"')
         lookup = v5_split_dict.Lookup(self.logs.append)
-        lookup._newer.result(10)  # もう届いている
+        lookup._files[0]._newer.result(10)  # もう届いている
         self.assertEqual(list(token_split.v5_splits()), OLD_WORDS)
         lookup.finish()
         self.assertEqual(list(token_split.v5_splits()), NEW_WORDS)
@@ -164,9 +173,9 @@ class LookupTests(unittest.TestCase):
             answer, stored = threading.Event(), threading.Event()
             self.addCleanup(answer.set)
 
-            def slow_fetch(etag, answer=answer):
+            def slow_fetch(url, etag, answer=answer):
                 answer.wait(10)
-                return fetch(etag)
+                return fetch(url, etag)
 
             def note_write(path, data, stored=stored):
                 write(path, data)
@@ -189,6 +198,21 @@ class LookupTests(unittest.TestCase):
         with patch.object(v5_split_dict, "_write", side_effect=PermissionError("書けない")):
             self.assertEqual(self.load(), NEW_WORDS)
         self.assertIn("書けない", self.logs[0])
+
+    def test_respellings_are_fetched_separately(self):
+        with patch.object(v5_split_dict, "SOURCES", (v5_split_dict.SPLITS, v5_split_dict.RESPELLINGS)):
+            self.assertEqual(self.load(), NEW_WORDS)  # 置き換え表が取れなくても、分け方辞書は使う
+            self.assertEqual(token_split.v5_respellings(), {})
+            self.assertIn("つづりを置き換えずに合成します", self.logs[-1])
+            self.server.table = TABLE.encode("utf-8")
+            self.assertEqual(self.load(), NEW_WORDS)
+            self.assertEqual(self.logs, ["v5 の置き換え表を取得しました（1 語）"])
+            self.assertEqual(token_split._respell("GOOGLEの話"), "Googleの話")
+            self.server.table, self.server.status = b"GOOGLE\tGOOGLE\n", 404  # 壊れた表では手元のものを使い続ける
+            self.assertEqual(self.load(), NEW_WORDS)
+            self.assertEqual(token_split.v5_respellings(), {"GOOGLE": "Google"})
+        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()),
+                         ["respellings_state.json", "state.json", "v5_respellings.tsv", self.path.name])
 
     def test_offline_uses_the_local_dictionary_only(self):
         with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}):
