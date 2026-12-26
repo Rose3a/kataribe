@@ -301,8 +301,8 @@ _SPACE_JAPANESE = re.compile(rf"\s[{_JAPANESE_CHAR}]")
 _V5_SPLITS: dict[str, tuple[str, ...]] | None = None
 # 下の 2 つは辞書から作るので、作った元の辞書も一緒に覚えておき、辞書が替わったら作り直す。
 _V5_PATTERN: tuple[dict, dict, re.Pattern] | None = None  # (辞書, 置き換え表, その語のどれかに当たる正規表現)
-# id(元のトークナイザ) -> (元のトークナイザ, 辞書, 区切りを付けない写し, {語のトークンの id: ((片の id, 文字数), ...)})
-_LISTED_CACHE: dict[int, tuple[object, dict, object, dict[int, tuple[tuple[int, int], ...]]]] = {}
+# id(元のトークナイザ) -> (元のトークナイザ, 辞書, 置き換え表, 区切りを付けない写し, {語のトークンの id: ((片の id, 文字数), ...)})
+_LISTED_CACHE: dict[int, tuple[object, dict, dict, object, dict[int, tuple[tuple[int, int], ...]]]] = {}
 
 
 def load_v5_splits(path: Path = V5_SPLITS_PATH) -> dict[str, tuple[str, ...]]:
@@ -375,7 +375,10 @@ def use_v5_respellings(table: dict[str, str]) -> None:
 
 
 def _respell(text: str) -> str:
-    """置き換え表の語を、前後が英数字でない所だけ置き換える。[...] / <...> のタグの中は替えない。"""
+    """置き換え表の語を、前後が英数字でない所だけ置き換える。[...] / <...> のタグの中は替えない。
+
+    ほかの字とつながった語の中（GOOGLEMAP）は、エンコードしてからトークンごとに替える（_listed_for）。
+    """
     global _V5_RESPELL_PATTERN
     table = v5_respellings()
     if not table:
@@ -430,11 +433,11 @@ def v5_list_applies(model_tokenizer_repo: str | None, model_generation: str | No
 
 def _listed_for(tokenizer):
     """(区切りを付けない写し, {語のトークンの id: 片}) 。Unigram でなく語彙に辞書の語が無ければ片は空。"""
-    key, splits = id(tokenizer), v5_splits()
+    key, splits, table = id(tokenizer), v5_splits(), v5_respellings()
     with _LOW_LOCK:
         entry = _LISTED_CACHE.get(key)
-        if entry is not None and entry[0] is tokenizer and entry[1] is splits:
-            return entry[2], entry[3]
+        if entry is not None and entry[0] is tokenizer and entry[1] is splits and entry[2] is table:
+            return entry[3], entry[4]
         from tokenizers import Tokenizer
         plain = Tokenizer.from_str(tokenizer.to_str())
         # 読み込んだモデルのトークナイザは固定長にパディングすることがあるので、写しは本文だけにする
@@ -455,6 +458,17 @@ def _listed_for(tokenizer):
                 out.extend((i, b - a) for i, (a, b) in zip(encoding.ids, encoding.offsets) if a != b)
             if sum(n for _, n in out) == len(word):
                 pieces[word_id] = tuple(out)
+        # 置き換え表の語が、ほかの字とつながった語の中でトークンになったとき（GOOGLEMAP → GOOGLE|MAP）は、
+        # そのトークンを替える（Google|MAP）。字の位置がずれないよう、長さの同じ置き換えだけ
+        for word, spelling in table.items():
+            for head in ("", SPACE_MARK):
+                word_id = plain.token_to_id(head + word)
+                if word_id is None or word_id in pieces or len(word) != len(spelling):
+                    continue
+                encoding = plain.encode(head + spelling, add_special_tokens=False)
+                out = [(i, b - a) for i, (a, b) in zip(encoding.ids, encoding.offsets) if a != b]
+                if sum(n for _, n in out) == len(head + word):
+                    pieces[word_id] = tuple(out)
         space_id = plain.token_to_id(SPACE_MARK)
         japanese = re.compile(rf"[{_JAPANESE_CHAR}]")
         for token, token_id in plain.get_vocab().items():
@@ -471,7 +485,7 @@ def _listed_for(tokenizer):
                              for part in (pieces.get(i) or ((i, b - a),)))
             if sum(n for _, n in tail) == len(rest):
                 pieces[token_id] = ((space_id, 1),) + tuple(tail)
-        _LISTED_CACHE[key] = (tokenizer, splits, plain, pieces)
+        _LISTED_CACHE[key] = (tokenizer, splits, table, plain, pieces)
         return plain, pieces
 
 
@@ -484,7 +498,7 @@ def _active_listed(hf_tokenizer):
 
 
 def _encode_listed(listed, text: str) -> list[tuple[int, int, int, int | None]]:
-    """辞書の語のトークンだけを片に割ってエンコードする。返り値は (id, 開始, 終わり, 割った元のトークンの番号 or None)。
+    """辞書の語のトークンだけを片に割り（置き換え表の語なら替え）てエンコードする。返り値は (id, 開始, 終わり, 割った元のトークンの番号 or None)。
 
     [...] / <...> のタグの中は割らない。
     """
@@ -498,7 +512,7 @@ def _encode_listed(listed, text: str) -> list[tuple[int, int, int, int | None]]:
             out.append((token_id, start, end, None))
             continue
         for part_id, length in parts:
-            out.append((part_id, start, start + length, index))
+            out.append((part_id, start, start + length, index if len(parts) > 1 else None))
             start += length
     return out
 

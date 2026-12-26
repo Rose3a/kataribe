@@ -188,6 +188,15 @@ class RealTokenizerTests(unittest.TestCase):
         for word, spelling in v5_respellings().items():
             self.assertEqual("".join(self.tokens(self.ids(f"see {word}.", listed=True))).replace("\u2581", " "), f"see {spelling}.", word)
 
+    def test_respelling_inside_a_joined_word(self):
+        # GOOGLEMAP → GOOGLE|MAP のように割れたら、GOOGLE のトークンだけを Google に替える
+        self.assertEqual(self.tokens(self.ids("GOOGLEMAP", listed=True)), ["Google", "MAP"])
+        self.assertEqual(self.tokens(self.ids("GOOGLEMAP")), ["GOOGLE", "MAP"])
+        self.assertEqual(self.tokens(self.ids("RegExps", listed=True)), ["RegExp", "s"])  # 長さが変わる置き換えは単独の語だけ
+        self.assertIn("GOOGLE", self.tokens(self.ids("[GOOGLEMAP] だけ", listed=True)))
+        with active_threshold(None, listed=True):
+            self.assertEqual(split_token_groups(self.hf, "GOOGLEMAP"), [None, None])
+
     def test_space_before_japanese_is_detached(self):
         # 空白の直後の日本語が 1 つのトークン（▁送料無料）になったら ▁ と残りに切り離す。残りには辞書も効く
         self.assertEqual(self.tokens(self.ids("今日は 送料無料です", listed=True)), ["今日は", "\u2581", "送料無料", "です"])
