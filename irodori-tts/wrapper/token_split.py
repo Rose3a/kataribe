@@ -311,15 +311,20 @@ def load_v5_splits(path: Path = V5_SPLITS_PATH) -> dict[str, tuple[str, ...]]:
 
 
 def parse_v5_splits(text: str, name: str) -> dict[str, tuple[str, ...]]:
-    """v5 の分け方辞書（語 → 片）。# の行と空行は飛ばす。片をつなげて語にならない行と、語が 1 つも無い辞書は誤り。"""
+    """v5 の分け方辞書（語 → 片）。# の行と空行は飛ばす。片をつなげて語（大文字小文字の違いは可）にならない行や無変化行、語が 1 つも無い辞書は誤り。"""
     splits: dict[str, tuple[str, ...]] = {}
     for number, line in enumerate(text.splitlines(), 1):
         if not line.strip() or line.startswith("#"):
             continue
         columns = line.split("\t")
-        word, pieces = columns[0].strip(), tuple(p for p in columns[1].strip().split("|") if p) if len(columns) > 1 else ()
-        if len(pieces) < 2 or "".join(pieces) != word:
-            raise ValueError(f"{name} の {number} 行目: 片をつなげると「{word}」になる 2 つ以上の片を | で区切って書いてください")
+        word = columns[0].strip()
+        raw_pieces = columns[1].strip().split("|") if len(columns) > 1 else []
+        pieces = tuple(raw_pieces) if raw_pieces and all(raw_pieces) else ()
+        joined = "".join(pieces)
+        if not word or not pieces or len(joined) != len(word) or joined.lower() != word.lower() or pieces == (word,):
+            raise ValueError(
+                f"{name} の {number} 行目: 片をつなげると「{word}」（大文字小文字の違い可）になる 1 つ以上の片を | で区切って書いてください"
+            )
         splits[word] = pieces
     if not splits:
         raise ValueError(f"{name} に語が 1 つもありません")

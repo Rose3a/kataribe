@@ -52,12 +52,23 @@ class DictionaryFileTests(unittest.TestCase):
     def test_comment_blank_and_bad_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "splits.tsv"
-            path.write_text("# メモ\n\nキン肉マン\tキン|肉|マン\t確かめた日\n", encoding="utf-8")
-            self.assertEqual(load_v5_splits(path), {"キン肉マン": ("キン", "肉", "マン")})
+            path.write_text(
+                "# メモ\n\nキン肉マン\tキン|肉|マン\t確かめた日\n"
+                "GOOGLE\tGoogle\t大文字小文字置換\nSOFTWARE\tSoft|ware\t正規化＋分割\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                load_v5_splits(path),
+                {
+                    "キン肉マン": ("キン", "肉", "マン"),
+                    "GOOGLE": ("Google",),
+                    "SOFTWARE": ("Soft", "ware"),
+                },
+            )
             path.write_text("# メモだけ\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "語が 1 つもありません"):
                 load_v5_splits(path)
-            for bad in ("キン肉マン\tキン|肉\n", "キン肉マン\tキン肉マン\n", "キン肉マン\n"):
+            for bad in ("キン肉マン\tキン|肉\n", "キン肉マン\tキン肉マン\n", "キン肉マン\tキン||肉|マン\n", "キン肉マン\n"):
                 path.write_text(bad, encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "1 行目"):
                     load_v5_splits(path)
@@ -143,6 +154,26 @@ class RealTokenizerTests(unittest.TestCase):
         self.use({"\u2581HashMap": ("\u2581Hash", "Map")})
         self.assertTrue(token_split._mentions_v5_split(text))
         self.assertEqual(self.tokens(self.ids(text, listed=True))[2:4], ["\u2581Hash", "Map"])
+
+    def test_case_replacement_and_case_split_in_dictionary(self):
+        # 1 トークンの大文字小文字置換と、正規化＋分割の両方が分け方辞書だけで効き、タグ内は保つ
+        self.addCleanup(token_split.use_v5_respellings, v5_respellings())
+        token_split.use_v5_respellings({})
+        self.use({
+            "GOOGLE": ("Google",),
+            "SOFTWARE": ("Soft", "ware"),
+            "\u2581DEFAULT": ("\u2581default",),
+        })
+        self.assertIn("Google", self.tokens(self.ids("昨日、GOOGLEの話", listed=True)))
+        self.assertIn("Google", self.tokens(self.ids("Many search on GOOGLE.", listed=True)))
+        soft_tokens = self.tokens(self.ids("昨日、SOFTWAREの話", listed=True))
+        self.assertIn("Soft", soft_tokens)
+        self.assertIn("ware", soft_tokens)
+        self.assertIn("\u2581default", self.tokens(self.ids("The DEFAULT setting", listed=True)))
+        tagged = self.tokens(self.ids("[GOOGLE]<whisper>SOFTWARE</whisper>", listed=True))
+        self.assertIn("GOOGLE", tagged)
+        self.assertIn("Soft", tagged)
+        self.assertIn("ware", tagged)
 
     def test_without_a_dictionary_the_other_rules_still_apply(self):
         # 分け方辞書をまだ取れていなくても、置き換え表と、空白の直後の日本語の切り離しは効く
