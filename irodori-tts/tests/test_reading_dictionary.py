@@ -259,7 +259,13 @@ class BuiltinReadingsTests(unittest.TestCase):
         self.assertEqual(convert("零落の一途"), "れいらくの一途")
 
     def test_shipped_file_loads(self):
-        from reading_dictionary import BUILTIN_READINGS
+        from reading_dictionary import BUILTIN_READINGS, READING_DICTIONARY
+        # 既定の READING_DICTIONARY からは切り離されており、合成・変換では自動適用しない
+        self.assertIsNone(READING_DICTIONARY.builtin)
+        self.assertEqual(
+            ReadingDictionary(Path(self.tmp.name) / "plain.json").convert("24kHzの英彦山と5G", english="off"),
+            "24kHzの英彦山と5G",
+        )
         self.assertEqual(BUILTIN_READINGS.apply("10kmの英彦山と5G"), "10キロメートルのひこさんとファイブジー")
         # モデルが漢字のまま読める語は入れない（一期一会）。中に残った見出し（隆盛）が当たる語は keep で漢字のまま
         self.assertEqual(BUILTIN_READINGS.apply("一期一会の旅で西郷隆盛の像を見た"), "一期一会の旅で西郷隆盛の像を見た")

@@ -188,7 +188,7 @@ class ReadingDictionary:
 
     def convert(self, text, english="katakana", kana_style="katakana", spacing="keep",
                 preserve_tags=False):
-        """ユーザー辞書を当て、残りに同梱の読み辞書を当て、残った英語をカナ読みにする。
+        """ユーザー辞書を当て、残った英語をカナ読みにする（builtin が渡されていれば先に当てる）。
 
         english は英語の読み方（off なら英字はそのまま残す、hiragana なら英語の
         読みだけひらがなにする）。kana_style="hiragana" なら、辞書と英語の読みを
@@ -282,6 +282,7 @@ class ReadingDictionary:
         return result + [(rest(text[start:]), False)]
 
 
+# 同梱の読み辞書（builtin_readings.json）はファイルとクラスを残しつつ、既定の変換からは切り離す。
+# 読みを変えたい語はユーザー辞書（user_dictionary.json）に登録して使う。
 BUILTIN_READINGS = BuiltinReadings()
-READING_DICTIONARY = ReadingDictionary(Path(__file__).resolve().parents[2] / "user_dictionary.json",
-                                       builtin=BUILTIN_READINGS)
+READING_DICTIONARY = ReadingDictionary(Path(__file__).resolve().parents[2] / "user_dictionary.json")
