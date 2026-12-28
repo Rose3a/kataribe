@@ -66,6 +66,7 @@ class StreamingDecode:
         # （None なら一度に）。TensorRT の codec は作業領域を長さぴったりで毎回確保するので、
         # 長文（18秒で約670MB）ほど VRAM を食い、長さが変わるたびに新しい塊が増えていた。
         self.chunk_frames = None
+        self.before = None      # デコードの前に呼ぶ（DiT だけが使う VRAM を手放す）
 
     @classmethod
     def install(cls, runtime):
@@ -81,6 +82,8 @@ class StreamingDecode:
         self.sink = None
 
     def __call__(self, latent):
+        if self.before is not None:
+            self.before()
         sink = self.sink
         total = latent.shape[1]
         if sink is None:

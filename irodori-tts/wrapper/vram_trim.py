@@ -79,7 +79,15 @@ def _move(module, device):
     素の Tensor は inference_mode(False) の中で動かしても結果は同じ。
     """
     with torch.inference_mode(False):
-        return module.to(device)
+        module.to(device)
+        if str(device) == "cpu":
+            # weight_norm の計算結果（パラメータではない weight）は .to() で動かず GPU に残る。
+            # 値は呼ぶたびに作り直されるので、一緒に出してよい（v5 の予備のデコーダで約 126MB）
+            for child in module.modules():
+                weight = vars(child).get("weight")
+                if isinstance(weight, torch.Tensor) and weight.is_cuda:
+                    child.weight = weight.to("cpu")
+        return module
 
 
 def _size(module):
@@ -217,6 +225,107 @@ def park_kv_projection(model, device):
     return swap.bytes
 
 
+class ScratchArena:
+    """DiT の plan と codec の plan が同じ場所を順番に使う作業領域。
+
+    別々に確保すると、DiT の分（v5 で 262MB）がデコード中も残り、返した場所に小さなテンソルが
+    入って次は新しい塊になる（予約だけで約 0.5GB 増えていた）。2 つは同じ stream で順に走るので
+    分け合える。持ったままにし、待機に入ったら IdleRelease が drop() で返す。
+    """
+
+    def __init__(self):
+        self.buffer = None
+
+    def take(self, size):
+        if self.buffer is None or self.buffer.numel() < size:
+            self.buffer = None
+            self.buffer = torch.empty(size, device="cuda", dtype=torch.uint8)
+        return self.buffer
+
+    def drop(self):
+        self.buffer = None
+
+
+def share_scratch(dit_engine, codec_engine=None):
+    """v5 の DiT と TensorRT の codec の作業領域を 1 つにまとめる。返り値は ScratchArena。
+
+    trt_codec.py は codec plan の鍵に入る（変えると全員の plan が作り直しになる）ので、
+    インスタンスの class を差し替える。24kHz のボコーダは自分の作業領域を持つので触らない。
+    """
+    from trt_codec import CodecEngine
+
+    arena = dit_engine.arena = ScratchArena()
+    if type(codec_engine) is not CodecEngine:
+        return arena
+
+    class SharedCodecEngine(CodecEngine):
+        def __call__(self, latent):  # CodecEngine.__call__ と同じ。違うのは作業領域の出どころだけ
+            latent = latent.to(device="cuda", dtype=torch.float16).contiguous()
+            context = self.context
+            if not context.set_input_shape("latent", tuple(latent.shape)):
+                raise ValueError(f"latent shape {tuple(latent.shape)} outside codec profile")
+            audio = torch.empty(tuple(context.get_tensor_shape("audio")), device="cuda", dtype=torch.float16)
+            scratch = arena.take(max(1, int(context.update_device_memory_size_for_shapes())))
+            context.set_device_memory(scratch.data_ptr(), scratch.numel())
+            context.set_tensor_address("latent", latent.data_ptr())
+            context.set_tensor_address("audio", audio.data_ptr())
+            if not context.execute_async_v3(torch.cuda.current_stream().cuda_stream):
+                raise RuntimeError("TensorRT codec execution failed")
+            return audio
+
+    codec_engine.__class__ = SharedCodecEngine
+    return arena
+
+
+DIT_SCRATCH_BYTES = 262 << 20  # v5 の DiT の作業領域。行の長さによらず同じ
+
+
+def codec_window(engine):
+    """v5 で、1 回にデコードするフレーム数。余白（前後 10）込みで DiT の作業領域に収まる長さにする。
+
+    フル版は 1 フレーム約 1.4MB なので 160（6.4秒）、収まる蒸留版は 300（12秒）。どちらも一度にデコード
+    した音とビット一致する。24kHz のボコーダは自分の作業領域を持ち、余白 10 では音が少し変わるので 300。
+    """
+    from trt_codec import CodecEngine
+
+    if type(engine) is not CodecEngine or not engine.context.set_input_shape("latent", (1, 320, 32)):
+        return 300
+    return 300 if int(engine.context.update_device_memory_size_for_shapes()) <= DIT_SCRATCH_BYTES else 160
+
+
+def host_token_embedding(model):
+    """v5 の読み上げ文のエンコーダの、文字の表（102,414 語 × 768、bf16 で 150MB）を CPU に置く。
+
+    1 行で引くのは数十〜数百行ぶんなので、CPU で引いて結果だけ GPU に送る（値は同じ）。CUDA Graph は
+    引いた結果を入力として受け取る。返り値は GPU から外した bytes。
+    """
+    embedding = model.pretrained_text_backbone.backbone.get_input_embeddings()
+    if type(embedding) is not torch.nn.Embedding or not embedding.weight.is_cuda:
+        return 0
+    table = embedding.weight.data.cpu()
+    # model.device はこの重みで決まるので、空のまま GPU に残す
+    embedding.weight.data = torch.empty(0, dtype=table.dtype, device=embedding.weight.device)
+    current = []
+    embedding.forward = lambda _ids: current[0]
+    graphed = model._encode_text_bucketed
+    is_graph = hasattr(graphed, "fn")
+    original = graphed.fn if is_graph else graphed
+
+    def encode(ids, mask, vectors):
+        current[:] = [vectors]
+        try:
+            return original(ids, mask)
+        finally:
+            current.clear()
+
+    if is_graph:
+        graphed.fn = encode
+    run = graphed if is_graph else encode
+    model._encode_text_bucketed = lambda ids, mask: run(
+        ids, mask, torch.nn.functional.embedding(ids.cpu(), table).to(ids.device))
+    return table.numel() * table.element_size()
+
+
 def _park_pretrained_backbone(model, attr, device):
     wrapper = getattr(model, attr, None)
     if wrapper is None:
@@ -348,11 +457,18 @@ def idle_delay(low_vram, keep_vram=None):
     return KEEP_VRAM_SECONDS if keep_vram else 5.0
 
 
+# 合成のあと、確保したまま使っていない VRAM がこれより多ければ、待機を待たずに返す（IdleRelease.trim）。
+# ふつうの行は約 100MB。CUDA Graph を記録した行や参照音声の行は約 0.5GB 残す。
+EXCESS_BYTES = 256 << 20
+
+
 class IdleRelease:
     """Return cached CUDA blocks to the driver after ``delay`` idle seconds."""
 
-    def __init__(self, lock, delay=5.0, log=None, unload=None, unload_after=None):
+    def __init__(self, lock, delay=5.0, log=None, unload=None, unload_after=None, on_release=None):
         self.lock, self.delay = lock, delay
+        self.on_release = on_release  # VRAM を返す直前に呼ぶ（持ったままの作業領域を手放す）
+        self._trimmed = False
         # 待機が unload_after 秒続いたら unload() を呼ぶ（TensorRT の plan の解放など）
         self.unload, self.unload_after, self._unload_timer = unload, unload_after, None
         self._idle_timer = None
@@ -375,6 +491,7 @@ class IdleRelease:
                 self._unload_timer.cancel()
                 self._unload_timer = None
             self.unload = None
+            self.on_release = None
 
     def set_delay(self, delay):
         """Change the idle time; a release already waiting is re-timed from the last use."""
@@ -387,6 +504,21 @@ class IdleRelease:
             timer.daemon = True
             self._idle_timer = timer
             timer.start()
+
+    def trim(self):
+        """1 行の合成のあと（lock を持ったまま）に呼ぶ。使っていない分が多ければ返し、返したら True。
+
+        返した次の行でもまた多ければ、毎行必要な量なので（参照音声の行の透かしなど）返さない。返すと
+        次の行が確保し直しで約 15ms 遅れる。速度優先（keep_vram）でも返さない。
+        """
+        if torch.cuda.memory_reserved() - torch.cuda.memory_allocated() <= EXCESS_BYTES:
+            self._trimmed = False
+            return False
+        if self._trimmed or self.delay >= KEEP_VRAM_SECONDS:
+            return False
+        torch.cuda.empty_cache()
+        self._trimmed = True
+        return True
 
     def _unload_now(self):
         with self._guard:
@@ -444,6 +576,9 @@ class IdleRelease:
             return
         try:
             torch.cuda.synchronize()
+            on_release = self.on_release
+            if on_release is not None:
+                on_release()
             torch.cuda.empty_cache()
             self.releases += 1
         finally:
@@ -486,6 +621,10 @@ def install(backend, log=None, text_on_cpu=False, prefix_on_demand=False, kv_on_
         and os.environ.get("IRODORI_CAPTION_ON_GPU", "0") != "1"
     ):
         moved += park_caption_backbone_swapped(model, device)
+    if getattr(backend, "generation", "v4") == "v5":
+        backend.arena = share_scratch(backend.engine, getattr(backend.codec, "engine", None))
+        if not text_on_cpu:
+            moved += host_token_embedding(model)
     if prefix_on_demand:
         moved += park_prefix_encoder(model, device)
     if kv_on_demand:

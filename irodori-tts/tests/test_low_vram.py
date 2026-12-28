@@ -91,5 +91,113 @@ class DecodeWindowTests(unittest.TestCase):
         self.assertIsNone(self.window("v5", {"IRODORI_CODEC_CHUNK_FRAMES": "0"}))
 
 
+class ResidentTensorRTMemoryTests(unittest.TestCase):
+    """TensorRT 版の v5 が合成中に持つ VRAM を増やさないための部品（GPU は使わない）。"""
+
+    def test_scratch_arena_is_shared_grows_and_drops(self):
+        import torch
+        import vram_trim
+        made, empty = [], torch.empty
+        with patch.object(vram_trim.torch, "empty",
+                          side_effect=lambda n, device, dtype: made.append(n) or empty(n, dtype=dtype)):
+            arena = vram_trim.ScratchArena()
+            first = arena.take(100)
+            self.assertIs(arena.take(60), first)
+            self.assertEqual(arena.take(150).numel(), 150)
+            arena.drop()
+            self.assertIsNone(arena.buffer)
+        self.assertEqual(made, [100, 150])
+
+    def test_host_token_embedding_keeps_the_result(self):
+        import torch
+        import vram_trim
+
+        embedding = torch.nn.Embedding(50, 4)
+        model = SimpleNamespace(pretrained_text_backbone=SimpleNamespace(
+            backbone=SimpleNamespace(get_input_embeddings=lambda: embedding)))
+        model._encode_text_bucketed = lambda ids, mask: embedding(ids) * mask[..., None]
+        self.assertEqual(vram_trim.host_token_embedding(model), 0)  # GPU に無ければ何もしない
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA がない")
+        embedding.cuda()
+        ids, mask = torch.tensor([[3, 49, 0]]).cuda(), torch.tensor([[1, 1, 0]]).cuda()
+        with torch.inference_mode():
+            expected = model._encode_text_bucketed(ids, mask)
+            self.assertEqual(vram_trim.host_token_embedding(model), 50 * 4 * 4)
+            self.assertTrue(torch.equal(model._encode_text_bucketed(ids, mask), expected))
+        self.assertEqual(embedding.weight.device.type, "cuda")  # model.device はこの重みで決まる
+
+    def test_codec_window_fits_the_dit_scratch(self):
+        import trt_codec
+        import vram_trim
+
+        def engine(cls, megabytes):
+            made = cls.__new__(cls)
+            made.context = MagicMock()
+            made.context.update_device_memory_size_for_shapes.return_value = megabytes << 20
+            return made
+
+        class Vocoder(trt_codec.CodecEngine):
+            pass
+
+        self.assertEqual(vram_trim.codec_window(engine(trt_codec.CodecEngine, 450)), 160)
+        self.assertEqual(vram_trim.codec_window(engine(trt_codec.CodecEngine, 200)), 300)
+        self.assertEqual(vram_trim.codec_window(engine(Vocoder, 450)), 300)
+
+    def test_idle_release_drops_the_arena_first(self):
+        import threading
+        import torch
+        import vram_trim
+        order = []
+        with patch.object(torch.cuda, "synchronize"), \
+                patch.object(torch.cuda, "empty_cache", side_effect=lambda: order.append("empty")):
+            release = vram_trim.IdleRelease(threading.Lock(), on_release=lambda: order.append("drop"))
+            release.last = 0.0
+            release._fire()
+        self.assertEqual(order, ["drop", "empty"])
+
+    def test_trim_releases_once_but_not_when_every_line_needs_it(self):
+        import threading
+        import torch
+        import vram_trim
+        excess = [0]
+        with patch.object(torch.cuda, "memory_allocated", return_value=0), \
+                patch.object(torch.cuda, "memory_reserved", side_effect=lambda: excess[0]), \
+                patch.object(torch.cuda, "empty_cache") as empty:
+            release = vram_trim.IdleRelease(threading.Lock())
+            results = []
+            for size in (100, 500, 100, 500, 500, 500, 100, 500):
+                excess[0] = size << 20
+                results.append(release.trim())
+            self.assertEqual(results, [False, True, False, True, False, False, False, True])
+            self.assertEqual(empty.call_count, 3)
+            release.set_delay(vram_trim.KEEP_VRAM_SECONDS)
+            release._trimmed = False
+            self.assertFalse(release.trim())
+
+    def test_adaln_table_is_remembered_per_schedule(self):
+        import torch
+        import trt_v5
+        pre = trt_v5.V5AdalnPrecompute.__new__(trt_v5.V5AdalnPrecompute)
+        pre.device, pre.dtype, pre.check, pre.state = torch.device("cpu"), torch.float32, False, None
+        pre._tables = trt_v5.OrderedDict()
+        pre.table = MagicMock(side_effect=lambda t, loaded=None: t.clone())
+        for steps in (16, 16, 8, 16):
+            pre.begin(steps, mode="sway")
+            self.assertEqual(pre.state["count"], steps)
+        self.assertEqual(pre.table.call_count, 2)
+        pre.begin(16, mode="linear")
+        self.assertEqual(pre.table.call_count, 3)
+
+    def test_streaming_decoder_drops_dit_inputs_before_decoding(self):
+        import torch
+        from stream_decode import StreamingDecode
+        order = []
+        decode = StreamingDecode(lambda x: order.append("decode") or torch.zeros(1, 1, x.shape[1] * 2), 2, 48000)
+        decode.before = lambda: order.append("drop")
+        decode(torch.zeros(1, 30, 32))
+        self.assertEqual(order, ["drop", "decode"])
+
+
 if __name__ == "__main__":
     unittest.main()

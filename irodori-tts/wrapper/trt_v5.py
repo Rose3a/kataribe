@@ -372,6 +372,7 @@ class V5Engine:
         self.output_name = "v"
         self.outputs: dict[tuple[int, ...], torch.Tensor] = {}
         self.scratch: torch.Tensor | None = None
+        self.arena = None  # vram_trim.ScratchArena。あれば codec と作業領域を分け合う
         self.takes_mod = len(self.engine.get_tensor_shape("t")) == 5
         self.has_delta_t = "delta_t" in self.input_names
         _, _, x_high = self.engine.get_tensor_profile_shape("x", 0)
@@ -431,7 +432,9 @@ class V5Engine:
         context.set_tensor_address(self.output_name, output.data_ptr())
 
         need = max(1, int(context.update_device_memory_size_for_shapes()))
-        if self.scratch is None or self.scratch.numel() < need:
+        if self.arena is not None:
+            self.scratch = self.arena.take(need)
+        elif self.scratch is None or self.scratch.numel() < need:
             self.scratch = torch.empty(need, device="cuda", dtype=torch.uint8)
         context.set_device_memory(self.scratch.data_ptr(), self.scratch.numel())
 
@@ -566,19 +569,31 @@ class V5AdalnPrecompute:
         self.bytes = sum(w.numel() * w.element_size() for w in weights)
         self.state = None
         self.check = os.environ.get(CHECK_ENV) == "1"
+        self._tables: OrderedDict = OrderedDict()  # ステップの刻み方 → 表（16 ステップで約 3MB）
 
-    def table(self, t_values):
+    def _on_device(self):
         import torch
 
         if not self.low_vram:
-            return compute_v5_adaln_table(self._cond, *self._weights, self.time_dim, t_values)
+            return self._cond, self._weights
         with torch.inference_mode(False):
-            cond = copy.deepcopy(self._cond).to(self.device)
-            weights = [w.to(self.device, non_blocking=True) for w in self._weights]
-        try:
-            return compute_v5_adaln_table(cond, *weights, self.time_dim, t_values)
-        finally:
-            del cond, weights
+            return (copy.deepcopy(self._cond).to(self.device),
+                    [w.to(self.device, non_blocking=True) for w in self._weights])
+
+    def table(self, t_values, loaded=None):
+        cond, weights = loaded or self._on_device()
+        return compute_v5_adaln_table(cond, *weights, self.time_dim, t_values)
+
+    def _cached_table(self, key, steps):
+        """表は刻み方だけで決まり、行ごとに同じ。覚えておけば、重みを GPU に置かなくても遅くならない。"""
+        table = self._tables.get(key)
+        if table is None:
+            table = self._tables[key] = self.table(steps)
+            if len(self._tables) > 4:
+                self._tables.popitem(last=False)
+        else:
+            self._tables.move_to_end(key)
+        return table
 
     def begin(
         self,
@@ -591,7 +606,7 @@ class V5AdalnPrecompute:
         steps = v5_t_schedule(int(num_steps), mode, sway_coeff, self.device)[int(skip_steps) : -1].to(
             self.dtype
         )
-        table = self.table(steps)
+        table = self._cached_table((int(num_steps), mode, float(sway_coeff), int(skip_steps)), steps)
         self.state = {
             "table": table,
             "steps": steps if self.check else None,
@@ -601,9 +616,10 @@ class V5AdalnPrecompute:
             "count": int(table.shape[0]),
         }
 
-    def begin_times(self, t_values, *, independent: bool = True):
+    def begin_times(self, t_values, *, independent: bool = True, key=None):
+        """key: 同じ刻みなら同じになる値。渡すと表を覚えておく。"""
         steps = t_values.to(device=self.device, dtype=self.dtype)
-        table = self.table(steps)
+        table = self.table(steps) if key is None else self._cached_table(key, steps)
         self.state = {
             "table": table,
             "steps": steps if self.check else None,
@@ -620,6 +636,7 @@ class V5AdalnPrecompute:
         self.state = None
         self._cond = None
         self._weights = None
+        self._tables.clear()
 
     def mod_for(self, t):
         state, batch = self.state, int(t.shape[0])
@@ -635,7 +652,13 @@ class V5AdalnPrecompute:
                     table.shape[0], batch, *table.shape[1:]
                 ).contiguous()
             return wide[idx]
-        return self.table(t.to(self.dtype))
+        # 表を使えない合成（independent 以外の CFG など）は毎ステップ計算する。重みは合成のあいだ載せておく
+        loaded = None
+        if state is not None:
+            loaded = state.get("loaded")
+            if loaded is None:
+                loaded = state["loaded"] = self._on_device()
+        return self.table(t.to(self.dtype), loaded)
 
 
 _V5_PRECOMPUTES: dict[int, V5AdalnPrecompute] = {}
@@ -688,7 +711,7 @@ def install_v5_sample_hook(model, precompute: V5AdalnPrecompute) -> None:
             if pdd_steps <= 0:
                 return orig_pdd(m, *args, **kwargs)
             t_all = v5_pdd.pdd_schedule(pdd_steps, device=pre.device)[:-1].to(m.dtype)
-            pre.begin_times(t_all, independent=True)
+            pre.begin_times(t_all, independent=True, key=("pdd", pdd_steps))
             try:
                 return orig_pdd(m, *args, **kwargs)
             finally:

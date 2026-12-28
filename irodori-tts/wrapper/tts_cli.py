@@ -897,7 +897,9 @@ class TrtBackend:
             self.original_forward = self.runtime.model.velocity
             self.adaln = None
             if self.engine.takes_mod:
-                self.adaln = trt_v5.V5AdalnPrecompute(self.runtime.model, low_vram=low_vram,
+                # 表は覚えておくので、重み（約 80MB）は CPU に置いても遅くならない
+                on_cpu = low_vram or os.environ.get("IRODORI_TRT_LOW_VRAM", "1") != "0"
+                self.adaln = trt_v5.V5AdalnPrecompute(self.runtime.model, low_vram=on_cpu,
                                                       checkpoint=checkpoint if self.engine.fp16 else None)
                 trt_v5.install_v5_sample_hook(self.runtime.model, self.adaln)
                 print(f"[trt] v5 adaLN precompute: {self.adaln.bytes / 2**20:.0f} MB of weights on "
@@ -998,11 +1000,15 @@ class TrtBackend:
         if self.codec is not None:
             # TensorRT の codec では前後に余白（MARGIN=10）を付けた窓デコードが一度にデコードした結果と
             # ビット単位で一致する。さらに codec plan の上限は 750 フレーム（30秒）なのに対し v5 は最大
-            # 1500 フレーム（60秒）まで生成するため、通常時も 300 フレーム（12秒、省VRAM 時は 150 = 6秒）の
-            # 窓に分けることで、30秒超の PyTorch フォールバックを防ぎつつ長文のピーク VRAM を約 2GB 抑える。
-            default_chunk = "150" if low_vram else ("300" if self.generation == "v5" else "0")
+            # 1500 フレーム（60秒）まで生成するため、通常時も窓（省VRAM 時は 150 フレーム = 6秒）に分けて
+            # 30秒超の PyTorch フォールバックを防ぐ。窓の長さは vram_trim.codec_window。
+            import vram_trim
+            default_chunk = "150" if low_vram else (
+                str(vram_trim.codec_window(self.codec.engine)) if self.generation == "v5" else "0")
             chunk = os.environ.get("IRODORI_CODEC_CHUNK_FRAMES", default_chunk)
             self.stream_decoder.chunk_frames = int(chunk) or None
+        if self.generation == "v5":  # デコードでは DiT の入力（約 0.1GB）はもう使わない
+            self.stream_decoder.before = self._drop_step_inputs
         # Weights only the plans use go to CPU RAM, and idle cache goes back
         # to the driver (IRODORI_TRT_LOW_VRAM=0 keeps everything resident).
         self.busy = threading.Lock()
@@ -1017,7 +1023,8 @@ class TrtBackend:
             self.idle_release = vram_trim.IdleRelease(
                 self.busy, delay=vram_trim.idle_delay(low_vram),
                 unload=getattr(self, "unload_plans", None),
-                unload_after=vram_trim.unload_after_seconds(low_vram) or None)
+                unload_after=vram_trim.unload_after_seconds(low_vram) or None,
+                on_release=self.arena.drop if getattr(self, "arena", None) is not None else None)
             print(f"[trt] moved {moved / 2**20:.0f} MB of plan-duplicated weights to CPU RAM",
                   file=sys.stderr, flush=True)
         if (
@@ -1050,6 +1057,8 @@ class TrtBackend:
                 torch.cuda.synchronize()
             finally:
                 self._drop_step_inputs()
+                if getattr(self, "arena", None) is not None and self.idle_release is not None:
+                    self.idle_release.trim()
         return result, info
 
     def _drop_step_inputs(self):
@@ -1148,6 +1157,9 @@ class TrtBackend:
             if hasattr(self.codec, "close"):
                 self.codec.close()
             self.codec = None
+        if getattr(self, "arena", None) is not None:
+            self.arena.drop()
+            self.arena = None
         if self.engine is not None:
             if hasattr(self.engine, "close"):
                 self.engine.close()
