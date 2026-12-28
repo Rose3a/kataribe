@@ -379,21 +379,80 @@ def use_v5_respellings(table: dict[str, str]) -> None:
     _V5_RESPELLINGS = table
 
 
-def _respell(text: str) -> str:
-    """置き換え表の語を、前後が英数字でない所だけ置き換える。[...] / <...> のタグの中は替えない。
-
-    ほかの字とつながった語の中（GOOGLEMAP）は、エンコードしてからトークンごとに替える（_listed_for）。
-    """
+def _respell_with_map(text: str) -> tuple[str, list[tuple[int, int, int, int]]]:
+    """_respell と同じ置き換えを行い、(置き換え後の文, [(新開始, 新終わり, 元開始, 元終わり), ...]) を返す。"""
     global _V5_RESPELL_PATTERN
     table = v5_respellings()
     if not table:
-        return text
+        return text, []
     made = _V5_RESPELL_PATTERN
     if made is None or made[0] is not table:
         words = "|".join(re.escape(w) for w in sorted(table, key=len, reverse=True))
         made = _V5_RESPELL_PATTERN = (table, re.compile(rf"(?<![A-Za-z0-9])(?:{words})(?![A-Za-z0-9])"))
     in_tag = _tag_char_mask(text)
-    return made[1].sub(lambda m: m.group(0) if in_tag and any(in_tag[m.start():m.end()]) else table[m.group(0)], text)
+    out: list[str] = []
+    edits: list[tuple[int, int, int, int]] = []
+    pos = 0
+    new_pos = 0
+    for match in made[1].finditer(text):
+        start, end = match.start(), match.end()
+        if in_tag and any(in_tag[start:end]):
+            continue
+        chunk = text[pos:start]
+        out.append(chunk)
+        new_pos += len(chunk)
+        replacement = table[match.group(0)]
+        out.append(replacement)
+        edits.append((new_pos, new_pos + len(replacement), start, end))
+        new_pos += len(replacement)
+        pos = end
+    if not edits:
+        return text, []
+    out.append(text[pos:])
+    return "".join(out), edits
+
+
+def _map_respell_span(
+    start: int, end: int, edits: list[tuple[int, int, int, int]]
+) -> tuple[int, int, bool]:
+    """置き換え後の文字位置 (start, end) を元の文の文字位置へ戻し、置き換えに重なったかも返す。"""
+    if not edits:
+        return start, end, False
+    touched = False
+    delta_s = 0
+    orig_s: int | None = None
+    delta_e = 0
+    orig_e: int | None = None
+    for ns, ne, os_, oe in edits:
+        if start < ne and ns < end:
+            touched = True
+        if orig_s is None:
+            if start < ns:
+                orig_s = start - delta_s
+            elif start < ne:
+                orig_s = os_
+            else:
+                delta_s += (ne - ns) - (oe - os_)
+        if orig_e is None:
+            if end <= ns:
+                orig_e = end - delta_e
+            elif end <= ne:
+                orig_e = oe
+            else:
+                delta_e += (ne - ns) - (oe - os_)
+    if orig_s is None:
+        orig_s = start - delta_s
+    if orig_e is None:
+        orig_e = end - delta_e
+    return orig_s, orig_e, touched
+
+
+def _respell(text: str) -> str:
+    """置き換え表の語を、前後が英数字でない所だけ置き換える。[...] / <...> のタグの中は替えない。
+
+    ほかの字とつながった語の中（GOOGLEMAP）は、エンコードしてからトークンごとに替える（_listed_for）。
+    """
+    return _respell_with_map(text)[0]
 
 
 def v5_splits() -> dict[str, tuple[str, ...]]:
@@ -831,32 +890,54 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
             for sub in subparts:
                 if not sub:
                     continue
-                in_tag = _tag_char_mask(sub)
+                encoded_sub = sub
+                respell_edits: list[tuple[int, int, int, int]] = []
+                if listed is not None:
+                    respelled, respell_edits = _respell_with_map(sub)
+                    if encoder == "listed":
+                        encoded_sub = respelled
+                in_tag = _tag_char_mask(encoded_sub)
                 if encoder is low and low is not None:
                     spans = _encode_low_spans_preserving_tags(tokenizer, low, sub)
                 elif encoder == "listed":
-                    spans = [(i, a, b) for i, a, b, _ in _encode_listed(listed, sub)]
+                    spans = [(i, a, b) for i, a, b, _ in _encode_listed(listed, encoded_sub)]
                 else:
                     encoding = encoder.encode(sub, add_special_tokens=False)
                     spans = [(i, a, b) for i, (a, b) in zip(encoding.ids, encoding.offsets)]
                 for token_id, start, end in spans:
                     if start == end:
                         continue  # 読み込んだモデルのトークナイザは固定長にパディングすることがある
-                    piece = sub[start:end]
+                    piece = encoded_sub[start:end]
+                    if encoder == "listed":
+                        token_str = tokenizer.id_to_token(token_id)
+                        if token_str is not None:
+                            readable = token_str.replace(SPACE_MARK, " ")
+                            if readable.lower() == piece.lower():
+                                piece = readable
                     score = scores.get(token_id, 0.0)
                     is_tagged = bool(in_tag and any(in_tag[start:end]))
+                    if encoder == "listed" and respell_edits:
+                        orig_start, orig_end, touched = _map_respell_span(start, end, respell_edits)
+                    else:
+                        orig_start, orig_end, touched = start, end, False
                     if listed is not None:
-                        is_low = not is_tagged and token_id in listed[1]
+                        is_respelled = encoder != "listed" and any(
+                            start < oe and os_ < end for _, _, os_, oe in respell_edits
+                        )
+                        is_low = not is_tagged and (token_id in listed[1] or is_respelled)
                     else:
                         is_low = low is not None and not is_tagged and _splits(piece, score, threshold)
-                    tokens.append({
+                    entry = {
                         "text": piece,
                         "id": token_id,
                         "score": round(score, 2),
                         "low": is_low,
                         "tag": is_tagged,
-                        "_span": (cursor + start, cursor + end),
-                    })
+                        "_span": (cursor + orig_start, cursor + orig_end),
+                    }
+                    if touched:
+                        entry["_respelled"] = True
+                    tokens.append(entry)
                 cursor += len(sub)
         return tokens
 
@@ -865,22 +946,32 @@ def describe_tokens(texts, text_tokenizer=None, threshold: float | None = None,
         orig_ranges = []
         for tok in orig_tokens:
             span = tok.pop("_span", None)
+            tok.pop("_respelled", None)
             if span is not None:
-                orig_exact[span] = tok["text"]
+                orig_exact[span] = (tok["id"], tok["text"])
                 orig_ranges.append((span[0], span[1], tok["text"]))
         if split_tokens is orig_tokens:
             return orig_tokens, orig_tokens
         for tok in split_tokens:
             span = tok.pop("_span", None)
+            respelled = tok.pop("_respelled", False)
             if span is None:
                 continue
-            if span not in orig_exact:
+            orig = orig_exact.get(span)
+            if respelled or orig is None or orig[0] != tok["id"]:
                 tok["changed"] = True
                 s, e = span
-                for os_, oe_, otext in orig_ranges:
-                    if os_ <= s and e <= oe_:
-                        tok["from"] = otext
-                        break
+                if orig is not None:
+                    tok["from"] = orig[1]
+                else:
+                    for os_, oe_, otext in orig_ranges:
+                        if os_ <= s and e <= oe_:
+                            tok["from"] = otext
+                            break
+                    else:
+                        overlapping = [otext for os_, oe_, otext in orig_ranges if os_ < e and s < oe_]
+                        if overlapping:
+                            tok["from"] = "".join(overlapping)
         return orig_tokens, split_tokens
 
     results = []

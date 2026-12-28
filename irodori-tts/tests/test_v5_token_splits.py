@@ -264,6 +264,84 @@ class RealTokenizerTests(unittest.TestCase):
         self.assertFalse(off["applies"])
         self.assertEqual([t["text"] for t in off["results"][0]["tokens"]], ["対応致します"])
 
+    def test_describe_tokens_shows_case_replacements_and_respellings(self):
+        text_tokenizer = types.SimpleNamespace(tokenizer=self.hf)
+        self.addCleanup(token_split.use_v5_respellings, v5_respellings())
+        self.use({
+            "GOOGLE": ("Google",),
+            "SOFTWARE": ("Soft", "ware"),
+            "\u2581DEFAULT": ("\u2581default",),
+        })
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("IRODORI_V5_TOKEN_SPLIT", None)
+            # 1 トークン置換・正規化分割（置き換え表なしでも分け方辞書だけで表示に反映される）
+            token_split.use_v5_respellings({})
+            view = describe_tokens(
+                ["昨日、GOOGLEとSOFTWAREの話", "The DEFAULT setting"],
+                text_tokenizer,
+                -13.0,
+                REPO,
+                model_generation="v5",
+            )
+            jp = view["results"][0]
+            jp_tokens = {t["text"]: t for t in jp["tokens"]}
+            self.assertIn("Google", jp_tokens)
+            self.assertTrue(jp_tokens["Google"].get("changed"))
+            self.assertEqual(jp_tokens["Google"].get("from"), "GOOGLE")
+            self.assertIn("Soft", jp_tokens)
+            self.assertIn("ware", jp_tokens)
+            self.assertTrue(jp_tokens["Soft"].get("changed"))
+            self.assertEqual(jp_tokens["Soft"].get("from"), "SOFTWARE")
+            self.assertTrue(jp_tokens["ware"].get("changed"))
+            self.assertEqual(jp_tokens["ware"].get("from"), "SOFTWARE")
+            self.assertFalse(jp_tokens["昨日"].get("changed"))
+
+            en = view["results"][1]
+            self.assertEqual([t["text"] for t in en["tokens"]], ["The", " default", " setting"])
+            self.assertFalse(en["tokens"][0].get("changed"))
+            self.assertTrue(en["tokens"][1].get("changed"))
+            self.assertEqual(en["tokens"][1].get("from"), " DEFAULT")
+            self.assertFalse(en["tokens"][2].get("changed"))
+
+            # 置き換え表（長さが変わる語・つながった語・タグ保護）
+            token_split.use_v5_respellings(token_split.parse_v5_respellings(RESPELLINGS, "テスト用の置き換え表"))
+            resp = describe_tokens(
+                ["The paper was posted on arXiv.", "GOOGLEMAP", "[GOOGLE]<whisper>arXiv</whisper>"],
+                text_tokenizer,
+                -13.0,
+                REPO,
+                model_generation="v5",
+            )
+            arxiv = resp["results"][0]
+            self.assertEqual(
+                [t["text"] for t in arxiv["tokens"]],
+                ["The", " paper", " was", " posted", " on", " archive", "."],
+            )
+            self.assertTrue(arxiv["tokens"][5].get("changed"))
+            self.assertIn("arXiv", arxiv["tokens"][5].get("from", ""))
+            # 長さが変わっても後ろの "." や前の語は変更扱いにならない
+            self.assertFalse(arxiv["tokens"][0].get("changed"))
+            self.assertFalse(arxiv["tokens"][6].get("changed"))
+            self.assertTrue(any(t["low"] for t in arxiv["original"] if "ar" in t["text"] or "Xiv" in t["text"]))
+            self.assertFalse(arxiv["original"][-1]["low"])
+
+            joined = resp["results"][1]
+            self.assertEqual([t["text"] for t in joined["tokens"]], ["Google", "MAP"])
+            self.assertTrue(joined["tokens"][0].get("changed"))
+            self.assertEqual(joined["tokens"][0].get("from"), "GOOGLE")
+            self.assertFalse(joined["tokens"][1].get("changed"))
+
+            tagged = resp["results"][2]
+            texts = [t["text"] for t in tagged["tokens"]]
+            self.assertIn("GOOGLE", texts)
+            self.assertIn("archive", texts)
+            google_tok = next(t for t in tagged["tokens"] if t["text"] == "GOOGLE")
+            archive_tok = next(t for t in tagged["tokens"] if t["text"] == "archive")
+            self.assertTrue(google_tok["tag"])
+            self.assertFalse(google_tok.get("changed"))
+            self.assertTrue(archive_tok.get("changed"))
+            self.assertEqual(archive_tok.get("from"), "arXiv")
+
     def test_install_split_encoding_keeps_the_original_path_without_listed_words(self):
         import torch
 
