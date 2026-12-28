@@ -96,9 +96,9 @@ class Decoder:
     def _alpha(snake) -> torch.Tensor:
         return snake.alpha.detach().half().flatten().contiguous()
 
-    def _mix(self, x, alpha=None, bias=None, skip=None):
-        """x・skip は channels-last の (B, C, 1, T)。"""
-        out = torch.empty_like(x, memory_format=torch.channels_last)
+    def _mix(self, x, alpha=None, bias=None, skip=None, keep=False):
+        """x・skip は channels-last の (B, C, 1, T)。x をあとで使わないなら、x に上書きする（作業領域が約 3/4 になる）。"""
+        out = torch.empty_like(x, memory_format=torch.channels_last) if keep else x
         blocks = (x.numel() + 1023) // 1024
         self.snake(blocks, 256, x, x if alpha is None else alpha, x if bias is None else bias, x if skip is None else skip,
                    out, x.shape[1], int(bias is not None), int(skip is not None), blocks, x.numel() - (blocks - 1) * 1024)
@@ -112,9 +112,10 @@ class Decoder:
         for alpha, up, units in self.blocks:
             x, bias = up(self._mix(x, alpha, bias)), None
             for a, conv, b, out in units:
-                y = conv(self._mix(x, a), bias=False)
+                y = conv(self._mix(x, a, keep=True), bias=False)
                 y = out(self._mix(y, b, conv.bias), bias=False)
                 x = self._mix(y, bias=out.bias, skip=x)
+                del y  # x と同じ場所。残すと、次の段のあいだも 1 枚ぶん持ったままになる
         alpha, conv = self.last
         return conv(self._mix(x, alpha)).squeeze(2).float().tanh()
 

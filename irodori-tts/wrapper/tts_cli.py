@@ -698,6 +698,18 @@ class TorchBackend:
             self._trim_vram()
             if self.generation == "v5":
                 self._install_graphs()
+            import vram_trim
+            low_vram = os.environ.get("IRODORI_LOW_VRAM") == "1"
+            if self.generation == "v5" and not low_vram:
+                if not vram_trim.text_on_cpu_enabled(low_vram):
+                    vram_trim.host_token_embedding(self.runtime.model)
+                vram_trim.park_speaker_encoder(self.runtime.model, "cuda")
+                self.idle_release.excess += vram_trim.WORK_BYTES
+                velocity = self.graphs.get("velocity")
+                if velocity is not None:  # デコードでは文脈の K/V はもう使わない
+                    self.stream_decoder.before = velocity.release
+            vram_trim.repack_storages(self.runtime.model, self.runtime.codec.model, self.stream_decoder,
+                                      (getattr(self, "graphs", None) or {}).get("velocity"))
 
     def _install_graphs(self):
         """v5 の条件エンコーダ・時間予測・文脈 K/V と DiT を CUDA Graph で流す（IRODORI_CUDA_GRAPHS=0 で止める）。
@@ -732,9 +744,9 @@ class TorchBackend:
         prefix エンコーダ（−約0.12GB）も CPU に置き、長い音声は 6 秒の窓で
         デコードし（長文のピーク −0.6〜0.9GB。PyTorch の codec では一度にデコードした結果と
         SNR 約47dB で、ビット一致はしない）、待機1秒で VRAM を返す。
-        v5 は通常時も、TensorRT 版と同じ 12 秒（300 フレーム）の窓でデコードする。一度にデコードすると
-        長さに比例して増え、55 秒の行で GPU の使用量が 5.7GB になっていた（窓なら 3.9GB で、長さに
-        よらずほぼ一定。遅れは数%、一度にデコードした音と SNR 66dB。L4 で測定）。
+        v5 は通常時も、9.6 秒（240 フレーム。vram_trim.WORK_BYTES に収まる長さ）の窓でデコードする。
+        一度にデコードすると長さに比例して増え、55 秒の行で 2GB 近く余分に使う（一度にデコードした音と
+        SNR 66dB）。重みの詰め直し（repack_storages）と 1 塊の作業領域（reserve_block）も使う。
         """
         import vram_trim
         low_vram = os.environ.get("IRODORI_LOW_VRAM") == "1"
@@ -764,12 +776,23 @@ class TorchBackend:
                 print(f"[torch] v5: parked {moved / 2**20:.0f} MB caption backbone on pinned CPU RAM",
                       file=sys.stderr, flush=True)
         if not low_vram and getattr(self, "generation", "v4") == "v5":
-            self.stream_decoder.chunk_frames = int(os.environ.get("IRODORI_CODEC_CHUNK_FRAMES", "300")) or None
+            import codec_fp16
+            # 蒸留版と 24kHz のデコーダは作業領域が小さく、24kHz は窓を縮めると音が少し変わるので 300 のまま
+            window = "240" if isinstance(self.stream_decoder.inner, codec_fp16.Decoder) else "300"
+            self.stream_decoder.chunk_frames = int(os.environ.get("IRODORI_CODEC_CHUNK_FRAMES", window)) or None
         self.idle_release = vram_trim.IdleRelease(self.busy, delay=vram_trim.idle_delay(low_vram))
 
     def synthesize(self, request, speaker_tensor: torch.Tensor, out_wav, log_fn=None,
                    length_check: str = "off") -> dict:
         # IrodoriTTS.synthesize has already put the speaker tensor on the request.
+        velocity = (getattr(self, "graphs", None) or {}).get("velocity")
+
+        def run():
+            if velocity is not None:
+                import vram_trim
+                vram_trim.reserve_block()
+            return self.runtime.synthesize(request, log_fn=log_fn)
+
         try:
             with self.busy:
                 if length_check == "on" and getattr(self, "generation", "v4") != "v5":
@@ -778,10 +801,12 @@ class TorchBackend:
                     result, info = self._worker.run(lambda: lc.synthesize(
                         self.runtime, request, log_fn=log_fn, stream_decoder=self.stream_decoder))
                 else:
-                    result, info = self._worker.run(
-                        lambda: self.runtime.synthesize(request, log_fn=log_fn)), {}
+                    result, info = self._worker.run(run), {}
+                if velocity is not None:
+                    velocity.release()
+                    if self.idle_release is not None:
+                        self.idle_release.trim()
         finally:
-            velocity = (getattr(self, "graphs", None) or {}).get("velocity")
             if velocity is not None:
                 velocity.release()
             if self.idle_release is not None:

@@ -31,6 +31,7 @@ it, and the pool grows to the largest working set instead of the sum of them.
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 import os
 import sys
 import time
@@ -133,6 +134,22 @@ def _warmup_stream():
     if stream is None:
         stream = _WARMUP_STREAMS[device] = torch.cuda.Stream()
     return stream
+
+
+_keep_pool = None
+
+
+def persistent():
+    """行をまたいで残すテンソル（グラフの入力など）を、行ごとの作業領域とは別の塊に置く。
+
+    同じ塊に入ると、その塊は待機しても driver に返せない。
+    """
+    global _keep_pool
+    if not hasattr(torch.cuda, 'use_mem_pool') or not torch.cuda.is_available():
+        return contextlib.nullcontext()
+    if _keep_pool is None:
+        _keep_pool = torch.cuda.MemPool()
+    return torch.cuda.use_mem_pool(_keep_pool)
 
 
 def _track_graph(graph, pool):
@@ -251,7 +268,8 @@ class GraphedCall:
         return _rebuild(template, iter([t.clone() for t in outputs]))
 
     def _capture(self, positional, names, values):
-        static = tuple(v.clone() if isinstance(v, torch.Tensor) else v for v in values)
+        with persistent():
+            static = tuple(v.clone() if isinstance(v, torch.Tensor) else v for v in values)
 
         def run():
             return self.fn(*static[:positional], **dict(zip(names, static[positional:])))

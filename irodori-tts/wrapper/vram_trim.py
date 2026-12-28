@@ -19,6 +19,7 @@ the cache and its speed.
 from __future__ import annotations
 from pathlib import Path
 
+import gc
 import os
 import sys
 import threading
@@ -187,6 +188,25 @@ class _Swapped:
     def __exit__(self, *exc):
         for p, h in zip(self.params, self.host):
             p.data = h
+
+
+def park_speaker_encoder(model, device):
+    """v5 の話者エンコーダ（約115MB）を、参照音声を読む行のあいだだけ GPU に載せる（約10ms）。
+
+    話者ファイル（埋め込み）と話者なしの行では使わない。
+    """
+    encoder = getattr(model, "speaker_encoder", None)
+    if encoder is None:
+        return 0
+    swap = _Swapped([encoder], device)
+    original = encoder.forward
+
+    def forward(*args, **kwargs):
+        with swap:
+            return original(*args, **kwargs)
+
+    encoder.forward = forward
+    return swap.bytes
 
 
 def park_prefix_encoder(model, device):
@@ -469,6 +489,7 @@ class IdleRelease:
         self.lock, self.delay = lock, delay
         self.on_release = on_release  # VRAM を返す直前に呼ぶ（持ったままの作業領域を手放す）
         self._trimmed = False
+        self.excess = EXCESS_BYTES
         # 待機が unload_after 秒続いたら unload() を呼ぶ（TensorRT の plan の解放など）
         self.unload, self.unload_after, self._unload_timer = unload, unload_after, None
         self._idle_timer = None
@@ -511,7 +532,7 @@ class IdleRelease:
         返した次の行でもまた多ければ、毎行必要な量なので（参照音声の行の透かしなど）返さない。返すと
         次の行が確保し直しで約 15ms 遅れる。速度優先（keep_vram）でも返さない。
         """
-        if torch.cuda.memory_reserved() - torch.cuda.memory_allocated() <= EXCESS_BYTES:
+        if torch.cuda.memory_reserved() - torch.cuda.memory_allocated() <= self.excess:
             self._trimmed = False
             return False
         if self._trimmed or self.delay >= KEEP_VRAM_SECONDS:
@@ -530,7 +551,6 @@ class IdleRelease:
         try:
             torch.cuda.synchronize()
             unload()
-            import gc
             gc.collect()
             torch.cuda.empty_cache()
         finally:
@@ -654,6 +674,71 @@ def install(backend, log=None, text_on_cpu=False, prefix_on_demand=False, kv_on_
         backend.unload_plans = lambda: [u() for u in unloaders]
     repack(model, runtime.codec.model)
     return moved
+
+
+# CUDA 版の v5 が 1 行の合成で使う作業領域。55 秒の行の DiT と、260 フレームのデコードがちょうど収まる。
+WORK_BYTES = 320 << 20
+
+
+def reserve_block(size=WORK_BYTES):
+    """作業領域を 1 つの塊で確保して、PyTorch に空きとして持たせる。行の初めに呼ぶ。
+
+    以後の確保はこの塊の中から切り出される。これをしないと、長さの違う行が来るたびに大きさの違う塊が
+    増え、使う量は 0.5GB ほどでも予約は 1.4GB まで膨らむ。塊が残っていれば何も起きない。
+    """
+    torch.empty(size, device="cuda", dtype=torch.uint8)
+
+
+def _cuda_storages(*roots):
+    """roots（モジュール・テンソル・それを持つ物）が GPU に持つ storage。同じ場所を指すものは 1 つ。"""
+    found, seen, stack = {}, set(), list(roots)
+    while stack:
+        item = stack.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, torch.Tensor):
+            data = item.data
+            if not _is_plain(item):  # torchao の量子化テンソルは中身のテンソルを見る
+                try:
+                    stack.extend(getattr(data, name) for name in data.__tensor_flatten__()[0])
+                except (AttributeError, TypeError):
+                    pass
+            elif data.is_cuda and data.numel():
+                storage = data.untyped_storage()
+                found.setdefault(storage.data_ptr(), storage)
+        elif isinstance(item, torch.nn.Module):
+            for module in item.modules():
+                stack.extend((*module._parameters.values(), *module._buffers.values()))
+                stack.extend(v for v in vars(module).values() if isinstance(v, torch.Tensor))
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif type(item).__module__ in ("velocity_graphs", "codec_fp16", "stream_decode"):
+            stack.extend(vars(item).values())
+    return list(found.values())
+
+
+def repack_storages(*roots):
+    """GPU に残る重みを詰め直し、読み込みのときにできたすき間を driver に返す（CUDA 版用）。
+
+    FP16 の重みを作り直すあいだに元の BF16・FP32 の重みと混ざって並び、塊の一部だけが使われたままに
+    なる（v5 で約 1.3GB。empty_cache では返らない）。repack と違い、storage ごと外して入れ直すので、
+    1 枚の重みの一部を指すテンソルもそのまま使える。値は変わらない。CUDA Graph は記録したときの場所を
+    読むので、記録より前に呼ぶ。
+    """
+    gc.collect()  # 入れ替えた元のデコーダは循環参照を持ち、待つと重み（約 0.2GB）が残る
+    storages = _cuda_storages(*roots)
+    with torch.inference_mode(False):
+        torch.cuda.synchronize()
+        host = [storage.cpu() for storage in storages]
+        for storage in storages:
+            storage.resize_(0)
+        torch.cuda.empty_cache()
+        for storage, data in zip(storages, host):
+            storage.resize_(data.nbytes())
+            storage.copy_(data)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
 
 
 def repack(*modules):

@@ -20,7 +20,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from cuda_graphs import GraphedCall
+from cuda_graphs import GraphedCall, persistent
 import gpu_kernels
 import trt_v5
 
@@ -110,8 +110,9 @@ class VelocityGraphs:
         key = (int(mask.shape[0]), _round_up(int(mask.shape[1]), CONTEXT_STEP))
         slot = self.slots.get(key)
         if slot is None:
-            slot = self.slots[key] = _ContextSlot(k.shape[0], key[0], key[1], k.shape[3], k.shape[4],
-                                                 k.device, self.kv_dtype or k.dtype)
+            with persistent():
+                slot = self.slots[key] = _ContextSlot(k.shape[0], key[0], key[1], k.shape[3], k.shape[4],
+                                                     k.device, self.kv_dtype or k.dtype)
         if slot.source != source:
             slot.load(source, mask, k, v)
         return slot
@@ -293,15 +294,23 @@ class FusedVelocityGraphs(VelocityGraphs):
 
     def _fused(self, x, cond_embed, mask, target_start, slot):
         rows, frames, _ = x.shape
-        total, keys = rows * frames, frames + slot.k.shape[2]
+        # K/V の長さが 16 の倍数でないと、attention がマスクを頭ごとに展開してそろえる（55 秒の行で約 0.28GB）。
+        # 足りない分は、マスクで隠した 0 の列で埋める。グラフで流す形は元から 32 の倍数
+        width = slot.k.shape[2]
+        fill = -(frames + width) % 16
+        total, keys = rows * frames, frames + width + fill
         shift, scale, gate = self._modulation(cond_embed)
         positions = (target_start[:, None] + torch.arange(frames, device=x.device)[None]).float().reshape(-1, 1)
         angle = positions * 10000.0 ** (-torch.arange(0, HEAD_DIM, 2, device=x.device).float() / HEAD_DIM)
         cos, sin = angle.cos(), angle.sin()
         hidden = ~torch.cat((mask, slot.mask), 1)
+        if fill:
+            hidden = F.pad(hidden, (0, fill), value=True)
         bias = x.new_zeros(hidden.shape).masked_fill_(hidden, float("-inf"))
         bias = bias[:, None, None, :].expand(rows, HEADS, frames, keys)
         k, v = (x.new_empty(rows, keys, HEADS, HEAD_DIM) for _ in range(2))
+        if fill:
+            k[:, -fill:], v[:, -fill:] = 0, 0
         residual = self.model.in_proj(x).contiguous()
         update, update_gate = None, gate[0, 0]
 
@@ -314,8 +323,8 @@ class FusedVelocityGraphs(VelocityGraphs):
         for i, block in enumerate(self.model.blocks):
             a = block.attention
             joint = F.linear(normalize(scale[i, 0], shift[i, 0], block.attention_adaln.eps), self.qkvg[i])
-            k[:, frames:].copy_(slot.k[i])
-            v[:, frames:].copy_(slot.v[i])
+            k[:, frames:frames + width].copy_(slot.k[i])
+            v[:, frames:frames + width].copy_(slot.v[i])
             q = x.new_empty(rows, frames, HEADS, HEAD_DIM)
             self.qk_rope((total * 4, 2), 160, joint, self.q_scale[i], self.k_scale[i], cos, sin, q, k, v,
                          frames, keys, float(a.q_norm.eps))
@@ -325,9 +334,9 @@ class FusedVelocityGraphs(VelocityGraphs):
             self.gate_attention((total * DIM + 1023) // 1024, 256, y, joint, gated, total)
             update, update_gate = a.wo(gated), gate[i, 0]
             joint = F.linear(normalize(scale[i, 1], shift[i, 1], block.mlp_adaln.eps), self.up[i])
-            width = joint.shape[-1] // 2
-            gated = x.new_empty(rows, frames, width)
-            self.swiglu((total * width + 1023) // 1024, 256, joint, gated, total, width)
+            hidden_dim = joint.shape[-1] // 2
+            gated = x.new_empty(rows, frames, hidden_dim)
+            self.swiglu((total * hidden_dim + 1023) // 1024, 256, joint, gated, total, hidden_dim)
             update, update_gate = block.mlp.w2(gated), gate[i, 1]
         out = self.model.out_proj(normalize(self.out_scale, self.no_shift, self.model.out_norm.eps))
         return out.float() * mask[:, :, None]

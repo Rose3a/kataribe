@@ -61,12 +61,14 @@ class LowVramSettingTests(unittest.TestCase):
 class DecodeWindowTests(unittest.TestCase):
     """TensorRT を使わない CUDA で、デコードを区切る長さ（長い行で VRAM が増えないように）。"""
 
-    def window(self, generation, env):
+    def window(self, generation, env, full=True):
+        import codec_fp16
         import tts_cli
         import vram_trim
         backend = tts_cli.TorchBackend.__new__(tts_cli.TorchBackend)
         backend.generation, backend.busy = generation, None
-        backend.stream_decoder = SimpleNamespace(chunk_frames=None)
+        decoder = codec_fp16.Decoder.__new__(codec_fp16.Decoder) if full else (lambda latent: latent)
+        backend.stream_decoder = SimpleNamespace(chunk_frames=None, inner=decoder)
         backend.runtime = MagicMock()
         clean = {k: v for k, v in os.environ.items() if k not in ("IRODORI_LOW_VRAM", "IRODORI_CODEC_CHUNK_FRAMES")}
         with patch.dict(os.environ, {**clean, **env}, clear=True), patch.multiple(
@@ -77,8 +79,9 @@ class DecodeWindowTests(unittest.TestCase):
             backend._trim_vram()
         return backend.stream_decoder.chunk_frames
 
-    def test_v5_decodes_in_12_second_windows(self):
-        self.assertEqual(self.window("v5", {}), 300)
+    def test_v5_decodes_in_windows(self):
+        self.assertEqual(self.window("v5", {}), 240)
+        self.assertEqual(self.window("v5", {}, full=False), 300)  # 蒸留版・24kHz
 
     def test_v4_still_decodes_in_one_piece(self):
         self.assertIsNone(self.window("v4", {}))
@@ -201,3 +204,56 @@ class ResidentTensorRTMemoryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ResidentCudaMemoryTests(unittest.TestCase):
+    """TensorRT を使わない CUDA 版の v5 が持つ VRAM を増やさないための部品。"""
+
+    def setUp(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA がない")
+
+    def test_repack_storages_keeps_views_and_values(self):
+        import torch
+        import vram_trim
+        joined = torch.arange(3 << 20, device="cuda", dtype=torch.float32)
+        module = torch.nn.Module()
+        module.a = torch.nn.Parameter(joined[: 1 << 20], requires_grad=False)
+        module.b = torch.nn.Parameter(joined[1 << 20:].view(2, -1), requires_grad=False)
+        module.register_buffer("c", torch.ones(5, device="cuda"))
+        expected = [t.cpu().clone() for t in (module.a, module.b, module.c)]
+        self.assertEqual(len(vram_trim._cuda_storages(module, [joined, None])), 2)
+        vram_trim.repack_storages(module)
+        for tensor, value in zip((module.a, module.b, module.c), expected):
+            self.assertTrue(torch.equal(tensor.cpu(), value))
+        joined[0] = 7  # 同じ場所を指したまま
+        self.assertEqual(float(module.a[0]), 7.0)
+
+    def test_reserved_block_is_reused(self):
+        import torch
+        import vram_trim
+        torch.cuda.empty_cache()
+        vram_trim.reserve_block(64 << 20)
+        reserved = torch.cuda.memory_reserved()
+        parts = [torch.empty(size << 20, device="cuda", dtype=torch.uint8) for size in (20, 13, 17)]
+        self.assertEqual(torch.cuda.memory_reserved(), reserved)
+        del parts
+        vram_trim.reserve_block(64 << 20)
+        self.assertEqual(torch.cuda.memory_reserved(), reserved)
+
+    def test_in_place_snake_matches(self):
+        import torch
+        import codec_fp16
+        import gpu_kernels
+        if not gpu_kernels.supported():
+            self.skipTest("カーネルを作れない")
+        decoder = codec_fp16.Decoder.__new__(codec_fp16.Decoder)
+        decoder.snake, = gpu_kernels.build(codec_fp16._KERNELS, "snake")
+        x = torch.randn(1, 96, 1, 5000, device="cuda").half().contiguous(memory_format=torch.channels_last)
+        alpha, skip = torch.rand(96, device="cuda").half() + 0.5, torch.randn_like(x)
+        for options in ({"alpha": alpha}, {"bias": alpha, "skip": skip}):
+            kept = decoder._mix(x, keep=True, **options)
+            work = x.clone(memory_format=torch.preserve_format)
+            self.assertIs(decoder._mix(work, **options), work)
+            self.assertTrue(torch.equal(work, kept))
