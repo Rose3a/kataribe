@@ -732,6 +732,9 @@ class TorchBackend:
         prefix エンコーダ（−約0.12GB）も CPU に置き、長い音声は 6 秒の窓で
         デコードし（長文のピーク −0.6〜0.9GB。PyTorch の codec では一度にデコードした結果と
         SNR 約47dB で、ビット一致はしない）、待機1秒で VRAM を返す。
+        v5 は通常時も、TensorRT 版と同じ 12 秒（300 フレーム）の窓でデコードする。一度にデコードすると
+        長さに比例して増え、55 秒の行で GPU の使用量が 5.7GB になっていた（窓なら 3.9GB で、長さに
+        よらずほぼ一定。遅れは数%、一度にデコードした音と SNR 66dB。L4 で測定）。
         """
         import vram_trim
         low_vram = os.environ.get("IRODORI_LOW_VRAM") == "1"
@@ -760,6 +763,8 @@ class TorchBackend:
                 torch.cuda.empty_cache()
                 print(f"[torch] v5: parked {moved / 2**20:.0f} MB caption backbone on pinned CPU RAM",
                       file=sys.stderr, flush=True)
+        if not low_vram and getattr(self, "generation", "v4") == "v5":
+            self.stream_decoder.chunk_frames = int(os.environ.get("IRODORI_CODEC_CHUNK_FRAMES", "300")) or None
         self.idle_release = vram_trim.IdleRelease(self.busy, delay=vram_trim.idle_delay(low_vram))
 
     def synthesize(self, request, speaker_tensor: torch.Tensor, out_wav, log_fn=None,
