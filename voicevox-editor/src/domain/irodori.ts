@@ -167,10 +167,10 @@ export type IrodoriEngineFeatures = {
 
 /**
  * このエディタが求めるエンジンの互換番号（/irodori/backend の compat）。読みや機能の約束が変わるたびに上げる。
- * Rust 版エンジンがこれより小さい（または持っていない）ときは、古いエンジンとして知らせる。
+ * 0.2.0 で互換番号を 2 に引き上げたため、0.1.3 以前の Rust 版（compat 1 以下・未設定）はバージョン不一致として拒否する。
  * Python 版は同じフォルダの一式なので、値が無くても互換として扱う。
  */
-export const REQUIRED_ENGINE_COMPAT = 1;
+export const REQUIRED_ENGINE_COMPAT = 2;
 
 export type IrodoriBackendInfo = {
   backend: "python" | "rust";

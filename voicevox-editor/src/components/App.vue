@@ -298,8 +298,12 @@ onMounted(async () => {
       engineStart.success ||
       (fallbackHandled &&
         engineIds.every((id) => store.state.engineStates[id] === "READY"));
-    // 接続したエンジンが、このエディタより古い互換番号なら通知する
-    if (enginesReady) void checkEngineCompat(store);
+    // 接続した Rust 版エンジンが古い互換番号なら使用させず Python 版へ戻す
+    if (enginesReady && !(await checkEngineCompat(store))) {
+      throw new Error(
+        "Rust 版エンジンのバージョンが合わないため使用できません。Python 版エンジンに切り替えてください。",
+      );
+    }
     if (!enginesReady) {
       throw new Error("エンジンの準備が完了しませんでした");
     }

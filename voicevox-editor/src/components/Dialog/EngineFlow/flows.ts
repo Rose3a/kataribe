@@ -16,7 +16,7 @@ import {
   type EngineFlowView,
 } from "./flowView";
 import { irodoriBackendInfo, isEngineOutdated } from "@/domain/irodori";
-import { showQuestionDialog } from "@/components/Dialog/Dialog";
+import { showAlertDialog } from "@/components/Dialog/Dialog";
 import type { Store } from "@/store";
 import type {
   ComponentActionRequest,
@@ -196,6 +196,13 @@ async function runJob(
   return result;
 }
 
+function rustMismatchMessage(version?: string): string {
+  const appVersion = import.meta.env.VITE_APP_VERSION;
+  const rustVer = version ? `（v${version.replace(/^v/i, "")}）` : "";
+  const editorVer = appVersion ? `（v${appVersion}）` : "";
+  return `Rust 版エンジン${rustVer}はバージョンが異なるため、このバージョンのエディタ${editorVer}では使用できません。Python 版エンジンを使用してください。`;
+}
+
 /** 使うエンジンの種類と、短い合成 1 回で動作を確かめる。 */
 async function verifyEngine(
   store: Store,
@@ -206,6 +213,8 @@ async function verifyEngine(
     return "エンジンが起動しませんでした。";
   if (irodoriBackendInfo.value.backend !== backend)
     return "起動したエンジンが選択したものと一致しませんでした。";
+  if (isEngineOutdated(irodoriBackendInfo.value))
+    return rustMismatchMessage(irodoriBackendInfo.value.version);
   try {
     const instance = await store.actions.INSTANTIATE_ENGINE_CONNECTOR({
       engineId,
@@ -378,6 +387,20 @@ export async function switchToRust(store: Store): Promise<boolean> {
         );
         return false;
       }
+      if (
+        list.rustSourceVersion != null &&
+        isEngineOutdated({
+          backend: "rust",
+          compat: list.rustSourceVersion.compat,
+        })
+      ) {
+        await say(
+          view,
+          "Rust 版エンジンを使用できません",
+          rustMismatchMessage(list.rustSourceVersion.version),
+        );
+        return false;
+      }
       view.message =
         "Rust 版エンジン（Nightly 版）をインストールして切り替えます。";
       view.lines = [
@@ -418,8 +441,22 @@ export async function switchToRust(store: Store): Promise<boolean> {
       }
     }
     if (info.rustAvailable) {
-      // 前の版で同意を聞かずに導入された Rust 版：使う前に一度だけ聞いて記録する
       const list = await window.backend.listComponents();
+      if (
+        list.rustVersion != null &&
+        isEngineOutdated({
+          backend: "rust",
+          compat: list.rustVersion.compat,
+        })
+      ) {
+        await say(
+          view,
+          "Rust 版エンジンを使用できません",
+          rustMismatchMessage(list.rustVersion.version),
+        );
+        return false;
+      }
+      // 前の版で同意を聞かずに導入された Rust 版：使う前に一度だけ聞いて記録する
       if (!list.trtLicense.accepted) {
         if (!(await askTrtConsent(view, list, 0))) return false;
         await window.backend.runComponentAction({
@@ -629,6 +666,20 @@ export async function updateRustEngine(store: Store): Promise<boolean> {
       await say(view, "更新できません", ERROR_TEXT["rust-source-missing"]);
       return false;
     }
+    if (
+      list.rustSourceVersion != null &&
+      isEngineOutdated({
+        backend: "rust",
+        compat: list.rustSourceVersion.compat,
+      })
+    ) {
+      await say(
+        view,
+        "更新できません",
+        rustMismatchMessage(list.rustSourceVersion.version),
+      );
+      return false;
+    }
     const stale = list.rustPlansStale;
     view.message = stale
       ? `Rust 版エンジンを更新します。互換性の変更により TensorRT plan の再生成が必要です（所要時間: 約 10 分${torch.installed ? "" : "。PyTorch が未インストールのため、先に PyTorch を再インストールします"}）。`
@@ -690,26 +741,15 @@ export async function updateRustEngine(store: Store): Promise<boolean> {
 }
 
 /**
- * 接続した Rust 版エンジンが、このエディタより古い互換番号なら知らせる（Python 版には出さない）。
- * 「更新する」「Python 版に切り替える」「閉じる」。起動のたびに 1 回だけ。
+ * 接続した Rust 版エンジンが、このエディタより古い互換番号なら使用させず Python 版へ戻す（Python 版には出さない）。
+ * 互換なエンジンで続行できるなら true、戻せなければ false。
  */
-let compatNoticeShown = false;
-export async function checkEngineCompat(store: Store): Promise<void> {
-  if (compatNoticeShown || !isEngineOutdated(irodoriBackendInfo.value)) return;
-  compatNoticeShown = true;
-  const index = await showQuestionDialog({
-    type: "warning",
-    title: "Rust 版エンジンのバージョンが古くなっています",
-    message:
-      "この Rust 版エンジンは、現在のエディタより古いバージョンです（一部の機能や動作に互換性がない可能性があります）。更新するか、Python 版に切り替えてください。",
-    buttons: [
-      { text: "更新する", color: "primary" },
-      "Python 版に切り替える",
-      "閉じる",
-    ],
-    cancel: 2,
-    default: 0,
+export async function checkEngineCompat(store: Store): Promise<boolean> {
+  if (!isEngineOutdated(irodoriBackendInfo.value)) return true;
+  await showAlertDialog({
+    title: "Rust 版エンジンのバージョンが合いません",
+    message: `${rustMismatchMessage(irodoriBackendInfo.value.version)}\nPython 版エンジンに切り替えます。`,
+    ok: "Python 版に切り替える",
   });
-  if (index === 0) await updateRustEngine(store);
-  else if (index === 1) await switchToPython(store);
+  return await switchToPython(store);
 }

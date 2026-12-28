@@ -63,7 +63,11 @@ export type ComponentsList = {
   /** Rust 版の plan（shared は共通分）。 */
   rustPlans: { id: string; label: string; bytes: number }[];
   rustPlansBytes: number;
-  rustVersion: { version?: string; trt?: string | null } | null;
+  rustVersion: {
+    version?: string;
+    trt?: string | null;
+    compat?: number;
+  } | null;
   uvCacheBytes: number;
   /** Rust 版が、TensorRT の DLL をこれからダウンロードする必要があるか（Python 側の TensorRT も無いとき）。 */
   rustNeedsTrtDownload: boolean;
