@@ -135,6 +135,12 @@ class VoicevoxCompatTests(unittest.TestCase):
         status, query, _ = self.post("/audio_query?text=&speaker=0")
         self.assertEqual((status, query["irodori_text"]), (200, ""))
 
+    def test_rejected_before_reading_a_large_body_still_gets_the_answer(self):
+        # 本文を読み残して閉じると、Linux では応答の代わりに切断（ECONNRESET）になる。
+        body = {"irodori_text": "a" * 500_000}
+        self.assertEqual(self.post("/no-such-path", body)[0], 404)
+        self.assertEqual(self.post("/synthesis?speaker=0", body, {"Host": "attacker.example"})[0], 403)
+
     def test_synthesis_requires_integer_speaker(self):
         body = {"irodori_text": "a"}
         self.assert_422(self.synth(body, "/synthesis"), ["query", "speaker"])

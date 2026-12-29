@@ -1228,6 +1228,7 @@ class VoicevoxAdapter:
 
 class Handler(BaseHTTPRequestHandler):
     adapter: VoicevoxAdapter
+    _body_taken = False  # 本文を読み始めたか（HTTP/1.0 なので 1 接続 1 リクエスト）
 
     def log_message(self, fmt, *args):
         message = fmt % args
@@ -1238,6 +1239,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, body: bytes, content_type: str = "application/json; charset=utf-8",
               cache_control: str | None = None, retry_after: int | None = None):
+        if status >= 400:
+            self._drain_body()
         self.send_response(status)
         if retry_after is not None:
             self.send_header("Retry-After", str(retry_after))
@@ -1253,6 +1256,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", cache_control)
         self.end_headers()
         self.wfile.write(body)
+
+    def _drain_body(self) -> None:
+        """本文を読む前にエラーを返すとき、届いている本文を読み捨てる。
+
+        読み残したまま接続を閉じると、Linux では RST が飛び、相手は応答を受け取れずに切断になる。"""
+        if self._body_taken:
+            return
+        self._body_taken = True
+        try:
+            left = min(int(self.headers.get("Content-Length") or 0), MAX_BODY_BYTES)
+        except ValueError:
+            return
+        previous_timeout = self.connection.gettimeout()
+        deadline = time.monotonic() + 1.0
+        try:
+            while left > 0 and (wait := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(wait)
+                chunk = self.rfile.read1(min(left, 65536))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except OSError:
+            pass
+        finally:
+            self.connection.settimeout(previous_timeout)
 
     @contextlib.contextmanager
     def _synthesis_turn(self):
@@ -1282,6 +1310,7 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestBodyError(400, "request body is required")
         if length > max_bytes:
             raise RequestBodyError(413, f"request body exceeds {max_bytes} bytes")
+        self._body_taken = True
         previous_timeout = self.connection.gettimeout()
         # 大きな本文（音声の連結）は10秒では読み切れないことがある。
         self.connection.settimeout(10.0 if max_bytes <= MAX_BODY_BYTES else 120.0)
