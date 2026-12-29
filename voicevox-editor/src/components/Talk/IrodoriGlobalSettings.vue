@@ -1136,6 +1136,16 @@ const modelOptions = ref<ModelOption[]>([
     unsupportedBackends: ["radeon"],
   },
   {
+    label: "Irodori-TTS v5 Small W8A8（フルモデルを NVIDIA で速く）",
+    value: "Aratako/Irodori-TTS-v5-Small-Quantized/int8-dynamic",
+    group: "v5 系（次世代・Voice/Style 分離・演技タグ）",
+    description:
+      "RFモデル・INT8 量子化（重み・活性とも）/ win-triton・TensorRT・CUDA / MIT",
+    license: "MIT",
+    note: "約1.4GBをダウンロードします。v5 Small フルモデルの音声を作る本体を、重みも計算途中の値も INT8 にした公式の量子化版です。win-triton と TensorRT では、フルモデルより長文で約1〜2割速くなります。音はごくわずかに変わります。CUDA でも使えますが、速さはフルモデルと同じくらいです。TensorRT では初回だけ INT8 用の plan を作ります（数分）。",
+    unsupportedBackends: ["radeon"],
+  },
+  {
     label: "Irodori-TTS v5 Small INT8（省メモリ・CUDA 向け）",
     value: "Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only",
     group: "v5 系（次世代・Voice/Style 分離・演技タグ）",

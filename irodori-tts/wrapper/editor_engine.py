@@ -385,6 +385,7 @@ class EditorAdapter:
             # 判定できなかった結果は短時間だけ使い回し、次回のポーリングで取り直す。
             if info.get("metadataAvailable") or now - stamped < 60:
                 return info
+        import v5_w8a8
         config = {}
         resolved = None
         try:
@@ -396,6 +397,10 @@ class EditorAdapter:
             if local is not None:
                 resolved = str(local)
                 config = self._read_safetensors_config(local)
+                if config.get("_quantization") and not config.get("_trt_activation_scales"):
+                    config["_trt_activation_scales"] = v5_w8a8.uses_bundled_scales(local)
+            elif config and model == v5_w8a8.OFFICIAL_SOURCE:
+                config["_trt_activation_scales"] = True  # 目盛りはアプリに同梱（v5_w8a8.py。取得後に重みの指紋で確かめる）
             elif not config and not self._is_hf_model_source(model):
                 raise ValueError("unrecognized model source")
         except Exception as exc:

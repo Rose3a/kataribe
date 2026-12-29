@@ -31,6 +31,7 @@ W8A8_QUANTIZATION = "int8_dynamic_activation_int8_weight"
 
 V5_RUNTIME_DIR = BOX / "runtime" / "irodori-v5"
 BUILDER_DIR = BOX / "irodori-tts" / "bf16-fallback"
+OFFICIAL_W8A8_BUILDER = BUILDER_DIR / "v5_official_w8a8_builder.py"
 PLAN_SCHEMA_VERSION = 1
 MAX_RELATIVE_RMSE = 0.1
 MAX_RELATIVE_RMSE_INT4 = 0.05
@@ -65,11 +66,9 @@ def _read_config_json(checkpoint: Path | str) -> dict:
 
 
 def _has_trt_activation_scales(checkpoint: Path | str) -> bool:
-    try:
-        payload = json.loads(_read_metadata(checkpoint).get("irodori_quantization_json") or "{}")
-        return bool(payload.get("trt_activation_amax"))
-    except (ValueError, TypeError, AttributeError):
-        return False
+    """W8A8 の plan に要る活性の目盛りがあるか（メタデータか、本家の W8A8 用に同梱したもの）。"""
+    import v5_w8a8
+    return bool(v5_w8a8.quantization_payload(checkpoint)[0].get("trt_activation_amax"))
 
 
 def is_v5_checkpoint(checkpoint: Path | str) -> bool:
@@ -176,7 +175,15 @@ def v5_env_identity(mode: str) -> dict:
 
 def cache_identity(checkpoint: Path | str, mode: str | None = None) -> dict:
     resolved_mode = mode or plan_mode(checkpoint)
-    return dict(model=model_digest(checkpoint), **v5_env_identity(resolved_mode))
+    return dict(model=model_digest(checkpoint), **v5_env_identity(resolved_mode), **bundled_scales_identity(checkpoint))
+
+
+def bundled_scales_identity(checkpoint: Path | str | None = None) -> dict:
+    """同梱の目盛りで作る plan だけに足す鍵（ほかのモデルの plan の鍵は変えない）。None なら今の値。"""
+    import v5_w8a8
+    if checkpoint is not None and not v5_w8a8.uses_bundled_scales(checkpoint):
+        return {}
+    return dict(bundled_scales={p.name: digest(p) for p in (v5_w8a8.BUNDLED, OFFICIAL_W8A8_BUILDER)})
 
 
 def plan_filename(mode: str) -> str:
@@ -233,6 +240,9 @@ def _ensure_plan_mode(checkpoint: Path | str, mode: str, progress, log) -> Path:
         if mode in ("adaln", "fp8"):
             capture_args.append("--adaln")
         export_args = [str(builder), "export", "--label", label, "--mode", mode]
+    if "bundled_scales" in identity:
+        capture_args.insert(0, str(OFFICIAL_W8A8_BUILDER))
+        export_args.insert(0, str(OFFICIAL_W8A8_BUILDER))
     stage_export = {
         "adaln": "v5 adaLN 事前計算の ONNX 変換",
         "fp8": "v5 adaLN 事前計算の FP8 ONNX 変換",

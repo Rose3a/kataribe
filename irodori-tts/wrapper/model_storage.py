@@ -281,12 +281,14 @@ class ModelStorage:
                 }
                 label += v5_labels.get(mode, f"（v5・{mode}）")
                 try:
-                    from trt_v5 import FP16_BASE, v5_env_identity
+                    from trt_v5 import FP16_BASE, bundled_scales_identity, v5_env_identity
                     v5_env = {k: v for k, v in identity.items() if k != "model"}
-                    v5_current = v5_env == v5_env_identity(mode)
+                    # 本家の W8A8 の plan だけは、同梱の目盛りの鍵も持つ
+                    scales = bundled_scales_identity() if "bundled_scales" in identity else {}
+                    v5_current = v5_env == {**v5_env_identity(mode), **scales}
                     # FP16 の plan ができていれば、元の方式の plan は使わない（FP16 を作れなかったときの控え）
                     replaced = v5_current and os.environ.get("IRODORI_FP16", "1") != "0" and any(
-                        other == {**v5_env_identity(fp16), "model": identity.get("model")}
+                        other == {**v5_env_identity(fp16), **scales, "model": identity.get("model")}
                         for fp16, base in FP16_BASE.items() if base == mode for other in v5_ready)
                 except Exception:  # noqa: BLE001
                     v5_current = replaced = False

@@ -672,6 +672,8 @@ class TorchBackend:
                 codec_deterministic_decode=True,
                 split_rare_tokens=False,
             ))
+            if self.device == "cuda":
+                self._restore_w8a8()
         else:
             self.runtime = InferenceRuntime.from_key(RuntimeKey(
                 checkpoint=str(checkpoint),
@@ -756,6 +758,20 @@ class TorchBackend:
                         or vram_trim.low_vram_flag("IRODORI_KV_ON_DEMAND", low_vram)
                         or vram_trim.has_quantized_weights_outside_plan(self.runtime.model))
         return choice != "0"
+
+    def _restore_w8a8(self):
+        """W8A8 の v5 で、torchao の INT8 計算（Windows では 1 行に数秒）を通る層を BF16 に戻す。
+
+        DiT の主な 96 層は、Triton の INT8 で流せるときだけ INT8 のまま残す。
+        """
+        import v5_w8a8
+        restored = v5_w8a8.restore(self.runtime.model)
+        if v5_w8a8.has_int8_core(self.runtime.model):
+            import triton_v5
+            if not (self._graphs_wanted() and triton_v5.w8a8_supported(self.runtime.model)):
+                restored += v5_w8a8.restore(self.runtime.model, core=True)
+        if restored:
+            print(f"[torch] W8A8: restored {restored} INT8 layers to BF16", file=sys.stderr, flush=True)
 
     def _install_graphs(self):
         """v5 の条件エンコーダ・時間予測・文脈 K/V と DiT を CUDA Graph で流す（IRODORI_CUDA_GRAPHS=0 で止める）。
@@ -973,6 +989,10 @@ class TrtBackend:
                 codec_deterministic_decode=True,
                 split_rare_tokens=False,
             ))
+            import v5_w8a8
+            restored = v5_w8a8.restore(self.runtime.model)  # 主な 96 層は plan が受け持つので INT8 のまま
+            if restored:
+                print(f"[trt] W8A8: restored {restored} INT8 layers to BF16", file=sys.stderr, flush=True)
             self.original_forward = self.runtime.model.velocity
             self.adaln = None
             if self.engine.takes_mod:
