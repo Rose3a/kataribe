@@ -561,6 +561,8 @@ export const rootMiscSettingSchema = z.object({
   lipSyncTimeline: z.enum(["mora", "asr"]).default("mora"),
   // Irodori-TTS モデルの利用上の注意を確認したバージョン
   irodoriEthicsNoticeVersion: z.string().default(""),
+  // 初回チュートリアルを表示・完了（またはスキップ）したバージョン
+  irodoriTutorialVersion: z.string().default(""),
   // 話者IDごとに、確認済みの利用条件本文を識別する値
   reviewedIrodoriSpeakerPolicies: z.record(z.string(), z.string()).default({}),
   // セリフ生成後に裏で別シードのテイクを自動生成する合計テイク数（1 でオフ、既定 2、最大 5）

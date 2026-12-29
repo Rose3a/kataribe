@@ -76,6 +76,7 @@ import { computed, ref } from "vue";
 import type { Component } from "vue";
 import MarkdownView from "./HelpMarkdownViewSection.vue";
 import OssLicense from "./HelpOssLicenseSection.vue";
+import HelpTutorialReviewSection from "./HelpTutorialReviewSection.vue";
 import BaseListItem from "@/components/Base/BaseListItem.vue";
 import BaseNavigationView from "@/components/Base/BaseNavigationView.vue";
 import { useStore } from "@/store";
@@ -166,6 +167,11 @@ const pagedata = computed(() => {
     },
     ...(isIrodoriFork
       ? [
+          {
+            type: "item" as const,
+            name: "チュートリアルのおさらい",
+            component: HelpTutorialReviewSection,
+          },
           {
             type: "item" as const,
             name: "利用上の注意",

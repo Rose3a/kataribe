@@ -55,7 +55,10 @@
         }
       "
     />
-    <div class="audio-cell-body">
+    <div
+      class="audio-cell-body"
+      :data-tutorial-target="isActiveAudioCell ? 'audio-cell-input' : undefined"
+    >
       <!--
         input.valueをスクリプトから変更した場合は@changeが発火しないため、
         @blurと@keydown.prevent.enter.exactに分けている

@@ -5,7 +5,13 @@ import { ensureNotNullish } from "@/type/utility";
 import { useHotkeyManager, type HotkeyAction } from "@/plugins/hotkeyPlugin";
 import type { Store } from "@/store";
 import { irodoriBackendInfo } from "@/domain/irodori";
+import {
+  IRODORI_TUTORIAL_STEPS,
+  setIrodoriTutorialStartStep,
+} from "@/domain/irodoriTutorial";
 import { isProduction } from "@/helpers/platform";
+
+const isIrodoriFork = import.meta.env.VITE_APP_NAME === "voicevox-irodori";
 
 export const useCommonMenuBarData = (store: Store) => {
   const uiLocked = computed(() => store.getters.UI_LOCKED);
@@ -374,6 +380,40 @@ export const useCommonMenuBarData = (store: Store) => {
           },
           disableWhenUiLocked: true,
         },
+        ...(isIrodoriFork
+          ? [
+              {
+                type: "root" as const,
+                label: "チュートリアルのおさらい",
+                disableWhenUiLocked: false,
+                subMenu: [
+                  {
+                    type: "button" as const,
+                    label: "最初から開く",
+                    onClick() {
+                      setIrodoriTutorialStartStep("welcome");
+                      void store.actions.SET_DIALOG_OPEN({
+                        isIrodoriTutorialDialogOpen: true,
+                      });
+                    },
+                    disableWhenUiLocked: false,
+                  },
+                  { type: "separator" as const },
+                  ...IRODORI_TUTORIAL_STEPS.map((step, index) => ({
+                    type: "button" as const,
+                    label: `${index + 1}. ${step.title}`,
+                    onClick() {
+                      setIrodoriTutorialStartStep(step.id);
+                      void store.actions.SET_DIALOG_OPEN({
+                        isIrodoriTutorialDialogOpen: true,
+                      });
+                    },
+                    disableWhenUiLocked: false,
+                  })),
+                ],
+              },
+            ]
+          : []),
       ],
       options: [
         {

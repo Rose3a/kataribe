@@ -84,6 +84,7 @@ export const settingStoreState: SettingStoreState = {
   lipSyncBlink: "normal",
   lipSyncTimeline: "mora",
   irodoriEthicsNoticeVersion: "",
+  irodoriTutorialVersion: "",
   reviewedIrodoriSpeakerPolicies: {},
   irodoriAutoRetakeCount: 1,
 };
@@ -174,6 +175,7 @@ export const settingStore = createPartialStore<SettingStoreTypes>({
         "lipSyncBlink",
         "lipSyncTimeline",
         "irodoriEthicsNoticeVersion",
+        "irodoriTutorialVersion",
         "reviewedIrodoriSpeakerPolicies",
         "irodoriAutoRetakeCount",
       ] as const;

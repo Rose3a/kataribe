@@ -10,6 +10,7 @@
           textColor="toolbar-button-display"
           class="text-no-wrap text-bold q-mr-sm"
           :disable="button.disable.value"
+          :data-tutorial-target="button.tutorialTarget"
           @click="button.click"
           >{{ button.text }}</QBtn
         >
@@ -30,6 +31,7 @@ type ButtonContent = {
   text: string;
   click(): void;
   disable: ComputedRef<boolean>;
+  tutorialTarget?: string;
 };
 
 type SpacerContent = {
@@ -124,6 +126,7 @@ const usableButtons: Record<
   PLAY_CONTINUOUSLY: {
     click: playContinuously,
     disable: uiLocked,
+    tutorialTarget: "play-continuously",
   },
   STOP: {
     click: stop,
@@ -132,6 +135,7 @@ const usableButtons: Record<
   EXPORT_AUDIO_SELECTED: {
     click: generateAndSaveSelectedAudio,
     disable: computed(() => !activeAudioKey.value || uiLocked.value),
+    tutorialTarget: "export-audio-selected",
   },
   EXPORT_AUDIO_ALL: {
     click: generateAndSaveAllAudio,

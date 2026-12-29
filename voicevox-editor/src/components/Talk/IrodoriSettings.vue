@@ -10,7 +10,7 @@
         </div>
         <div class="settings-card-body">
           <div class="settings-label">基本の話者</div>
-          <div class="primary-voice">
+          <div class="primary-voice" data-tutorial-target="speaker-selector">
             <CharacterButton
               :selected-voice="audioItem.voice"
               :character-infos="store.state.characterInfos[engineId] ?? []"
@@ -812,7 +812,7 @@
       <div v-if="linePlaying" class="text-caption">
         この行を生成中。停止は上のボタンから
       </div>
-      <div class="settings-action">
+      <div class="settings-action" data-tutorial-target="play-active-line">
         <QBtn
           color="primary"
           icon="play_arrow"

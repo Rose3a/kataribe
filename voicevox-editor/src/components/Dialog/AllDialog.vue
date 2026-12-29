@@ -38,6 +38,11 @@
   <PresetManageDialog v-model:dialogOpened="isPresetManageDialogOpenComputed" />
   <HelpDialog v-model:dialogOpened="isHelpDialogOpenComputed" />
   <SpeakerTrainDialog v-model:dialogOpened="isSpeakerTrainDialogOpenComputed" />
+  <IrodoriTutorialDialog
+    v-if="isIrodoriFork"
+    v-model:dialogOpened="isIrodoriTutorialDialogOpenComputed"
+  />
+  <IrodoriSpotlightTour v-if="isIrodoriFork" />
   <IrodoriInspectDialog />
 </template>
 
@@ -60,6 +65,8 @@ import ExportSongAudioDialog from "@/components/Dialog/ExportSongAudioDialog/Con
 import PresetManageDialog from "@/components/Dialog/PresetManageDialog.vue";
 import HelpDialog from "@/components/Dialog/HelpDialog/HelpDialog.vue";
 import SpeakerTrainDialog from "@/components/Dialog/SpeakerTrainDialog.vue";
+import IrodoriTutorialDialog from "@/components/Dialog/IrodoriTutorialDialog.vue";
+import IrodoriSpotlightTour from "@/components/Dialog/IrodoriSpotlightTour.vue";
 import IrodoriInspectDialog from "@/components/Dialog/IrodoriInspectDialog.vue";
 import { useStore } from "@/store";
 import { filterCharacterInfosByStyleType } from "@/store/utility";
@@ -217,6 +224,15 @@ const isSpeakerTrainDialogOpenComputed = computed({
   set: (val) =>
     store.actions.SET_DIALOG_OPEN({
       isSpeakerTrainDialogOpen: val,
+    }),
+});
+
+// 初回・おさらいチュートリアルダイアログ
+const isIrodoriTutorialDialogOpenComputed = computed({
+  get: () => store.state.isIrodoriTutorialDialogOpen,
+  set: (val) =>
+    store.actions.SET_DIALOG_OPEN({
+      isIrodoriTutorialDialogOpen: val,
     }),
 });
 

@@ -2366,6 +2366,7 @@ export type DialogStates = {
   isPresetManageDialogOpen: boolean;
   isHelpDialogOpen: boolean;
   isSpeakerTrainDialogOpen: boolean;
+  isIrodoriTutorialDialogOpen: boolean;
 };
 
 export type UiStoreTypes = {

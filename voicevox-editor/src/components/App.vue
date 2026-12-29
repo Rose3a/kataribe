@@ -52,6 +52,10 @@ import SpeakerPolicyReviewDialog, {
   type SpeakerPolicyReview,
 } from "@/components/Dialog/SpeakerPolicyReviewDialog.vue";
 import { IRODORI_ETHICS_NOTICE_VERSION } from "@/domain/irodoriEthicsNotice";
+import {
+  IRODORI_TUTORIAL_VERSION,
+  setIrodoriTutorialStartStep,
+} from "@/domain/irodoriTutorial";
 import { IRODORI_VOICE_DESIGN_FOLDER } from "@/domain/irodori";
 import MenuBar from "@/components/Menu/MenuBar/MenuBar.vue";
 import { useMenuBarData as useTalkMenuBarData } from "@/components/Talk/menuBarData";
@@ -127,6 +131,24 @@ const getIrodoriSpeakerPolicyReviews = (): SpeakerPolicyReview[] =>
       };
     });
 
+const openIrodoriTutorialIfNeeded = () => {
+  if (
+    !isIrodoriFork ||
+    !isEnginesReady.value ||
+    isIrodoriEthicsDialogOpen.value ||
+    isSpeakerPolicyReviewDialogOpen.value ||
+    store.state.isIrodoriTutorialDialogOpen ||
+    store.state.irodoriEthicsNoticeVersion !== IRODORI_ETHICS_NOTICE_VERSION ||
+    store.state.irodoriTutorialVersion === IRODORI_TUTORIAL_VERSION
+  ) {
+    return;
+  }
+  setIrodoriTutorialStartStep("welcome");
+  void store.actions.SET_DIALOG_OPEN({
+    isIrodoriTutorialDialogOpen: true,
+  });
+};
+
 const openSpeakerPolicyReviewIfNeeded = () => {
   if (
     !isIrodoriFork ||
@@ -145,6 +167,8 @@ const openSpeakerPolicyReviewIfNeeded = () => {
   if (reviews.length > 0) {
     pendingSpeakerPolicyReviews.value = reviews;
     isSpeakerPolicyReviewDialogOpen.value = true;
+  } else {
+    openIrodoriTutorialIfNeeded();
   }
 };
 
@@ -174,10 +198,12 @@ const acceptSpeakerPolicyReview = () => {
     value: reviewedSpeakerPolicies,
   });
   isSpeakerPolicyReviewDialogOpen.value = false;
+  openIrodoriTutorialIfNeeded();
 };
 
 const deferSpeakerPolicyReview = () => {
   isSpeakerPolicyReviewDialogOpen.value = false;
+  openIrodoriTutorialIfNeeded();
 };
 
 watch(
