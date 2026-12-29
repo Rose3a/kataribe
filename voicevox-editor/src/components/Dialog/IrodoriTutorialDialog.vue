@@ -866,7 +866,7 @@ const codecBackendOptions = computed<
     label: "自動（推奨）",
     value: "auto",
     description:
-      "選んだエンジンと同じ方式を使います。TensorRT では TensorRT、win-triton の通常 48kHz では Triton、それ以外は PyTorch です。",
+      "選んだエンジンと同じ方式を使います。TensorRT では TensorRT、win-triton の通常 48kHz と 24kHz では Triton、それ以外は PyTorch です。",
   },
   {
     label: "PyTorch（plan 変換なし）",

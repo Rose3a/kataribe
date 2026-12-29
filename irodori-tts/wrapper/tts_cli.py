@@ -707,7 +707,9 @@ class TorchBackend:
                 print(f"[torch] TensorRT codec unavailable, using PyTorch codec: {exc}",
                       file=sys.stderr, flush=True)
         if fp16_decoder or fp16_encoder:
-            codec_fp16.install(self.runtime, decoder=fp16_decoder, encoder=fp16_encoder, triton=True)
+            # 蒸留版と 24kHz はこのあと入れ替えるので、フル版の Triton カーネルはコンパイルしない
+            codec_fp16.install(self.runtime, decoder=fp16_decoder, encoder=fp16_encoder,
+                               triton=os.environ.get("IRODORI_CODEC_DECODER", "full") in ("", "full"))
         if self.codec is not None:
             # codec_fp16.install のウォームアップ完了後に予備の PyTorch デコーダを CPU へ退避する
             import vram_trim
@@ -722,7 +724,7 @@ class TorchBackend:
                         and codec_decoder.is_distilled_decoder(decoder_variant)
                         and codec_fp16.install_distilled(self.runtime, decoder_variant)):
                     print(f"[torch] codec decoder (FP16 fused): {decoder_variant}", file=sys.stderr, flush=True)
-                elif codec_decoder.install_torch_decoder(self.runtime, decoder_variant):
+                elif codec_decoder.install_torch_decoder(self.runtime, decoder_variant, triton=True):
                     print(f"[torch] codec decoder: {decoder_variant}", file=sys.stderr, flush=True)
             except Exception as exc:  # noqa: BLE001 - fall back to the full PyTorch codec
                 print(f"[torch] distilled codec decoder ({decoder_variant}) unavailable, using full codec: {exc}",

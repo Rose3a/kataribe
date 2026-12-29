@@ -482,7 +482,7 @@ class EditorAdapter:
         """ボコーダの実行方式（auto / pytorch / trt）を実効の 'pytorch' / 'trt' に解決する。
 
         auto は選んだエンジンにそろえ、TensorRT のときだけ 'trt' にする。win-triton は 'pytorch' の中で、
-        通常 48kHz なら Triton のデコーダを使う（codec_fp16.install）。
+        通常 48kHz と 24kHz なら Triton のデコーダを使う（codec_fp16.install・triton_fast_decoder）。
         """
         current = settings if settings is not None else self.settings
         choice = str(current.get("codec_backend", "auto") or "auto").strip().lower()

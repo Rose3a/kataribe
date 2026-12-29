@@ -342,13 +342,28 @@ def install_selected_plan(runtime, plan):
     return trt_codec.install(runtime, plan)
 
 
-def install_torch_decoder(runtime, variant: str | None) -> bool:
-    """Swap ``runtime.codec.model.decoder`` to the selected small decoder in PyTorch."""
+def _install_triton_fast(runtime) -> bool:
+    if not str(runtime.codec.device).startswith("cuda"):
+        return False
+    import triton_v5
+    if not triton_v5.supported():  # Triton が無い環境では、カーネルのファイルを読み込めない
+        return False
+    import triton_fast_decoder
+    return triton_fast_decoder.install(runtime)
+
+
+def install_torch_decoder(runtime, variant: str | None, *, triton: bool = False) -> bool:
+    """Swap ``runtime.codec.model.decoder`` to the selected small decoder in PyTorch.
+
+    ``triton`` tries the Triton version of ``fast-24k`` first (win-triton).
+    """
     resolved = normalize_codec_decoder(variant, default="full")
     if resolved == "full":
         return False
     if resolved == FAST_DECODER:
         import fast_decoder
+        if triton and _install_triton_fast(runtime):
+            return True
         fast_decoder.install_torch(runtime)
         return True
     from torch import nn
