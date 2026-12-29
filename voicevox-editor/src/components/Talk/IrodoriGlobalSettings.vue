@@ -894,7 +894,7 @@ const codecBackendOptions = computed<
     label: "自動（推奨）",
     value: "auto",
     description:
-      "TensorRT / win-triton では TensorRT（導入済みのとき）、それ以外は PyTorch（FP16 融合）を使います。",
+      "win-triton の通常 48kHz では Triton、ほかの TensorRT / win-triton では TensorRT（導入済みのとき）、それ以外は PyTorch（FP16 融合）を使います。",
   },
   {
     label: "PyTorch（plan 変換なし）",
@@ -919,6 +919,10 @@ const codecBackend = computed<IrodoriCodecBackend>({
 });
 const resolvedCodecBackendLabel = computed(() => {
   const backend = settings.value?.backend ?? "cpu";
+  // エンジンの codec_fp16.auto_uses_triton と同じ決め方
+  if (backend === "triton" && codecDecoder.value === "full") {
+    return "Triton";
+  }
   if (
     availableBackends.value.trt === true &&
     ["trt", "triton"].includes(backend)
@@ -935,7 +939,7 @@ const codecBackendNote = computed(() => {
     return `現在の環境・バックエンドでは「${resolvedCodecBackendLabel.value}」で読み込みます。DiT とボコーダを別々の方式（例: win-triton + TensorRT ボコーダ）で組み合わせられます。「設定を適用」で反映されます。`;
   }
   if (codecBackend.value === "pytorch") {
-    return "ボコーダは TensorRT を使わずに読み込みます（codec plan のビルド不要）。「設定を適用」で反映されます。";
+    return "ボコーダは TensorRT を使わずに読み込みます（codec plan のビルド不要。win-triton の通常 48kHz では Triton）。「設定を適用」で反映されます。";
   }
   return "ボコーダを TensorRT で読み込みます（win-triton や CUDA の DiT と併用可能）。「設定を適用」で反映されます。";
 });

@@ -713,7 +713,7 @@ def _cuda_storages(*roots):
                 stack.extend(v for v in vars(module).values() if isinstance(v, torch.Tensor))
         elif isinstance(item, (list, tuple)):
             stack.extend(item)
-        elif type(item).__module__ in ("velocity_graphs", "triton_v5", "codec_fp16", "stream_decode"):
+        elif type(item).__module__ in ("velocity_graphs", "triton_v5", "codec_fp16", "triton_codec", "stream_decode"):
             stack.extend(vars(item).values())
     return list(found.values())
 

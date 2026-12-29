@@ -218,7 +218,7 @@ class EditorTritonBackendTests(unittest.TestCase):
             ckpt = Path(folder) / "model.safetensors"
             ckpt.write_bytes(b"")
             for backend, decoder, expected, expected_codec, expect_prepare in (
-                ("triton", "full", "1", "1", True),
+                ("triton", "full", "1", "0", False),  # Triton のデコーダ
                 ("triton", "w768-48k", "1", "1", True),
                 ("cuda", "full", "0", "0", False),
             ):
@@ -260,7 +260,7 @@ class EditorTritonBackendTests(unittest.TestCase):
         cases = [
             # (trt_avail, backend, codec_backend, env_off, expected)
             (True, "trt", "auto", False, "trt"),
-            (True, "triton", "auto", False, "trt"),
+            (True, "triton", "auto", False, "pytorch"),  # 中で Triton のデコーダを使う
             (True, "cuda", "auto", False, "pytorch"),
             (True, "cpu", "auto", False, "pytorch"),
             (True, "radeon", "auto", False, "pytorch"),
@@ -295,6 +295,20 @@ class EditorTritonBackendTests(unittest.TestCase):
                 got, expected,
                 f"trt={trt_avail} backend={backend} codec_backend={codec_backend} env_off={env_off}",
             )
+
+    def test_auto_keeps_tensorrt_where_triton_has_no_decoder(self):
+        import editor_engine
+
+        adapter = editor_engine.EditorAdapter.__new__(editor_engine.EditorAdapter)
+        adapter.available_backends = lambda: {"cpu": True, "cuda": True, "triton": True, "trt": True, "radeon": False}
+        for decoder, env, expected in (
+            ("full", {}, "pytorch"), ("w768-48k", {}, "trt"), ("fast-24k", {}, "trt"),
+            ("full", {"IRODORI_TRITON_CODEC": "0"}, "trt"), ("full", {"IRODORI_FP16": "0"}, "trt"),
+        ):
+            settings = dict(editor_engine.EditorAdapter.DEFAULT_SETTINGS, backend="triton",
+                            codec_backend="auto", codec_decoder=decoder)
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(adapter._resolve_codec_backend(settings), expected, (decoder, env))
 
     def test_validate_codec_backend(self):
         import editor_engine

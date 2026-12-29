@@ -216,15 +216,35 @@ def _install_encoder(codec, encoder, in_proj) -> None:
     codec.encode_waveform = view.encode_waveform
 
 
-def install(runtime, *, decoder: bool = True, encoder: bool = False) -> bool:
+def auto_uses_triton(backend: str, decoder: str | None) -> bool:
+    """ボコーダが「自動」のとき、TensorRT が入っていても Triton のデコーダを使うか。
+
+    win-triton のフル版だけ。速さは TensorRT とほぼ同じで、VRAM と静かな所の高域ノイズが少ない。
+    蒸留版と 24kHz には Triton 版がない。
+    """
+    return (backend == "triton" and (decoder or "full") == "full"
+            and os.environ.get("IRODORI_TRITON_CODEC", "1") != "0" and os.environ.get("IRODORI_FP16", "1") != "0")
+
+
+def _triton_decoder(codec):
+    """win-triton のデコーダ（triton_codec）。使えなければ None。"""
+    try:
+        import triton_codec
+        return triton_codec.build(codec.model, codec.latent_dim, int(codec.model.hop_length)) if triton_codec.wanted() else None
+    except Exception as exc:  # noqa: BLE001 - cuDNN の方で動かす
+        print(f"[torch] Triton codec decoder unavailable, using cuDNN: {exc}", file=sys.stderr, flush=True)
+        return None
+
+
+def install(runtime, *, decoder: bool = True, encoder: bool = False, triton: bool = False) -> bool:
     """FP32 で読んだ codec のデコーダ（decoder）と参照音声のエンコーダ（encoder）を FP16 にし、残りを BF16 にする。
 
-    デコーダを FP16 版に替えられたら True。
+    triton なら、デコーダは Triton 版を先に試す。デコーダを FP16 版に替えられたら True。
     """
     codec = runtime.codec
     model = codec.model
-    fast = None
-    if decoder:
+    fast = _triton_decoder(codec) if decoder and triton else None
+    if decoder and fast is None:
         try:
             fast = Decoder(model)
             hop = int(model.hop_length)

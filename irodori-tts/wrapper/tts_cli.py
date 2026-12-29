@@ -705,7 +705,7 @@ class TorchBackend:
                 print(f"[torch] TensorRT codec unavailable, using PyTorch codec: {exc}",
                       file=sys.stderr, flush=True)
         if fp16_decoder or fp16_encoder:
-            codec_fp16.install(self.runtime, decoder=fp16_decoder, encoder=fp16_encoder)
+            codec_fp16.install(self.runtime, decoder=fp16_decoder, encoder=fp16_encoder, triton=True)
         if self.codec is not None:
             # codec_fp16.install のウォームアップ完了後に予備の PyTorch デコーダを CPU へ退避する
             import vram_trim

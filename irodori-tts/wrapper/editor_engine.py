@@ -485,6 +485,9 @@ class EditorAdapter:
             return "trt" if (trt_avail and backend in ("trt", "triton", "cuda")) else "pytorch"
         if os.environ.get("IRODORI_TRT_CODEC") == "0" or not trt_avail:
             return "pytorch"
+        from codec_fp16 import auto_uses_triton
+        if auto_uses_triton(backend, normalize_codec_decoder(current.get("codec_decoder", DEFAULT_CODEC_DECODER))):
+            return "pytorch"  # 中で Triton のデコーダが選ばれる
         return "trt" if backend in ("trt", "triton") else "pytorch"
 
     def validate(self, value):
