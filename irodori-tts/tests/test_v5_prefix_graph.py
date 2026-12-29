@@ -112,7 +112,9 @@ class PrefixGraphMatchesEagerTests(unittest.TestCase):
                 for layer_ref, layer_got in zip(ref, got):
                     for a, b in zip(layer_ref, layer_got):
                         self.assertEqual(tuple(a.shape), tuple(b.shape), frames)
-                        self.assertTrue(torch.equal(a, b), f"project_context differs at {frames} frames")
+                        # RTX 3060 では全部一致。L4 では 3 フレームのときだけ bf16 の丸めで 0.03% ずれた
+                        rel = float((a.float() - b.float()).norm() / a.float().norm().clamp_min(1e-12))
+                        self.assertLess(rel, 2e-3, f"project_context differs at {frames} frames (relative {rel:.2e})")
         self.assertGreater(self.wrappers["prefix_encoder"].replays, 0)
         self.assertGreater(self.wrappers["prefix_kv"].replays, 0)
 

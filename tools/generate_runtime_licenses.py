@@ -97,7 +97,7 @@ def main():
     node_license = ROOT / ".local/node/24.11.1/LICENSE"
     if node_license.is_file():
         entries.append({"name": "Node.js", "version": "24.11.1", "license": "MIT and bundled third-party licenses", "url": "https://github.com/nodejs/node/blob/v24.11.1/LICENSE", "text": node_license.read_text(encoding="utf-8")})
-    if (ROOT / ".local/bin/uv.exe").is_file():
+    if any((ROOT / ".local/bin" / name).is_file() for name in ("uv.exe", "uv")):
         entries.append({"name": "uv（セットアップ用）", "version": "0.9.7", "license": "MIT OR Apache-2.0", "url": "https://github.com/astral-sh/uv/tree/0.9.7", "text": "\n\n".join((SOURCES / filename).read_text(encoding="utf-8") for filename in ("uv-license-mit.txt", "uv-license-apache.txt"))})
     # Windows でも LF で書き、本文の CRLF もそろえる（PC による差を出さない）。
     text = json.dumps(entries, ensure_ascii=False, indent=2).replace("\\r\\n", "\\n")

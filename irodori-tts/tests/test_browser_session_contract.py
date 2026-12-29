@@ -1,6 +1,10 @@
 import io
 import json
+import os
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -84,6 +88,33 @@ class BrowserSessionAuthTests(unittest.TestCase):
         with patch.object(browser_session.urllib.request, "urlopen",
                           side_effect=urllib.error.URLError("connection refused")):
             self.assertFalse(browser_session.shutdown_engine())
+
+
+class PlatformScriptTests(unittest.TestCase):
+    """Windows はバッチ、Linux はシェルスクリプトで同じものを起動する。"""
+    BOX = Path(__file__).resolve().parents[2]
+
+    def test_scripts_for_this_platform_are_in_the_repository(self):
+        suffix = ".bat" if os.name == "nt" else ".sh"
+        for script in browser_session.service_scripts(self.BOX):
+            self.assertEqual(script.suffix, suffix)
+            self.assertTrue(script.is_file(), script)
+
+    @unittest.skipIf(os.name == "nt", "Linux だけ")
+    def test_stop_also_ends_what_the_script_started(self):
+        with tempfile.TemporaryDirectory() as folder:
+            script, marker = Path(folder) / "serve.sh", Path(folder) / "pid"
+            script.write_text(f"sleep 60 & echo $! > '{marker}.tmp'; mv '{marker}.tmp' '{marker}'; wait\n")
+            process = browser_session.start_batch(script, Path(folder))
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            child = marker.read_text().strip()
+            browser_session.stop_process(process)
+            self.assertIsNotNone(process.poll())
+            time.sleep(0.3)
+            state = subprocess.run(["ps", "-o", "stat=", "-p", child], capture_output=True, text=True).stdout.strip()
+            self.assertTrue(state == "" or state.startswith("Z"), state)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 
 # kataribe
 
-Windows 向けの Irodori-TTS 実行環境と、Irodori 対応 VOICEVOX Editor のリポジトリです。
+Windows 向け（Linux は試験対応）の Irodori-TTS 実行環境と、Irodori 対応 VOICEVOX Editor のリポジトリです。
 環境の GPU を自動判定し、CUDA / DirectML (Radeon) / CPU の各バックエンドを構成します。
 
 ※モデルの重みファイル、生成音声、仮想環境などはリポジトリに含まれません（セットアップ時に自動取得、または手動配置）。
@@ -43,8 +43,8 @@ kataribe では、本ツールで利用可能な追加の話者様・音声デ�
 
 ## 動作要件
 
-- Windows 10 / 11
-- NVIDIA GPU（CUDA）または AMD Radeon GPU（DirectML）※CPUのみでも動作可能
+- Windows 10 / 11、または Ubuntu 22.04 / 24.04（x86_64、[試験対応](#ubuntulinuxで使う試験対応)）
+- NVIDIA GPU（CUDA）または AMD Radeon GPU（DirectML、Windows のみ）※CPUのみでも動作可能
 
 Python 3.11、uv、Node.js、pnpm などのツール類は、初回セットアップ時に `.local` ディレクトリへ自動的にダウンロード・配置されます。
 
@@ -64,6 +64,23 @@ setup.bat
 open_browser.bat
 ```
 通常は `open_browser.bat` を使用してください。ブラウザ版のエディタとエンジンを起動します。
+
+### Ubuntu（Linux）で使う（試験対応）
+
+NVIDIA のドライバーが入った Ubuntu で、次を実行します。`sudo` は要りません（`curl` が無ければ先に `sudo apt install curl`）。
+
+```bash
+git clone https://github.com/Rose3a/kataribe.git
+cd kataribe
+./setup.sh          # GPU があれば CUDA 版、無ければ CPU 版
+./open_browser.sh   # ブラウザ版を起動（止めるときは Ctrl+C）
+```
+
+- 画面を使わず、コマンドラインだけで使う場合: `./setup.sh --engine-only` のあと `./tts_cli.sh --speaker tsukuyomi --text こんにちは。`
+- TensorRT も使う場合: `./setup.sh --trt`（NVIDIA の使用許諾の確認が出ます）
+- GPU サーバーなど別の PC で動かす場合は、手元の PC から `ssh -L 5173:127.0.0.1:5173 -L 50125:127.0.0.1:50125 -L 50126:127.0.0.1:50126 <サーバー>` でつなぎ、手元のブラウザで `http://127.0.0.1:5173` を開きます。
+- Triton は PyTorch に含まれるので、追加の導入は要りません。設定の「win-triton」を選ぶと使えます。
+- Rust 版エンジン、デスクトップ版エディタ、設定画面からのコンポーネントの追加・削除は、Windows だけの対応です。
 
 ### うまく読めない語があるとき
 
@@ -129,6 +146,9 @@ GitHub Releases での配布も検討しています。
 ```text
 setup.bat           初回セットアップ用バッチ
 open_browser.bat    ブラウザ版起動バッチ
+setup.sh            初回セットアップ（Ubuntu）
+open_browser.sh     ブラウザ版の起動（Ubuntu）
+tts_cli.sh          コマンドラインでの音声生成（Ubuntu）
 bat/                セットアップ・起動用バッチファイル
 irodori-tts/        Irodori API ラッパーおよびテスト
 runtime/trt-lab/    Irodori-TTS ランタイム本体

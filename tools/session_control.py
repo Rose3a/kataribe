@@ -84,7 +84,9 @@ class BoxState:
         return override if override in ("python", "rust") else self.saved_backend()
 
     def pytorch_present(self) -> bool:
-        return (self.local / "venv" / "Lib" / "site-packages" / "torch" / "__init__.py").is_file()
+        venv = self.local / "venv"
+        site = [venv / "Lib" / "site-packages"] if os.name == "nt" else venv.glob("lib/python3*/site-packages")
+        return any((folder / "torch" / "__init__.py").is_file() for folder in site)
 
     def rust_paths(self) -> tuple[Path, Path]:
         base = self.local / "rust-engine"
@@ -165,6 +167,8 @@ class ComponentJob:
         return script
 
     def _spawn(self, args: list[str]) -> subprocess.Popen:
+        if os.name != "nt":  # components.ps1 は Windows 用
+            raise RuntimeError("Linux では、ここから入れたり消したりできません。TensorRT は ./setup.sh --trt で入れてください")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         return subprocess.Popen(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",

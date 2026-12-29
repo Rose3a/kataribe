@@ -95,9 +95,13 @@ def tie_children_to_this_process() -> bool:
 
 
 def open_folder(path) -> None:
-    """フォルダを Explorer で開く。エンジンを閉じてもウィンドウが一緒に閉じないよう、ジョブの外で起動する。"""
+    """フォルダを Explorer（Linux は xdg-open）で開く。エンジンを閉じてもウィンドウが一緒に閉じないよう、ジョブの外で起動する。"""
     if os.name != "nt":
-        raise OSError("opening folders is supported on Windows only")
+        import shutil
+        if not shutil.which("xdg-open") or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            raise OSError(f"この環境ではフォルダの画面を開けません。場所: {path}")
+        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return
     flags = CREATE_BREAKAWAY_FROM_JOB if _job is not None else 0
     try:
         subprocess.Popen(["explorer", str(path)], creationflags=flags, close_fds=True)

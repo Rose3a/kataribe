@@ -689,8 +689,9 @@ class V5TensorRTTests(unittest.TestCase):
                         self.assertEqual(trt_v5.plan_mode(v5_rf), "w8a8")
                         self.assertEqual(trt_v5.plan_mode(v5_mf), "w8a8_bf16")
             # v5_sources("adaln") must not include v5_int8_builder so BF16 plans stay valid
-            self.assertNotIn("irodori-tts\\bf16-fallback\\v5_int8_builder.py", trt_v5.v5_sources("adaln"))
-            self.assertIn("irodori-tts\\bf16-fallback\\v5_int8_builder.py", trt_v5.v5_sources("w8a8"))
+            int8_builder = os.path.join("irodori-tts", "bf16-fallback", "v5_int8_builder.py")
+            self.assertNotIn(int8_builder, trt_v5.v5_sources("adaln"))
+            self.assertIn(int8_builder, trt_v5.v5_sources("w8a8"))
 
             # model_storage classifies and labels v5 plans cleanly
             box = root / "box"

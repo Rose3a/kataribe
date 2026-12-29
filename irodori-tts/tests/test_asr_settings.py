@@ -40,15 +40,16 @@ class AsrSettingTests(unittest.TestCase):
     def test_applied_to_the_asr_without_reloading_the_engine(self):
         reader = self.adapter.timeline_reader
         reader._model = {"fake": True}
+        threads = reader.threads + 1  # 自動の値は PC のコア数で変わるので、必ず違う値にする
         with patch.object(self.adapter, "_close_locked") as close, \
                 patch.object(self.adapter, "_cancel_warmup") as cancel:
-            status = self.adapter.configure({"asr_threads": 5, "asr_idle_minutes": 0})
+            status = self.adapter.configure({"asr_threads": threads, "asr_idle_minutes": 0})
             close.assert_not_called()
             cancel.assert_not_called()
-        self.assertEqual(reader.threads, 5)
+        self.assertEqual(reader.threads, threads)
         self.assertEqual(reader.idle_seconds, 0)
         self.assertIsNone(reader._model)  # スレッド数は読み込むときに決まるので、次に使うとき読み直す
-        self.assertEqual(status["asr"]["threads"], 5)
+        self.assertEqual(status["asr"]["threads"], threads)
         self.assertEqual(status["settings"]["asr_idle_minutes"], 0)
 
     def test_zero_threads_is_automatic(self):

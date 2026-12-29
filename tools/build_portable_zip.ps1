@@ -62,7 +62,7 @@ Copy-Item -LiteralPath (Join-Path $editorDir 'IRODORI_EDITOR.md') -Destination (
 # Runtime files come from git so that new modules are picked up automatically and
 # local experiments, caches and tests stay out. Development-only files are skipped.
 $include = '^(LICENSE|LICENSES\.md|setup\.bat|bat/|irodori-tts/|runtime/|licenses/|models/|speakers/|tools/|voicevox-editor/public/[^/]*licenses\.json$)'
-$exclude = '^(irodori-tts/tests/|tools/(Launcher\.cs|build_portable_zip\.ps1|build_english_dictionary\.py|bench_[^/]*|test_[^/]*|setup_colab\.sh|release/)|models/\.gitattributes$)'
+$exclude = '^(irodori-tts/tests/|tools/(linux/|Launcher\.cs|build_portable_zip\.ps1|build_english_dictionary\.py|bench_[^/]*|test_[^/]*|setup_colab\.sh|release/)|models/\.gitattributes$)'
 $files = @(& git -C $box -c core.quotepath=false ls-files) | Where-Object { $_ -match $include -and $_ -notmatch $exclude }
 if ($LASTEXITCODE -ne 0 -or !$files.Count) { throw 'git ls-files failed.' }
 foreach ($file in $files) {

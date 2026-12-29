@@ -75,7 +75,8 @@ class BoxStateTests(unittest.TestCase):
         (rust / "kataribe-rs.exe").write_bytes(b"x")
 
     def _torch(self):
-        torch = self.box / ".local" / "venv" / "Lib" / "site-packages" / "torch"
+        lib = ("Lib",) if os.name == "nt" else ("lib", "python3.11")
+        torch = self.box.joinpath(".local", "venv", *lib, "site-packages", "torch")
         torch.mkdir(parents=True)
         (torch / "__init__.py").write_text("x")
 

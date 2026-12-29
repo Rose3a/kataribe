@@ -1,4 +1,4 @@
-"""Own the editor engine and Vite processes for the browser editor session."""
+"""Own the editor engine and Vite processes for the browser editor session (open_browser.bat / open_browser.sh)."""
 from __future__ import annotations
 
 import argparse
@@ -163,7 +163,10 @@ def project_root() -> Path:
 
 
 def resolve_python(box: Path) -> Path:
-    candidates = (box / "irodori-tts" / ".venv" / "Scripts" / "python.exe", box / ".local" / "venv" / "Scripts" / "python.exe")
+    if os.name == "nt":
+        candidates = (box / "irodori-tts" / ".venv" / "Scripts" / "python.exe", box / ".local" / "venv" / "Scripts" / "python.exe")
+    else:
+        candidates = (box / ".local" / "venv" / "bin" / "python",)
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -257,7 +260,18 @@ def _creation_flags() -> int:
     return flags
 
 
+def service_scripts(box: Path) -> tuple[Path, Path, Path]:
+    """(ランチャー, エンジンを起動するもの, 画面を起動するもの)。Windows はバッチ、ほかはシェルスクリプト。"""
+    if os.name == "nt":
+        return box / "open_browser.bat", box / "bat" / "serve_editor_engine.bat", box / "bat" / "serve_browser.bat"
+    linux = box / "tools" / "linux"
+    return box / "open_browser.sh", linux / "serve_editor_engine.sh", linux / "serve_browser.sh"
+
+
 def start_batch(batch: Path, box: Path, *arguments: str) -> subprocess.Popen:
+    if os.name != "nt":
+        # 端末の Ctrl+C が直接届かないよう別のセッションにし、止めるときはまとめて止める（stop_process）
+        return subprocess.Popen(["bash", str(batch), *arguments], cwd=str(box), start_new_session=True)
     return subprocess.Popen([os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(batch), *arguments], cwd=str(box), creationflags=_creation_flags(), close_fds=False)
 
 
@@ -268,11 +282,14 @@ def stop_process(process: subprocess.Popen | None, wait: float = 3.0) -> None:
         subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     else:
         try:
-            process.terminate()
+            os.killpg(process.pid, signal.SIGTERM)
             process.wait(timeout=wait)
             return
         except (OSError, subprocess.TimeoutExpired):
-            process.kill()
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
     try:
         process.wait(timeout=wait)
     except (OSError, subprocess.TimeoutExpired):
@@ -339,7 +356,7 @@ class BrowserSession:
             self._log_start = (self.box / "logs" / "browser-engine.log").stat().st_size
         except OSError:
             self._log_start = 0
-        self.engine = self._start_batch(self.box / "bat" / "serve_editor_engine.bat", str(ENGINE_PORT))
+        self.engine = self._start_batch(service_scripts(self.box)[1], str(ENGINE_PORT))
 
     def stop_engine(self) -> None:
         self.engine_wanted = False
@@ -421,7 +438,7 @@ class BrowserSession:
             self.start_debug_streams()
         self.control.serve()
         self.start_engine()
-        self.browser = self._start_batch(self.box / "bat" / "serve_browser.bat")
+        self.browser = self._start_batch(service_scripts(self.box)[2])
         self.wait_ready()
         if DEBUG:
             if _CONSOLE_UI is not None:
@@ -429,7 +446,12 @@ class BrowserSession:
                                          f"  [#7f948a]UI[/] [underline #8ecbff]{BROWSER_URL}[/]")
             else:
                 print("[session] engine and browser UI are ready", flush=True)
-        webbrowser.open(BROWSER_URL)
+        if os.name == "nt" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+            webbrowser.open(BROWSER_URL)
+        else:  # サーバーなど画面の無い環境
+            print(f"起動しました。ブラウザで {BROWSER_URL} を開いてください。別の PC から使うときは、手元で次を実行してから開きます:\n"
+                  f"  ssh -L {UI_PORT}:127.0.0.1:{UI_PORT} -L {ENGINE_PORT}:127.0.0.1:{ENGINE_PORT} "
+                  f"-L {CONTROL_PORT}:127.0.0.1:{CONTROL_PORT} <このサーバー>", flush=True)
         while self.launcher.exists():
             self.check_engine()
             if self.browser.poll() is not None:
@@ -440,7 +462,7 @@ class BrowserSession:
 
 def check(box: Path) -> int:
     python = resolve_python(box)
-    required = [box / "open_browser.bat", box / "bat" / "serve_editor_engine.bat", box / "bat" / "serve_browser.bat", box / "irodori-tts" / "wrapper" / "editor_engine.py"]
+    required = [*service_scripts(box), box / "irodori-tts" / "wrapper" / "editor_engine.py"]
     missing = [str(path) for path in required if not path.is_file()]
     if missing:
         raise FileNotFoundError("Missing required files: " + ", ".join(missing))
@@ -452,7 +474,7 @@ def check(box: Path) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--launcher", type=Path, default=project_root() / "open_browser.bat")
+    parser.add_argument("--launcher", type=Path, default=service_scripts(project_root())[0])
     parser.add_argument("--check", action="store_true", help="validate paths without starting services")
     parser.add_argument("--no-pause", action="store_true", help="accepted for launcher compatibility")
     parser.add_argument("--debug", action="store_true", help="stream engine/UI logs and timings to the console")
@@ -472,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
         return check(box)
     session = BrowserSession(box, args.launcher.resolve())
     atexit.register(session.cleanup)
-    for signal_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+    for signal_name in ("SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"):
         signal_number = getattr(signal, signal_name, None)
         if signal_number is not None:
             signal.signal(signal_number, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
