@@ -73,12 +73,9 @@ def run(args) -> int:
             raise SystemExit("TensorRT is not installed; cannot use --codec-backend trt")
         effective_codec = "trt"
     else:
-        from codec_fp16 import auto_uses_triton  # same choice as EditorAdapter._resolve_codec_backend
-        effective_codec = (
-            "pytorch" if (os.environ.get("IRODORI_TRT_CODEC") == "0"
-                          or auto_uses_triton(args.backend, os.environ.get("IRODORI_CODEC_DECODER")))
-            else ("trt" if trt_avail and args.backend in ("trt", "triton") else "pytorch")
-        )
+        # same choice as EditorAdapter._resolve_codec_backend
+        effective_codec = ("trt" if trt_avail and args.backend == "trt"
+                           and os.environ.get("IRODORI_TRT_CODEC") != "0" else "pytorch")
     os.environ.pop("IRODORI_TRT_CODEC_PLAN", None)
     if effective_codec == "trt":
         os.environ["IRODORI_TRT_CODEC"] = "1"
@@ -174,7 +171,7 @@ def main() -> int:
     ap.add_argument("--checkpoint")
     ap.add_argument("--backend", default="trt", choices=("trt", "triton", "cuda", "cpu"))
     ap.add_argument("--codec-backend", default="auto", choices=("auto", "pytorch", "trt"),
-                    help="Vocoder execution backend (auto: Triton for the full decoder on triton, else TRT for trt/triton when installed)")
+                    help="Vocoder execution backend (auto: same engine as --backend, so TRT only for trt)")
     ap.add_argument("--plan", help="DiT plan to use instead of the cached build (A/B checks)")
     ap.add_argument("--speaker", default="tsukuyomi")
     ap.add_argument("--embed-dir", action="append", default=[])

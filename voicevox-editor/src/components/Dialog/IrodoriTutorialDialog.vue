@@ -419,9 +419,8 @@
                   </template>
                 </QSelect>
                 <div class="text-caption tutorial-muted q-mt-xs">
-                  「自動」なら TensorRT 導入済みの環境で最速の組み合わせ（例:
-                  win-triton + TensorRT ボコーダ）を自動で選びます。TensorRT
-                  未導入や plan 変換を避けたい場合は「PyTorch」を選べます。
+                  「自動」なら、選んだエンジンと同じ方式を使います（TensorRT
+                  なら TensorRT）。ふだんは「自動」のままで大丈夫です。
                 </div>
               </div>
 
@@ -867,7 +866,7 @@ const codecBackendOptions = computed<
     label: "自動（推奨）",
     value: "auto",
     description:
-      "win-triton の通常 48kHz では Triton、ほかの TensorRT / win-triton では TensorRT（導入済みのとき）、それ以外は PyTorch を使います。",
+      "選んだエンジンと同じ方式を使います。TensorRT では TensorRT、win-triton の通常 48kHz では Triton、それ以外は PyTorch です。",
   },
   {
     label: "PyTorch（plan 変換なし）",

@@ -216,16 +216,6 @@ def _install_encoder(codec, encoder, in_proj) -> None:
     codec.encode_waveform = view.encode_waveform
 
 
-def auto_uses_triton(backend: str, decoder: str | None) -> bool:
-    """ボコーダが「自動」のとき、TensorRT が入っていても Triton のデコーダを使うか。
-
-    win-triton のフル版だけ。速さは TensorRT とほぼ同じで、VRAM と静かな所の高域ノイズが少ない。
-    蒸留版と 24kHz には Triton 版がない。
-    """
-    return (backend == "triton" and (decoder or "full") == "full"
-            and os.environ.get("IRODORI_TRITON_CODEC", "1") != "0" and os.environ.get("IRODORI_FP16", "1") != "0")
-
-
 def _triton_decoder(codec):
     """win-triton のデコーダ（triton_codec）。使えなければ None。"""
     try:

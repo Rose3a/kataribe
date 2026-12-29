@@ -217,14 +217,15 @@ class EditorTritonBackendTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             ckpt = Path(folder) / "model.safetensors"
             ckpt.write_bytes(b"")
-            for backend, decoder, expected, expected_codec, expect_prepare in (
-                ("triton", "full", "1", "0", False),  # Triton のデコーダ
-                ("triton", "w768-48k", "1", "1", True),
-                ("cuda", "full", "0", "0", False),
+            for backend, decoder, codec_backend, expected, expected_codec, expect_prepare in (
+                ("triton", "full", "auto", "1", "0", False),  # Triton のデコーダ
+                ("triton", "w768-48k", "auto", "1", "0", False),
+                ("triton", "w768-48k", "trt", "1", "1", True),
+                ("cuda", "full", "auto", "0", "0", False),
             ):
                 adapter = editor_engine.EditorAdapter.__new__(editor_engine.EditorAdapter)
                 adapter.settings = dict(editor_engine.EditorAdapter.DEFAULT_SETTINGS, backend=backend, model=str(ckpt),
-                                        codec_decoder=decoder)
+                                        codec_decoder=decoder, codec_backend=codec_backend)
                 adapter._set_progress = mock.Mock()
                 adapter._runtime_log = mock.Mock()
                 adapter._resolve_local_model = lambda _src, p=ckpt: p
@@ -260,7 +261,7 @@ class EditorTritonBackendTests(unittest.TestCase):
         cases = [
             # (trt_avail, backend, codec_backend, env_off, expected)
             (True, "trt", "auto", False, "trt"),
-            (True, "triton", "auto", False, "pytorch"),  # 中で Triton のデコーダを使う
+            (True, "triton", "auto", False, "pytorch"),  # TensorRT が入っていても混ぜない
             (True, "cuda", "auto", False, "pytorch"),
             (True, "cpu", "auto", False, "pytorch"),
             (True, "radeon", "auto", False, "pytorch"),
@@ -296,19 +297,16 @@ class EditorTritonBackendTests(unittest.TestCase):
                 f"trt={trt_avail} backend={backend} codec_backend={codec_backend} env_off={env_off}",
             )
 
-    def test_auto_keeps_tensorrt_where_triton_has_no_decoder(self):
+    def test_auto_follows_the_engine_for_every_decoder(self):
         import editor_engine
 
         adapter = editor_engine.EditorAdapter.__new__(editor_engine.EditorAdapter)
         adapter.available_backends = lambda: {"cpu": True, "cuda": True, "triton": True, "trt": True, "radeon": False}
-        for decoder, env, expected in (
-            ("full", {}, "pytorch"), ("w768-48k", {}, "trt"), ("fast-24k", {}, "trt"),
-            ("full", {"IRODORI_TRITON_CODEC": "0"}, "trt"), ("full", {"IRODORI_FP16": "0"}, "trt"),
-        ):
-            settings = dict(editor_engine.EditorAdapter.DEFAULT_SETTINGS, backend="triton",
-                            codec_backend="auto", codec_decoder=decoder)
-            with mock.patch.dict(os.environ, env):
-                self.assertEqual(adapter._resolve_codec_backend(settings), expected, (decoder, env))
+        for backend, expected in (("trt", "trt"), ("triton", "pytorch"), ("cuda", "pytorch")):
+            for decoder in ("full", "w768-48k", "w384-48k", "fast-24k"):
+                settings = dict(editor_engine.EditorAdapter.DEFAULT_SETTINGS, backend=backend,
+                                codec_backend="auto", codec_decoder=decoder)
+                self.assertEqual(adapter._resolve_codec_backend(settings), expected, (backend, decoder))
 
     def test_validate_codec_backend(self):
         import editor_engine

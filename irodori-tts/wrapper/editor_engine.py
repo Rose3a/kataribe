@@ -479,7 +479,11 @@ class EditorAdapter:
         return value if isinstance(value, int) and not isinstance(value, bool) else DEFAULT_STEPS_RF
 
     def _resolve_codec_backend(self, settings=None):
-        """ボコーダの実行方式（auto / pytorch / trt）を実効の 'pytorch' / 'trt' に解決する。"""
+        """ボコーダの実行方式（auto / pytorch / trt）を実効の 'pytorch' / 'trt' に解決する。
+
+        auto は選んだエンジンにそろえ、TensorRT のときだけ 'trt' にする。win-triton は 'pytorch' の中で、
+        通常 48kHz なら Triton のデコーダを使う（codec_fp16.install）。
+        """
         current = settings if settings is not None else self.settings
         choice = str(current.get("codec_backend", "auto") or "auto").strip().lower()
         backend = current.get("backend", "cpu")
@@ -490,10 +494,7 @@ class EditorAdapter:
             return "trt" if (trt_avail and backend in ("trt", "triton", "cuda")) else "pytorch"
         if os.environ.get("IRODORI_TRT_CODEC") == "0" or not trt_avail:
             return "pytorch"
-        from codec_fp16 import auto_uses_triton
-        if auto_uses_triton(backend, normalize_codec_decoder(current.get("codec_decoder", DEFAULT_CODEC_DECODER))):
-            return "pytorch"  # 中で Triton のデコーダが選ばれる
-        return "trt" if backend in ("trt", "triton") else "pytorch"
+        return "trt" if backend == "trt" else "pytorch"
 
     def validate(self, value):
         if value["backend"] not in ("cpu", "cuda", "triton", "trt", "radeon"):
