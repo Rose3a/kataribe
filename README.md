@@ -50,7 +50,11 @@ Python 3.11、uv、Node.js、pnpm などのツール類は、初回セットア�
 
 ## セットアップと起動
 
-初めて使う場合は、Git を使うなら次のように clone します。Git を使わない場合は、GitHub の「Code」から ZIP をダウンロードして展開してください。
+導入方法は 2 つあります。
+
+**1. リリース版（Windows）** — [リリースページ](https://github.com/Rose3a/kataribe/releases/latest)から `kataribe-portable-<版>.zip` をダウンロードして展開し、`kataribe.exe` をダブルクリックします。初回だけ、GPU の判定と、Python 環境・音声モデルのダウンロードが行われます。
+
+**2. ソースから** — リリースより新しい変更も使えます。Git を使うなら次のように clone します。Git を使わない場合は、GitHub の「Code」から ZIP をダウンロードして展開してください。
 
 ```powershell
 git clone https://github.com/Rose3a/kataribe.git
@@ -79,7 +83,7 @@ cd kataribe
 - 画面を使わず、コマンドラインだけで使う場合: `./setup.sh --engine-only` のあと `./tts_cli.sh --speaker tsukuyomi --text こんにちは。`
 - TensorRT も使う場合: `./setup.sh --trt`（NVIDIA の使用許諾の確認が出ます）
 - GPU サーバーなど別の PC で動かす場合は、手元の PC から `ssh -L 5173:127.0.0.1:5173 -L 50125:127.0.0.1:50125 -L 50126:127.0.0.1:50126 <サーバー>` でつなぎ、手元のブラウザで `http://127.0.0.1:5173` を開きます。
-- Triton は PyTorch に含まれるので、追加の導入は要りません。設定の「win-triton」を選ぶと使えます。
+- Triton: Ubuntu の CUDA 版では、PyTorch と一緒に自動で入ります。設定で「NVIDIA / CUDA (win-triton)」を選ぶと使えます（名前は Windows 版と共通です）。Windows では自動では入らないので、設定画面の「win-triton をインストール」から入れてください。どちらも NVIDIA RTX 30 系以降が必要です。
 - Rust 版エンジン、デスクトップ版エディタ、設定画面からのコンポーネントの追加・削除は、Windows だけの対応です。
 
 ### うまく読めない語があるとき
@@ -138,7 +142,7 @@ Electron Editor をソースからビルドして起動する場合は `bat\rebu
 
 `git clone` で導入した方は、アプリを終了した後、clone したディレクトリ内で `git pull` を実行することで更新できます。
 
-GitHub Releases での配布も検討しています。
+リリース版を使っている方は、[リリースページ](https://github.com/Rose3a/kataribe/releases/latest)から新しい版をダウンロードしてください。
 
 
 ## ディレクトリ構成
@@ -154,7 +158,6 @@ irodori-tts/        Irodori API ラッパーおよびテスト
 runtime/trt-lab/    Irodori-TTS ランタイム本体
 tools/              セットアップ・検証用スクリプト
 voicevox-editor/    Irodori 対応 VOICEVOX Editor ソース
-emoji-annotator/    音声データに Irodori の絵文字を付けるアノテーションツール（試作）
 models/             モデル配置ディレクトリ（git管理外）
 speakers/           話者データ配置ディレクトリ（標準話者同梱、追加話者は手動配置）
 ```
