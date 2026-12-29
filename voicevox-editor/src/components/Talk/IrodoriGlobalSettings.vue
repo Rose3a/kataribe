@@ -4,6 +4,7 @@
     <div class="text-caption q-mb-sm">全行共通の生成設定</div>
     <template v-if="settings">
       <QSelect
+        :ref="closeWhenScrolledAway"
         v-model="settings.backend"
         outlined
         dense
@@ -55,6 +56,7 @@
         >
       </div>
       <QSelect
+        :ref="closeWhenScrolledAway"
         v-model="settings.model"
         outlined
         dense
@@ -138,6 +140,7 @@
         }}ですが、下の既定ステップ数に従います。
       </div>
       <QSelect
+        :ref="closeWhenScrolledAway"
         v-model="codecDecoder"
         outlined
         dense
@@ -170,6 +173,7 @@
         </template>
       </div>
       <QSelect
+        :ref="closeWhenScrolledAway"
         v-model="codecBackend"
         outlined
         dense
@@ -205,6 +209,7 @@
         class="q-mb-md"
       />
       <QSelect
+        :ref="closeWhenScrolledAway"
         v-model="tokenSplitThreshold"
         outlined
         dense
@@ -525,6 +530,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import ComponentManager from "./ComponentManager.vue";
 import IrodoriStorageManager from "./IrodoriStorageManager.vue";
 import SwitchToPythonButton from "@/components/Dialog/EngineFlow/SwitchToPythonButton.vue";
+import { useCloseWhenScrolledAway } from "@/composables/useCloseWhenScrolledAway";
 import { useStore } from "@/store";
 import {
   formatBytes,
@@ -574,6 +580,7 @@ import {
 import type { EngineId } from "@/type/preload";
 const props = defineProps<{ engineId: EngineId }>();
 const store = useStore();
+const closeWhenScrolledAway = useCloseWhenScrolledAway();
 const modelInfo = ref<ModelInfo>();
 const defaultSteps = computed(
   () =>

@@ -1,6 +1,7 @@
 <template>
   <ScrollAreaRoot class="ScrollAreaRoot" type="auto">
-    <ScrollAreaViewport asChild>
+    <!-- scroll: Quasarのメニュー（QSelectの一覧など）は、このクラスの親のスクロールに追従する -->
+    <ScrollAreaViewport asChild class="scroll">
       <div class="ScrollAreaViewport">
         <slot />
       </div>
