@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-COMPONENTS = ("pytorch", "trt-python", "rust", "rust-plan", "uv-cache")
+COMPONENTS = ("pytorch", "trt-python", "triton-windows", "rust", "rust-plan", "uv-cache")
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -58,7 +58,7 @@ def build_components_args(request: dict) -> list[str]:
 
 def engine_parts_in_use(backend: str) -> list[str]:
     """動いているエンジンが使っているコンポーネント。インストール・削除の前にエンジンを止める。"""
-    return ["rust", "rust-plan", "trt-python"] if backend == "rust" else ["pytorch", "trt-python"]
+    return ["rust", "rust-plan", "trt-python"] if backend == "rust" else ["pytorch", "trt-python", "triton-windows"]
 
 
 class BoxState:

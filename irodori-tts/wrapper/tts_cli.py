@@ -651,10 +651,16 @@ class TorchBackend:
         if self.device == "cuda":
             _avoid_cudnn_attention(self.generation)
         import codec_fp16
+        codec_plan = os.environ.get("IRODORI_TRT_CODEC_PLAN")
+        want_trt_codec = bool(
+            self.device == "cuda"
+            and codec_plan
+            and os.environ.get("IRODORI_TRT_CODEC", "1") != "0"
+        )
         # フル版デコーダと、v5 の参照音声のエンコーダは FP16 にする（重みを丸めないよう FP32 で読む）
-        fp16_decoder = self.device == "cuda" and codec_fp16.wanted()
+        fp16_decoder = self.device == "cuda" and not want_trt_codec and codec_fp16.wanted()
         fp16_encoder = self.device == "cuda" and codec_fp16.encoder_wanted(self.generation)
-        codec_precision = "bf16" if self.device == "cuda" and not (fp16_decoder or fp16_encoder) else "fp32"
+        codec_precision = "bf16" if self.device == "cuda" and not (fp16_decoder or fp16_encoder or want_trt_codec) else "fp32"
         if self.generation == "v5":
             self.runtime = InferenceRuntime.from_key(RuntimeKey(
                 checkpoint=str(checkpoint),
@@ -678,13 +684,43 @@ class TorchBackend:
                 compile_model=False,
                 compile_dynamic=False,
             ))
-        if fp16_decoder or fp16_encoder:
-            codec_fp16.install(self.runtime, decoder=fp16_decoder, encoder=fp16_encoder)
-        decoder_variant = os.environ.get("IRODORI_CODEC_DECODER", "full")
-        if decoder_variant and decoder_variant != "full":
+        self.codec = None
+        self.codec_plan_path = None
+        self.codec_stream = None
+        if want_trt_codec:
             import codec_decoder
             try:
-                if codec_decoder.install_torch_decoder(self.runtime, decoder_variant):
+                self.codec_stream = torch.cuda.Stream()
+                self.codec_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(self.codec_stream):
+                    self.codec = codec_decoder.install_selected_plan(self.runtime, Path(codec_plan))
+                    self.codec_plan_path = Path(codec_plan)
+                torch.cuda.current_stream().wait_stream(self.codec_stream)
+                print(f"[torch] TensorRT codec installed: {codec_plan}", file=sys.stderr, flush=True)
+            except Exception as exc:  # noqa: BLE001 - fall back to PyTorch codec
+                self.codec = None
+                self.codec_plan_path = None
+                self.codec_stream = None
+                fp16_decoder = codec_fp16.wanted()
+                print(f"[torch] TensorRT codec unavailable, using PyTorch codec: {exc}",
+                      file=sys.stderr, flush=True)
+        if fp16_decoder or fp16_encoder:
+            codec_fp16.install(self.runtime, decoder=fp16_decoder, encoder=fp16_encoder)
+        if self.codec is not None:
+            # codec_fp16.install のウォームアップ完了後に予備の PyTorch デコーダを CPU へ退避する
+            import vram_trim
+            decoder_mod = self.runtime.codec.model.decoder
+            decoder_mod.to("cpu")
+            self.codec.fallback = vram_trim.OnDemand(decoder_mod, self.codec.fallback, "cuda")
+        decoder_variant = os.environ.get("IRODORI_CODEC_DECODER", "full")
+        if self.codec is None and decoder_variant and decoder_variant != "full":
+            import codec_decoder
+            try:
+                if (self.device == "cuda"
+                        and codec_decoder.is_distilled_decoder(decoder_variant)
+                        and codec_fp16.install_distilled(self.runtime, decoder_variant)):
+                    print(f"[torch] codec decoder (FP16 fused): {decoder_variant}", file=sys.stderr, flush=True)
+                elif codec_decoder.install_torch_decoder(self.runtime, decoder_variant):
                     print(f"[torch] codec decoder: {decoder_variant}", file=sys.stderr, flush=True)
             except Exception as exc:  # noqa: BLE001 - fall back to the full PyTorch codec
                 print(f"[torch] distilled codec decoder ({decoder_variant}) unavailable, using full codec: {exc}",
@@ -711,6 +747,16 @@ class TorchBackend:
             vram_trim.repack_storages(self.runtime.model, self.runtime.codec.model, self.stream_decoder,
                                       (getattr(self, "graphs", None) or {}).get("velocity"))
 
+    def _graphs_wanted(self) -> bool:
+        choice = os.environ.get("IRODORI_CUDA_GRAPHS")
+        if choice is None:
+            import vram_trim
+            low_vram = os.environ.get("IRODORI_LOW_VRAM") == "1"
+            return not (low_vram or vram_trim.text_on_cpu_enabled(low_vram)
+                        or vram_trim.low_vram_flag("IRODORI_KV_ON_DEMAND", low_vram)
+                        or vram_trim.has_quantized_weights_outside_plan(self.runtime.model))
+        return choice != "0"
+
     def _install_graphs(self):
         """v5 の条件エンコーダ・時間予測・文脈 K/V と DiT を CUDA Graph で流す（IRODORI_CUDA_GRAPHS=0 で止める）。
 
@@ -718,20 +764,18 @@ class TorchBackend:
         """
         self.graphs = {}
         import vram_trim
-        choice = os.environ.get("IRODORI_CUDA_GRAPHS")
-        if choice is None:
-            low_vram = os.environ.get("IRODORI_LOW_VRAM") == "1"
-            off = (low_vram or vram_trim.text_on_cpu_enabled(low_vram)
-                   or vram_trim.low_vram_flag("IRODORI_KV_ON_DEMAND", low_vram)
-                   or vram_trim.has_quantized_weights_outside_plan(self.runtime.model))
-            choice = "0" if off else "1"
-        if choice == "0":
+        if not self._graphs_wanted():
             return
         import cuda_graphs
         import velocity_graphs
         self.graphs = cuda_graphs.install(self.runtime.model)
-        # 量子化した DiT（torchao の W8A8 など）は記録できないので素のまま
-        if all(vram_trim._is_plain(p) for p in self.runtime.model.blocks.parameters()):
+        # 非量子化の DiT、または Triton W8A8 で扱える W8A8 DiT を高速化
+        try:
+            import triton_v5
+            w8a8_ok = triton_v5.w8a8_supported(self.runtime.model)
+        except Exception:  # noqa: BLE001
+            w8a8_ok = False
+        if all(vram_trim._is_plain(p) for p in self.runtime.model.blocks.parameters()) or w8a8_ok:
             self.graphs["velocity"] = velocity_graphs.install(self.runtime.model, checkpoint=self.runtime.key.checkpoint)
 
     def _trim_vram(self):
@@ -776,9 +820,12 @@ class TorchBackend:
                 print(f"[torch] v5: parked {moved / 2**20:.0f} MB caption backbone on pinned CPU RAM",
                       file=sys.stderr, flush=True)
         if not low_vram and getattr(self, "generation", "v4") == "v5":
-            import codec_fp16
-            # 蒸留版と 24kHz のデコーダは作業領域が小さく、24kHz は窓を縮めると音が少し変わるので 300 のまま
-            window = "240" if isinstance(self.stream_decoder.inner, codec_fp16.Decoder) else "300"
+            if getattr(self, "codec", None) is not None:
+                window = str(vram_trim.codec_window(self.codec.engine))
+            else:
+                import codec_fp16
+                # 蒸留版と 24kHz のデコーダは作業領域が小さく、24kHz は窓を縮めると音が少し変わるので 300 のまま
+                window = "240" if isinstance(self.stream_decoder.inner, (codec_fp16.Decoder, codec_fp16.DistilledDecoderFp16)) else "300"
             self.stream_decoder.chunk_frames = int(os.environ.get("IRODORI_CODEC_CHUNK_FRAMES", window)) or None
         self.idle_release = vram_trim.IdleRelease(self.busy, delay=vram_trim.idle_delay(low_vram))
 
@@ -829,6 +876,12 @@ class TorchBackend:
             for wrap in graphs.values():
                 wrap.clear()
             graphs.clear()
+        codec = getattr(self, "codec", None)
+        if codec is not None:
+            codec.close()
+            self.codec = None
+        self.codec_plan_path = None
+        self.codec_stream = None
         self.stream_decoder = None
         self.runtime = None
 
@@ -907,18 +960,19 @@ class TrtBackend:
             import trt_v5
             _, InferenceRuntime, RuntimeKey, _, _ = _import_runtime("v5")
             _avoid_cudnn_attention("v5")
+            codec_plan_env = os.environ.get("IRODORI_TRT_CODEC_PLAN")
+            want_trt_codec = bool(codec_plan_env and os.environ.get("IRODORI_TRT_CODEC", "1") != "0")
             fp16_encoder = codec_fp16.encoder_wanted("v5")
+            need_fp32_codec = fp16_encoder or (not want_trt_codec and codec_fp16.wanted())
             self.engine = trt_v5.V5Engine(plan_path)
             self.runtime = InferenceRuntime.from_key(RuntimeKey(
                 checkpoint=str(checkpoint),
                 model_device="cuda", model_precision="bf16",
-                codec_device="cuda", codec_precision="fp32" if fp16_encoder else "bf16",
+                codec_device="cuda", codec_precision="fp32" if need_fp32_codec else "bf16",
                 codec_deterministic_encode=True,
                 codec_deterministic_decode=True,
                 split_rare_tokens=False,
             ))
-            if fp16_encoder:  # 音にするのは plan。PyTorch のデコーダ（予備）は BF16 のまま
-                codec_fp16.install(self.runtime, decoder=False, encoder=True)
             self.original_forward = self.runtime.model.velocity
             self.adaln = None
             if self.engine.takes_mod:
@@ -1011,7 +1065,36 @@ class TrtBackend:
                 print(f"[trt] codec plan unusable, using the PyTorch codec: {exc}",
                       file=sys.stderr, flush=True)
         decoder_variant = os.environ.get("IRODORI_CODEC_DECODER", "full")
-        if self.codec is None and decoder_variant and decoder_variant != "full":
+        if self.generation == "v5":
+            import codec_fp16
+            if self.codec is not None:
+                if fp16_encoder:
+                    codec_fp16.install(self.runtime, decoder=False, encoder=True)
+            elif decoder_variant in ("", "full"):
+                use_fp16_dec = codec_fp16.wanted()
+                if use_fp16_dec or fp16_encoder:
+                    installed_dec = codec_fp16.install(
+                        self.runtime, decoder=use_fp16_dec, encoder=fp16_encoder
+                    )
+                    if installed_dec:
+                        print("[trt] codec decoder (PyTorch FP16 fused): full",
+                              file=sys.stderr, flush=True)
+            elif decoder_variant and decoder_variant != "full":
+                if fp16_encoder:
+                    codec_fp16.install(self.runtime, decoder=False, encoder=True)
+                import codec_decoder
+                try:
+                    if (codec_decoder.is_distilled_decoder(decoder_variant)
+                            and codec_fp16.install_distilled(self.runtime, decoder_variant)):
+                        print(f"[trt] codec decoder (PyTorch FP16 fused): {decoder_variant}",
+                              file=sys.stderr, flush=True)
+                    elif codec_decoder.install_torch_decoder(self.runtime, decoder_variant):
+                        print(f"[trt] codec fallback: PyTorch distilled decoder ({decoder_variant})",
+                              file=sys.stderr, flush=True)
+                except Exception as exc:  # noqa: BLE001 - keep the full PyTorch codec
+                    print(f"[trt] distilled codec fallback ({decoder_variant}) unavailable, using full codec: {exc}",
+                          file=sys.stderr, flush=True)
+        elif self.codec is None and decoder_variant and decoder_variant != "full":
             import codec_decoder
             try:
                 if codec_decoder.install_torch_decoder(self.runtime, decoder_variant):
@@ -1030,6 +1113,13 @@ class TrtBackend:
             import vram_trim
             default_chunk = "150" if low_vram else (
                 str(vram_trim.codec_window(self.codec.engine)) if self.generation == "v5" else "0")
+            chunk = os.environ.get("IRODORI_CODEC_CHUNK_FRAMES", default_chunk)
+            self.stream_decoder.chunk_frames = int(chunk) or None
+        elif self.generation == "v5":
+            import codec_fp16
+            # PyTorch デコーダ時も長文の VRAM スパイクを防ぐため窓（FP16 融合版は 240 フレーム）でデコードする
+            window = "240" if isinstance(self.stream_decoder.inner, (codec_fp16.Decoder, codec_fp16.DistilledDecoderFp16)) else "300"
+            default_chunk = "150" if low_vram else window
             chunk = os.environ.get("IRODORI_CODEC_CHUNK_FRAMES", default_chunk)
             self.stream_decoder.chunk_frames = int(chunk) or None
         if self.generation == "v5":  # デコードでは DiT の入力（約 0.1GB）はもう使わない
@@ -1525,6 +1615,9 @@ class IrodoriTTS:
         elif backend == "cpu":
             self.backend = TorchBackend(device="cpu")
         elif backend == "cuda":
+            self.backend = TorchBackend(device="cuda")
+        elif backend == "triton":
+            os.environ["IRODORI_TRITON"] = "1"
             self.backend = TorchBackend(device="cuda")
         elif backend == "radeon":
             self.backend = RadeonBackend(project_root=Path(__file__).resolve().parents[2])

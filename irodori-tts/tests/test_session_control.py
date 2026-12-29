@@ -31,6 +31,14 @@ class ArgumentWhitelistTests(unittest.TestCase):
             session_control.build_components_args(
                 {"action": "install", "component": "rust", "acceptTrtLicense": True}),
             ["-Action", "install", "-Component", "rust", "-AcceptTrtLicense"])
+        self.assertEqual(
+            session_control.build_components_args(
+                {"action": "install", "component": "triton-windows"}),
+            ["-Action", "install", "-Component", "triton-windows"])
+        self.assertEqual(
+            session_control.build_components_args(
+                {"action": "remove", "component": "triton-windows"}),
+            ["-Action", "remove", "-Component", "triton-windows"])
 
     def test_accept_license_only_records_the_consent(self):
         self.assertEqual(session_control.build_components_args({"action": "accept-trt-license"}),
@@ -46,7 +54,9 @@ class ArgumentWhitelistTests(unittest.TestCase):
 
     def test_parts_in_use_follow_the_running_engine(self):
         self.assertIn("pytorch", session_control.engine_parts_in_use("python"))
+        self.assertIn("triton-windows", session_control.engine_parts_in_use("python"))
         self.assertNotIn("pytorch", session_control.engine_parts_in_use("rust"))
+        self.assertNotIn("triton-windows", session_control.engine_parts_in_use("rust"))
         self.assertIn("rust", session_control.engine_parts_in_use("rust"))
 
 

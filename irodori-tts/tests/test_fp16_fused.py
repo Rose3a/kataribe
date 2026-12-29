@@ -182,6 +182,24 @@ class Fp16DecoderTests(unittest.TestCase):
             self.assertEqual(actual.dtype, torch.float16)
             self.assertLess(((expected - actual).norm() / expected.norm()).item(), 0.01)
 
+    def test_install_leaves_a_swapped_24k_decoder_in_fp32(self):
+        """TensorRT 版の 24kHz デコーダは、エンコーダを FP16 にする前に入れ替わっている。"""
+        import fast_decoder
+        from irodori_tts_v5.inference_runtime import RuntimeKey
+        from vendor.lfm_decoder import LFMDecoder
+        codec = self._encoder_codec()
+        runtime = types.SimpleNamespace(codec=codec, key=RuntimeKey("x", "cuda", codec_precision="fp32"))
+        small = fast_decoder.FastDecoder(LFMDecoder(dim=64, output_gain=0.92)).cuda().eval().requires_grad_(False)
+        with mock.patch.object(fast_decoder, "load", return_value=small):
+            fast_decoder.install_torch(runtime)
+        z = torch.randn(1, 6, 32, device="cuda")
+        expected = codec.decode_latent(z)
+        codec_fp16.install(runtime, decoder=False, encoder=True)
+        self.assertIs(codec.model.decoder, small)
+        self.assertEqual({p.dtype for p in small.parameters()}, {torch.float32})
+        self.assertTrue(torch.equal(codec.decode_latent(z), expected))
+        self.assertEqual({p.dtype for p in codec.model.encoder.parameters()}, {torch.float16})
+
     def test_fp16_encoder_only_for_v5(self):
         self.assertTrue(codec_fp16.encoder_wanted("v5"))
         self.assertFalse(codec_fp16.encoder_wanted("v4"))

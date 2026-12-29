@@ -238,6 +238,49 @@ const items = computed<Item[]>(() => {
         ),
     });
   }
+  const triton = component("triton-windows");
+  if (triton) {
+    result.push({
+      key: "triton-windows",
+      label: "Windows 用 Triton（win-triton）",
+      caption:
+        triton.note === "cuda-only"
+          ? "NVIDIA CUDA 環境専用です。RTX 30 系以降で TensorRT の plan 変換なしに v5 モデル（特に W8A8）を高速推論するためのコンパイラです（MIT ライセンス）。"
+          : "NVIDIA RTX 30 系以降で TensorRT の plan 変換なしに v5 モデル（特に W8A8）を高速推論するためのコンパイラです（MIT ライセンス）。導入すると「NVIDIA / CUDA (win-triton)」を選べます。",
+      sizeText: triton.installed
+        ? formatBytes(triton.bytes)
+        : `必要容量: 約 ${formatBytes(triton.approxInstallBytes)}`,
+      installed: triton.installed,
+      canInstall: triton.canInstall,
+      install: () =>
+        void act(() =>
+          performComponentAction(store, {
+            title: "win-triton をインストール",
+            message: `NVIDIA RTX 30 系以降で TensorRT の plan 変換なしに v5 モデル（特に W8A8）を高速推論するための triton-windows をインストールします（約 ${formatBytes(triton.approxInstallBytes)}、MIT ライセンス）。`,
+            confirmText: "インストール",
+            request: { action: "install", component: "triton-windows" },
+            busyText: "win-triton をインストールしています",
+            doneText: () =>
+              "win-triton をインストールしました。設定の「Python 版の実行バックエンド」で NVIDIA / CUDA (win-triton) を選べます。",
+          }),
+        ),
+      remove: () =>
+        void act(() =>
+          performComponentAction(store, {
+            title: "win-triton を削除",
+            message:
+              "win-triton（triton-windows）とコンパイルキャッシュを削除します。Python 版の「NVIDIA / CUDA (win-triton)」は、再インストールするまで使えません。",
+            lines: [`削除される容量: ${formatBytes(triton.bytes)}`],
+            confirmText: "削除",
+            danger: true,
+            request: { action: "remove", component: "triton-windows" },
+            busyText: "win-triton を削除しています",
+            doneText: (bytes) =>
+              `${formatBytes(bytes ?? triton.bytes)} を解放しました。`,
+          }),
+        ),
+    });
+  }
   const rust = component("rust");
   if (rust) {
     result.push({

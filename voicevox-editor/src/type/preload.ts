@@ -39,7 +39,7 @@ export type EngineFallbackNotice = {
 };
 
 /** エディタから入れる／消せる部品。 */
-export type ComponentId = "pytorch" | "trt-python" | "rust";
+export type ComponentId = "pytorch" | "trt-python" | "triton-windows" | "rust";
 export type ComponentActionTarget = ComponentId | "rust-plan" | "uv-cache";
 
 export type ComponentRow = {

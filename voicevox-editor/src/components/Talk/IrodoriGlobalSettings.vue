@@ -10,7 +10,7 @@
         :label="
           isRustEngine
             ? '実行バックエンド'
-            : 'Python 版の実行バックエンド（CPU / CUDA / TensorRT）'
+            : 'Python 版の実行バックエンド（CPU / CUDA / win-triton / TensorRT）'
         "
         :options="backends"
         emitValue
@@ -18,6 +18,24 @@
         :disable="locked || (isRustEngine && backends.length <= 1)"
         class="q-mb-sm"
       />
+      <div v-if="canInstallTriton" class="q-mb-sm">
+        <QBtn
+          dense
+          outline
+          noCaps
+          color="primary"
+          icon="download"
+          label="win-triton をインストール"
+          :disable="locked"
+          data-testid="install-triton-windows"
+          @click="installTriton"
+        />
+        <span class="text-caption q-ml-sm"
+          >NVIDIA RTX 30 系以降で TensorRT の plan 変換なしに v5 モデル（特に
+          W8A8）を高速推論するためのコンパイラです。導入すると「NVIDIA / CUDA
+          (win-triton)」を選べます。</span
+        >
+      </div>
       <div v-if="canInstallTensorrt" class="q-mb-sm">
         <QBtn
           dense
@@ -150,6 +168,29 @@
             >MIT</a
           >）
         </template>
+      </div>
+      <QSelect
+        v-model="codecBackend"
+        outlined
+        dense
+        label="ボコーダの実行方式（読み込み方法）"
+        :options="codecBackendOptions"
+        emitValue
+        mapOptions
+        :disable="locked || isRustEngine"
+        class="q-mb-xs"
+      >
+        <template #option="scope">
+          <QItem v-bind="scope.itemProps">
+            <QItemSection>
+              <QItemLabel>{{ scope.opt.label }}</QItemLabel>
+              <QItemLabel caption>{{ scope.opt.description }}</QItemLabel>
+            </QItemSection>
+          </QItem>
+        </template>
+      </QSelect>
+      <div class="text-caption q-mb-sm">
+        {{ codecBackendNote }}
       </div>
       <QInput
         v-model.number="defaultStepsSetting"
@@ -494,6 +535,7 @@ import { clearAudioCache, setAudioCacheLimitMb } from "@/store/audioGenerate";
 import {
   IRODORI_BLOCKWISE_BACKENDS,
   IRODORI_DEFAULT_AUDIO_CACHE_MB,
+  IRODORI_DEFAULT_CODEC_BACKEND,
   IRODORI_DEFAULT_CODEC_DECODER,
   IRODORI_FEATURE_UNAVAILABLE_REASON,
   irodoriBackendInfo,
@@ -512,6 +554,7 @@ import {
   irodoriV5,
 } from "@/domain/irodori";
 import type {
+  IrodoriCodecBackend,
   IrodoriCodecDecoder,
   IrodoriModelInfo as ModelInfo,
   IrodoriRustModelSummary,
@@ -550,6 +593,9 @@ const hasUnappliedChanges = computed(
       (settings.value.codec_decoder ?? IRODORI_DEFAULT_CODEC_DECODER) !==
         (appliedSettings.value.codec_decoder ??
           IRODORI_DEFAULT_CODEC_DECODER) ||
+      (settings.value.codec_backend ?? IRODORI_DEFAULT_CODEC_BACKEND) !==
+        (appliedSettings.value.codec_backend ??
+          IRODORI_DEFAULT_CODEC_BACKEND) ||
       (settings.value.default_steps ?? IRODORI_DEFAULT_STEPS) !==
         (appliedSettings.value.default_steps ?? IRODORI_DEFAULT_STEPS) ||
       (settings.value.token_split_threshold ??
@@ -588,8 +634,9 @@ const keepVram = computed<boolean>({
   },
 });
 const lowVramNote = computed(() =>
-  lowVram.value && !["trt", "cuda"].includes(settings.value?.backend ?? "")
-    ? "現在選択中のバックエンドは NVIDIA（TensorRT・CUDA）ではないため適用されません。"
+  lowVram.value &&
+  !["trt", "cuda", "triton"].includes(settings.value?.backend ?? "")
+    ? "現在選択中のバックエンドは NVIDIA（TensorRT・CUDA・win-triton）ではないため適用されません。"
     : "",
 );
 watch(defaultSteps, (value) => {
@@ -830,6 +877,81 @@ const codecDecoder = computed<IrodoriCodecDecoder>({
 const selectedCodecDecoderOption = computed(() =>
   codecDecoderOptions.find((opt) => opt.value === codecDecoder.value),
 );
+const canUseTrtCodec = computed(
+  () =>
+    availableBackends.value.trt === true &&
+    ["trt", "triton", "cuda"].includes(settings.value?.backend ?? ""),
+);
+const codecBackendOptions = computed<
+  {
+    label: string;
+    value: IrodoriCodecBackend;
+    description: string;
+    disable?: boolean;
+  }[]
+>(() => [
+  {
+    label: "自動（推奨）",
+    value: "auto",
+    description:
+      "TensorRT / win-triton では TensorRT（導入済みのとき）、それ以外は PyTorch（FP16 融合）を使います。",
+  },
+  {
+    label: "PyTorch（plan 変換なし）",
+    value: "pytorch",
+    description:
+      "TensorRT codec plan を使わず、PyTorch（NVIDIA では FP16 融合）でデコードします。",
+  },
+  {
+    label: "TensorRT（最速・省VRAM）",
+    value: "trt",
+    description: canUseTrtCodec.value
+      ? "初回のみ codec plan を構築し、中〜長文のデコードを高速化・省VRAM化します。"
+      : "TensorRT 未導入、または非 NVIDIA バックエンドのため利用できません。",
+    disable: !canUseTrtCodec.value,
+  },
+]);
+const codecBackend = computed<IrodoriCodecBackend>({
+  get: () => settings.value?.codec_backend ?? IRODORI_DEFAULT_CODEC_BACKEND,
+  set: (value) => {
+    if (settings.value) settings.value.codec_backend = value;
+  },
+});
+const resolvedCodecBackendLabel = computed(() => {
+  const backend = settings.value?.backend ?? "cpu";
+  if (
+    availableBackends.value.trt === true &&
+    ["trt", "triton"].includes(backend)
+  ) {
+    return "TensorRT";
+  }
+  if (["trt", "triton", "cuda"].includes(backend)) {
+    return "PyTorch（FP16 融合）";
+  }
+  return "PyTorch";
+});
+const codecBackendNote = computed(() => {
+  if (codecBackend.value === "auto") {
+    return `現在の環境・バックエンドでは「${resolvedCodecBackendLabel.value}」で読み込みます。DiT とボコーダを別々の方式（例: win-triton + TensorRT ボコーダ）で組み合わせられます。「設定を適用」で反映されます。`;
+  }
+  if (codecBackend.value === "pytorch") {
+    return "ボコーダは TensorRT を使わずに読み込みます（codec plan のビルド不要）。「設定を適用」で反映されます。";
+  }
+  return "ボコーダを TensorRT で読み込みます（win-triton や CUDA の DiT と併用可能）。「設定を適用」で反映されます。";
+});
+watch(
+  () => settings.value?.backend,
+  (backend) => {
+    const current = settings.value;
+    if (
+      current &&
+      current.codec_backend === "trt" &&
+      !["trt", "triton", "cuda"].includes(backend ?? "")
+    ) {
+      current.codec_backend = "auto";
+    }
+  },
+);
 // 全行共通の既定ステップ数。範囲外や空欄は 1〜80 に丸める（適用で保存）。
 const defaultStepsSetting = computed<number>({
   get: () => settings.value?.default_steps ?? IRODORI_DEFAULT_STEPS,
@@ -946,6 +1068,7 @@ const locked = computed(
 const backendDefinitions = [
   { label: "CPU / PyTorch", value: "cpu" },
   { label: "NVIDIA / CUDA", value: "cuda" },
+  { label: "NVIDIA / CUDA (win-triton)", value: "triton" },
   { label: "NVIDIA / TensorRT", value: "trt" },
   { label: "AMD / DirectML", value: "radeon" },
 ];
@@ -1231,6 +1354,27 @@ async function openFolder(folder: "models" | "speakers") {
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
   }
+}
+
+// Python 版の win-triton（NVIDIA RTX 30 系以降・plan 不要で高速化）。
+const canInstallTriton = computed(
+  () =>
+    availableBackends.value.cuda === true &&
+    availableBackends.value.triton !== true,
+);
+async function installTriton() {
+  const list = await window.backend.listComponents();
+  const triton = list.components.find((c) => c.id === "triton-windows");
+  const done = await performComponentAction(store, {
+    title: "win-triton をインストール",
+    message: `NVIDIA RTX 30 系以降で TensorRT の plan 変換なしに v5 モデル（特に W8A8）を高速推論するための triton-windows をインストールします（約 ${formatBytes(triton?.approxInstallBytes ?? 180e6)}、MIT ライセンス）。`,
+    confirmText: "インストール",
+    request: { action: "install", component: "triton-windows" },
+    busyText: "win-triton をインストールしています",
+    doneText: () =>
+      "win-triton をインストールしました。「Python 版の実行バックエンド」で NVIDIA / CUDA (win-triton) を選べます。",
+  });
+  if (done) await run(false);
 }
 
 // Python 版の TensorRT（NVIDIA 専用の高速化）。CUDA は使えるのに TensorRT が選べないときに、ここから入れる。

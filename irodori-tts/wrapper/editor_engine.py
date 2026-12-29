@@ -106,10 +106,13 @@ from codec_decoder import (
 DEFAULT_AUDIO_CACHE_MB = 25
 
 
+CODEC_BACKEND_CHOICES = ("auto", "pytorch", "trt")
+
+
 class EditorAdapter:
     # 既定モデル: DeNA PDD 2-step 蒸留版 v5 Small + 蒸留 48kHz 768ch ボコーダ
     DEFAULT_SETTINGS = dict(backend="cpu", model="dena-ai/Irodori-TTS-v5-Small-PDD-2step",
-                            codec_decoder=DEFAULT_CODEC_DECODER, seed=4763674,
+                            codec_decoder=DEFAULT_CODEC_DECODER, codec_backend="auto", seed=4763674,
                             sway_coeff=-1.0, token_split_threshold=DEFAULT_TOKEN_SPLIT_THRESHOLD,
                             token_split_bunsetsu=False,
                             stream_playback=False, blockwise=False, blockwise_lookahead=False,
@@ -199,13 +202,18 @@ class EditorAdapter:
         self.refresh()
 
     def available_backends(self):
-        result = {"cpu": True, "cuda": False, "trt": False, "radeon": False}
+        result = {"cpu": True, "cuda": False, "triton": False, "trt": False, "radeon": False}
         try:
             import torch
             result["cuda"] = bool(torch.cuda.is_available())
         except ImportError:
             pass
         import importlib.util
+        result["triton"] = (
+            result["cuda"]
+            and importlib.util.find_spec("triton") is not None
+            and torch.cuda.get_device_capability()[0] >= 8
+        )
         result["trt"] = (result["cuda"] and importlib.util.find_spec("tensorrt") is not None
                          and torch.cuda.is_bf16_supported()
                          and (ROOT / 'bf16-fallback/fallback_bf16.py').is_file())
@@ -465,11 +473,33 @@ class EditorAdapter:
             value = self.settings.get("default_steps", DEFAULT_STEPS_RF)
         return value if isinstance(value, int) and not isinstance(value, bool) else DEFAULT_STEPS_RF
 
+    def _resolve_codec_backend(self, settings=None):
+        """ボコーダの実行方式（auto / pytorch / trt）を実効の 'pytorch' / 'trt' に解決する。"""
+        current = settings if settings is not None else self.settings
+        choice = str(current.get("codec_backend", "auto") or "auto").strip().lower()
+        backend = current.get("backend", "cpu")
+        if choice == "pytorch":
+            return "pytorch"
+        trt_avail = bool(self.available_backends().get("trt", False))
+        if choice == "trt":
+            return "trt" if (trt_avail and backend in ("trt", "triton", "cuda")) else "pytorch"
+        if os.environ.get("IRODORI_TRT_CODEC") == "0" or not trt_avail:
+            return "pytorch"
+        return "trt" if backend in ("trt", "triton") else "pytorch"
+
     def validate(self, value):
-        if value["backend"] not in ("cpu", "cuda", "trt", "radeon"):
+        if value["backend"] not in ("cpu", "cuda", "triton", "trt", "radeon"):
             raise ValueError("未対応のエンジンです")
-        if not self.available_backends()[value["backend"]]:
+        if not self.available_backends().get(value["backend"], False):
             raise ValueError(f"{value['backend']} はこのPCでは利用できません")
+        codec_backend = str(value.get("codec_backend", "auto") or "auto").strip().lower()
+        if codec_backend not in CODEC_BACKEND_CHOICES:
+            raise ValueError("codec_backend は auto / pytorch / trt のいずれかを指定してください")
+        if codec_backend == "trt":
+            if value["backend"] not in ("trt", "triton", "cuda"):
+                raise ValueError("ボコーダの TensorRT 実行は NVIDIA（TensorRT / win-triton / CUDA）でのみ利用できます")
+            if not self.available_backends().get("trt", False):
+                raise ValueError("TensorRT が未導入のため、ボコーダの TensorRT 実行は利用できません。auto または pytorch を選んでください")
         model = str(value.get("model", "")).strip()
         self._validate_model_source(model)
         if value["backend"] == "trt":
@@ -1067,6 +1097,7 @@ class EditorAdapter:
         value.pop("seconds", None)
         value.pop("token_split_scope", None)
         value["codec_decoder"] = normalize_codec_decoder(value.get("codec_decoder", DEFAULT_CODEC_DECODER))
+        value["codec_backend"] = str(value.get("codec_backend", "auto") or "auto").strip().lower()
         self.validate(value)
         changed_backend = False
         retry_trt = False
@@ -1079,7 +1110,9 @@ class EditorAdapter:
                 changed_backend = (any(value[k] != self.settings[k] for k in ("backend", "model"))
                                    or (normalize_codec_decoder(value.get("codec_decoder"))
                                        != normalize_codec_decoder(self.settings.get("codec_decoder")))
-                                   or (value["backend"] in ("trt", "cuda")
+                                   or (value.get("codec_backend", "auto")
+                                       != self.settings.get("codec_backend", "auto"))
+                                   or (value["backend"] in ("trt", "cuda", "triton")
                                        and value.get("low_vram", False) != self.settings.get("low_vram", False)))
             with self.state_lock:
                 changed_model = value["model"] != self.settings["model"]
@@ -1138,6 +1171,10 @@ class EditorAdapter:
         else:
             os.environ.pop("IRODORI_LOW_VRAM", None)
         os.environ["IRODORI_KEEP_VRAM"] = "1" if self.settings.get("keep_vram", False) else "0"
+        if self.settings["backend"] == "triton":
+            os.environ["IRODORI_TRITON"] = "1"
+        elif self.settings["backend"] == "cuda":
+            os.environ["IRODORI_TRITON"] = "0"
         self._active_checkpoint = Path(local_model)
         # 判定結果をローカルパス付きで更新しておく（次回のポーリング用）。
         # メタデータの更新は付随処理なので、失敗しても読み込みは続ける。
@@ -1169,9 +1206,22 @@ class EditorAdapter:
                 else:
                     plan = ensure_plan(local_model, self._set_progress, self._runtime_log)
             self._active_plan = Path(plan)
-            self._prepare_trt_codec()
-        delegate = VoicevoxAdapter(self.settings["backend"], 50125, resolve_embed_dirs(),
-                                   plan, self._progress_event)
+        effective_codec = self._resolve_codec_backend()
+        prev_trt_codec = os.environ.get("IRODORI_TRT_CODEC")
+        try:
+            if effective_codec == "trt":
+                os.environ["IRODORI_TRT_CODEC"] = "1"
+                self._prepare_trt_codec()
+            else:
+                os.environ.pop("IRODORI_TRT_CODEC_PLAN", None)
+                os.environ["IRODORI_TRT_CODEC"] = "0"
+            delegate = VoicevoxAdapter(self.settings["backend"], 50125, resolve_embed_dirs(),
+                                       plan, self._progress_event)
+        finally:
+            if prev_trt_codec is None:
+                os.environ.pop("IRODORI_TRT_CODEC", None)
+            else:
+                os.environ["IRODORI_TRT_CODEC"] = prev_trt_codec
         if dictionary_lookup is not None:
             dictionary_lookup.finish()  # 新しい辞書が届いていれば、この読み込みから使う
         return delegate

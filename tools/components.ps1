@@ -1,8 +1,8 @@
 # Install / remove the heavy parts of the kataribe folder from the editor (settings > capacity).
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\components.ps1 -Action list
-#   ... -Action install -Component pytorch|trt-python|rust [-Backend cuda|cpu]
-#   ... -Action remove  -Component pytorch|trt-python|rust|rust-plan|uv-cache [-Name <plan id>] [-PurgeCache]
+#   ... -Action install -Component pytorch|trt-python|triton-windows|rust [-Backend cuda|cpu]
+#   ... -Action remove  -Component pytorch|trt-python|triton-windows|rust|rust-plan|uv-cache [-Name <plan id>] [-PurgeCache]
 #   Anything that downloads TensorRT (install trt-python, install rust, remove trt-python while Rust needs its own copy) needs the
 #   NVIDIA TensorRT license agreed first: pass -AcceptTrtLicense once the user agreed (recorded in .local\components.json).
 #
@@ -18,7 +18,7 @@
 # KATARIBE_TORCH_FIND_LINKS = local wheel folder used instead of download.pytorch.org.
 param(
     [Parameter(Mandatory)][ValidateSet('list', 'install', 'remove', 'accept-trt-license')][string]$Action,
-    [ValidateSet('pytorch', 'trt-python', 'rust', 'rust-plan', 'uv-cache')][string]$Component,
+    [ValidateSet('pytorch', 'trt-python', 'triton-windows', 'rust', 'rust-plan', 'uv-cache')][string]$Component,
     [string]$Name,
     [ValidateSet('auto', 'cuda', 'cpu')][string]$Backend = 'auto',
     [switch]$PurgeCache,
@@ -87,6 +87,14 @@ function Get-TrtDirs {
     $dirs = @()
     foreach ($entry in Get-ChildItem -LiteralPath $sitePackages -Force -Directory -ErrorAction SilentlyContinue) {
         if ($entry.Name -match '^tensorrt') { $dirs += $entry.FullName }
+    }
+    return $dirs
+}
+
+function Get-TritonDirs {
+    $dirs = @()
+    foreach ($entry in Get-ChildItem -LiteralPath $sitePackages -Force -Directory -ErrorAction SilentlyContinue) {
+        if ($entry.Name -match '^triton') { $dirs += $entry.FullName }
     }
     return $dirs
 }
@@ -170,7 +178,7 @@ function Get-RunningFrom([string]$Needle, [string[]]$ProcessNames) {
 
 function Assert-NotRunning([string]$Component) {
     $hits = @()
-    if ($Component -in @('pytorch', 'trt-python')) { $hits += @(Get-RunningFrom $venv @('python.exe', 'pythonw.exe')) }
+    if ($Component -in @('pytorch', 'trt-python', 'triton-windows')) { $hits += @(Get-RunningFrom $venv @('python.exe', 'pythonw.exe')) }
     if ($Component -in @('rust', 'rust-plan', 'trt-python')) { $hits += @(Get-RunningFrom $rustDir @('kataribe-rs.exe')) }
     if ($hits.Count -gt 0) { Fail 'engine-running' "The engine is still running (PID $($hits -join ', ')). Stop it first." }
 }
@@ -235,6 +243,7 @@ function Get-DefaultInstallBytes([string]$Id, [string]$Backend) {
     # Measured on the Windows wheels (torch 2.10: cu128 about 4.6 GB on disk, cpu about 0.5 GB).
     if ($Id -eq 'pytorch') { if ($Backend -eq 'cuda') { return [int64]4600000000 } else { return [int64]500000000 } }
     if ($Id -eq 'trt-python') { return [int64]2400000000 }
+    if ($Id -eq 'triton-windows') { return [int64]180000000 }
     return [int64]0
 }
 
@@ -248,6 +257,11 @@ function Do-List {
     $trtInstalled = Test-Path -LiteralPath (Join-Path $sitePackages 'tensorrt_libs')
     [int64]$trtBytes = 0
     foreach ($d in $trtDirs) { $trtBytes += Get-DirBytes $d }
+    $tritonDirs = @(Get-TritonDirs)
+    $tritonInstalled = Test-Path -LiteralPath (Join-Path $sitePackages 'triton\__init__.py')
+    $tritonCacheDir = Join-Path $box '.cache\triton'
+    [int64]$tritonBytes = Get-DirBytes $tritonCacheDir
+    foreach ($d in $tritonDirs) { $tritonBytes += Get-DirBytes $d }
     $source = Get-RustSource
     $rustInstalled = (Test-Path -LiteralPath $rustExe -PathType Leaf) -and !(Test-Path -LiteralPath $partialMarker)
     [int64]$rustBytes = 0
@@ -285,6 +299,9 @@ function Do-List {
             removedOnPurpose = (Test-PytorchRemovedOnPurpose $stateDir) },
         [pscustomobject]@{ id = 'trt-python'; installed = [bool]$trtInstalled; bytes = $trtBytes
             approxInstallBytes = (Get-DefaultInstallBytes 'trt-python' $backend); canInstall = $torchInstalled; note = '' },
+        [pscustomobject]@{ id = 'triton-windows'; installed = [bool]$tritonInstalled; bytes = $tritonBytes
+            approxInstallBytes = (Get-DefaultInstallBytes 'triton-windows' $backend); canInstall = [bool]($torchInstalled -and $backend -eq 'cuda')
+            note = $(if (!$torchInstalled) { 'pytorch-required' } elseif ($backend -ne 'cuda') { 'cuda-only' } else { '' }) },
         [pscustomobject]@{ id = 'rust'; installed = [bool]$rustInstalled; bytes = $rustBytes
             approxInstallBytes = $rustInstallBytes; canInstall = [bool]($source -and $torchInstalled); note = $(if ($source -and !$torchInstalled) { 'pytorch-required' } else { $rustNote }) }
     )
@@ -421,6 +438,44 @@ function Do-RemoveTrtPython {
     if (!$DryRun) {
         foreach ($d in (Get-TrtDirs)) { Remove-Quietly $d }
         Set-ComponentStateValue $stateDir 'trt-python' @{ lastBytes = $before }
+    }
+    Emit-Progress 100 'Done'
+    Emit "DONE $before"
+}
+
+function Do-InstallTritonWindows {
+    if (!(Test-Path -LiteralPath $python -PathType Leaf)) { Fail 'venv-missing' 'The Python environment is missing. Run the first setup instead.' }
+    Prepare-Uv
+    Emit-Progress 3 'Installing triton-windows'
+    $script:progressFrom = 5; $script:progressTo = 85; $script:progressText = 'Installing triton-windows'
+    $script:expectedBytes = Get-DefaultInstallBytes 'triton-windows' ''
+    try { Run-Uv @('pip', 'install', '--python', $python, 'triton-windows<3.7') } catch { Fail 'install-failed' $_.Exception.Message }
+    if ($DryRun) { Emit 'DONE 0'; return }
+    Emit-Progress 90 'Checking triton'
+    & $python -c "import triton; print(triton.__version__)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'install-failed' 'triton-windows was installed but cannot be imported.' }
+    [int64]$installedBytes = 0
+    foreach ($d in (Get-TritonDirs)) { $installedBytes += Get-DirBytes $d }
+    Emit-Progress 100 'Done'
+    Emit "DONE $installedBytes"
+}
+
+function Do-RemoveTritonWindows {
+    Assert-NotRunning 'triton-windows'
+    $names = @(Get-InstalledDistNames '^(triton[a-z0-9_]*)-[0-9]')
+    $tritonCacheDir = Join-Path $box '.cache\triton'
+    [int64]$before = Get-DirBytes $tritonCacheDir
+    foreach ($d in (Get-TritonDirs)) { $before += Get-DirBytes $d }
+    Emit-Progress 10 'Removing triton-windows packages'
+    if ($names.Count -gt 0) {
+        Prepare-Uv
+        $script:expectedBytes = 0
+        try { Run-Uv (@('pip', 'uninstall', '--python', $python) + $names) } catch { Fail 'remove-failed' $_.Exception.Message }
+    }
+    if (!$DryRun) {
+        foreach ($d in (Get-TritonDirs)) { Remove-Quietly $d }
+        Remove-Quietly $tritonCacheDir
+        Set-ComponentStateValue $stateDir 'triton-windows' @{ lastBytes = $before }
     }
     Emit-Progress 100 'Done'
     Emit "DONE $before"
@@ -715,8 +770,10 @@ try {
     switch ("$Action/$Component") {
         'install/pytorch'    { Do-InstallPytorch }
         'remove/pytorch'     { Do-RemovePytorch }
-        'install/trt-python' { Do-InstallTrtPython }
-        'remove/trt-python'  { Do-RemoveTrtPython }
+        'install/trt-python'     { Do-InstallTrtPython }
+        'remove/trt-python'      { Do-RemoveTrtPython }
+        'install/triton-windows' { Do-InstallTritonWindows }
+        'remove/triton-windows'  { Do-RemoveTritonWindows }
         'install/rust'       { Do-InstallRust }
         'remove/rust'        { Do-RemoveRust }
         'remove/rust-plan'   { Do-RemoveRustPlan }

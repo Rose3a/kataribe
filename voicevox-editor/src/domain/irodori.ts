@@ -43,6 +43,9 @@ export const IRODORI_DEFAULT_TOKEN_SPLIT_THRESHOLD: IrodoriTokenSplitThreshold =
 /** ボコーダ（48kHz 音声デコーダ）。full（既定・通常1536ch）/ w768-48k（蒸留768ch）/ w384-48k（蒸留384ch）/ fast-24k（24kHz・最速）。 */
 export type IrodoriCodecDecoder = "w768-48k" | "w384-48k" | "full" | "fast-24k";
 export const IRODORI_DEFAULT_CODEC_DECODER: IrodoriCodecDecoder = "full";
+/** ボコーダの実行方式（読み込み方法）。auto（既定・自動）/ pytorch（PyTorch）/ trt（TensorRT）。 */
+export type IrodoriCodecBackend = "auto" | "pytorch" | "trt";
+export const IRODORI_DEFAULT_CODEC_BACKEND: IrodoriCodecBackend = "auto";
 export const IRODORI_DEFAULT_ENGLISH_READING: IrodoriEnglishReading =
   "katakana";
 /** v5 モデルでは英語をそのまま読めるため、英語のカタカナ置換は既定でオフ。 */
@@ -133,7 +136,7 @@ export const irodoriBlockwiseLookahead = ref(false);
 export const irodoriBlockwiseLookaheadSupported = ref(true);
 
 /** 前のセリフから続けて生成できるエンジン。TensorRT は prefix を caption 枠に足して渡す。DirectML の DiT は prefix の入力を持たない。 */
-export const IRODORI_BLOCKWISE_BACKENDS = ["cpu", "cuda", "trt"];
+export const IRODORI_BLOCKWISE_BACKENDS = ["cpu", "cuda", "triton", "trt"];
 
 /** エンジンの状態から、前のセリフから続けて生成するか（irodoriBlockwise）を決める。 */
 export function irodoriBlockwiseFromStatus(status: IrodoriStatus): boolean {
@@ -257,6 +260,8 @@ export type IrodoriSettings = {
   model: string;
   /** ボコーダ（48kHz 音声デコーダ）。古いエンジンは返さない（full として扱う）。 */
   codec_decoder?: IrodoriCodecDecoder;
+  /** ボコーダの実行方式（auto / pytorch / trt）。古いエンジンは返さない（auto として扱う）。 */
+  codec_backend?: IrodoriCodecBackend;
   seed: number;
   sway_coeff: number;
   /** 語彙分割の境目。古いエンジンは返さない（-13 として扱う）。 */

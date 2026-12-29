@@ -98,7 +98,7 @@ async function retryShowSaveDialogWhileSafeDir<
 function enginePartsInUse(backend: "python" | "rust"): string[] {
   return backend === "rust"
     ? ["rust", "rust-plan", "trt-python"]
-    : ["pytorch", "trt-python"];
+    : ["pytorch", "trt-python", "triton-windows"];
 }
 
 const componentJob = new ComponentJob();

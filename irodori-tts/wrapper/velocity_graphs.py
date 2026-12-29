@@ -358,6 +358,14 @@ class FusedVelocityGraphs(VelocityGraphs):
 
 def install(model, log=None, checkpoint=None) -> VelocityGraphs:
     wrapper = None
+    try:
+        import triton_v5
+        if triton_v5.supported():
+            wrapper = triton_v5.install(model, log=log, checkpoint=checkpoint)
+            if wrapper is not None:
+                return wrapper
+    except Exception as exc:  # noqa: BLE001 - NVRTC FP16 / BF16 へフォールバック
+        print(f"[torch] Triton DiT unavailable, falling back: {exc}", file=sys.stderr, flush=True)
     if fused_supported(model):
         try:
             wrapper = FusedVelocityGraphs(model, checkpoint, log=log)

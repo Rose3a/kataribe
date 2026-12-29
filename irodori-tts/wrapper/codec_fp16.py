@@ -120,6 +120,78 @@ class Decoder:
         return conv(self._mix(x, alpha)).squeeze(2).float().tanh()
 
 
+class DistilledDecoderFp16:
+    """蒸留 48kHz デコーダ（w768-48k / w384-48k）を FP16・channels-last・融合 Snake（中は FP32）で流す。"""
+
+    def __init__(self, distilled):
+        self.snake, = gpu_kernels.build(_KERNELS, "snake")
+        self.latent = _Conv(distilled.projection)
+        self.first = _Conv(distilled.intro)
+        self.blocks = []
+        for seq in distilled.blocks:
+            act, up, *units = seq
+            layers = []
+            for unit in units:
+                a, conv, b, out = unit.layers
+                layers.append((self._alpha(a), _Conv(conv), self._alpha(b), _Conv(out)))
+            self.blocks.append((self._alpha(act), _Conv(up), layers))
+        act, last, tanh = distilled.post
+        if not isinstance(tanh, nn.Tanh):
+            raise ValueError("unsupported distilled decoder output layer")
+        self.last = self._alpha(act), _Conv(last)
+
+    @staticmethod
+    def _alpha(snake) -> torch.Tensor:
+        return snake.alpha.detach().half().flatten().contiguous()
+
+    def _mix(self, x, alpha=None, bias=None, skip=None, keep=False):
+        out = torch.empty_like(x, memory_format=torch.channels_last) if keep else x
+        blocks = (x.numel() + 1023) // 1024
+        self.snake(blocks, 256, x, x if alpha is None else alpha, x if bias is None else bias, x if skip is None else skip,
+                   out, x.shape[1], int(bias is not None), int(skip is not None), blocks, x.numel() - (blocks - 1) * 1024)
+        return out
+
+    @torch.inference_mode()
+    def __call__(self, latent: torch.Tensor) -> torch.Tensor:
+        x = latent.to(self.first.weight.device, torch.float16).transpose(1, 2).unsqueeze(2)
+        x = self.latent(x.contiguous(memory_format=torch.channels_last))
+        x, bias = self.first(x, bias=False), self.first.bias
+        for alpha, up, units in self.blocks:
+            x, bias = up(self._mix(x, alpha, bias)), None
+            for a, conv, b, out in units:
+                y = conv(self._mix(x, a, keep=True), bias=False)
+                y = out(self._mix(y, b, conv.bias), bias=False)
+                x = self._mix(y, bias=out.bias, skip=x)
+                del y
+        alpha, conv = self.last
+        return conv(self._mix(x, alpha)).squeeze(2).float().tanh()
+
+
+def install_distilled(runtime, variant: str) -> bool:
+    """蒸留 48kHz デコーダ（w768-48k / w384-48k）を FP16・融合 Snake 版で入れる。"""
+    if not gpu_kernels.supported():
+        return False
+    import codec_decoder
+    try:
+        dec, cfg = codec_decoder.load_distilled_decoder(variant)
+        if int(cfg.get("sample_rate", 0)) != 48000:
+            return False
+        fast = DistilledDecoderFp16(dec.cuda())
+        probe = fast(torch.zeros(1, 2, runtime.codec.latent_dim))
+        hop = int(runtime.codec.model.hop_length)
+        if tuple(probe.shape) != (1, 1, 2 * hop):
+            raise ValueError(f"unexpected distilled output {tuple(probe.shape)}")
+        runtime.codec.model.quantizer.out_proj = nn.Identity()
+        runtime.codec.model.decoder = nn.Identity()
+        runtime.codec.decode_latent = fast
+        runtime.codec.decoder_variant = variant
+        gc.collect()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"[torch] FP16 distilled decoder ({variant}) unavailable: {exc}", file=sys.stderr, flush=True)
+        return False
+
+
 def wanted() -> bool:
     """フル版デコーダを FP16 で流せるか。True なら codec を FP32 で読み、install() に渡す。"""
     return (os.environ.get("IRODORI_CODEC_DECODER", "full") or "full") == "full" and gpu_kernels.supported()
@@ -166,6 +238,10 @@ def install(runtime, *, decoder: bool = True, encoder: bool = False) -> bool:
         model.quantizer.out_proj = nn.Identity()
         model.decoder = nn.Identity()  # 元の重みは手放す
         codec.decode_latent = fast
+    from fast_decoder import FastDecoder
+    fp32_decoder = model.decoder if isinstance(model.decoder, FastDecoder) else None
+    if fp32_decoder is not None:
+        model.decoder = nn.Identity()  # 先に入れ替えた 24kHz のデコーダは FP32 でしか動かないので、型を変えない
     if encoder:
         parts = model.encoder, model.quantizer.in_proj
         model.encoder = model.quantizer.in_proj = nn.Identity()
@@ -181,10 +257,12 @@ def install(runtime, *, decoder: bool = True, encoder: bool = False) -> bool:
     with torch.inference_mode():
         if encoder:
             codec.encode_waveform(torch.zeros(1, 1, 2048), codec.sample_rate, normalize_db=None, ensure_max=False)
-            if fast is None:
+            if fast is None and fp32_decoder is None:
                 model.decode(torch.zeros(1, codec.latent_dim, 2, device=codec.device, dtype=codec.dtype))
         else:
             model.encode(torch.zeros(1, 1, 2048, device=codec.device, dtype=codec.dtype))
+    if fp32_decoder is not None:
+        model.decoder = fp32_decoder
     runtime.key = dataclasses.replace(runtime.key, codec_precision="bf16")
     gc.collect()  # dacvae の部品は循環参照を持ち、待つと FP32 の重み（約 300MB）が GPU に残る
     return fast is not None

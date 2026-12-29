@@ -56,15 +56,35 @@ def run(args) -> int:
 
     plan = None
     if args.backend == "trt":
-        from trt_cache import ensure_plan
-        plan = (Path(args.plan) if args.plan else
-                ensure_plan(checkpoint, lambda *a: None, lambda m: print(m, flush=True)))
-        # Same as the editor (EditorEngine._prepare_trt_codec); IRODORI_TRT_CODEC=0 skips it.
-        os.environ.pop("IRODORI_TRT_CODEC_PLAN", None)
-        if os.environ.get("IRODORI_TRT_CODEC", "1") != "0":
-            from codec_decoder import ensure_selected_plan
-            os.environ["IRODORI_TRT_CODEC_PLAN"] = str(
-                ensure_selected_plan(lambda *a: None, lambda m: print(m, flush=True)))
+        from trt_v5 import ensure_plan as ensure_v5_plan, is_v5_checkpoint
+        if args.plan:
+            plan = Path(args.plan)
+        elif is_v5_checkpoint(checkpoint):
+            plan = ensure_v5_plan(checkpoint, lambda *a: None, lambda m: print(m, flush=True))
+        else:
+            from trt_cache import ensure_plan
+            plan = ensure_plan(checkpoint, lambda *a: None, lambda m: print(m, flush=True))
+    import importlib.util
+    trt_avail = importlib.util.find_spec("tensorrt") is not None
+    if args.codec_backend == "pytorch":
+        effective_codec = "pytorch"
+    elif args.codec_backend == "trt":
+        if not trt_avail:
+            raise SystemExit("TensorRT is not installed; cannot use --codec-backend trt")
+        effective_codec = "trt"
+    else:
+        effective_codec = (
+            "pytorch" if os.environ.get("IRODORI_TRT_CODEC") == "0"
+            else ("trt" if trt_avail and args.backend in ("trt", "triton") else "pytorch")
+        )
+    os.environ.pop("IRODORI_TRT_CODEC_PLAN", None)
+    if effective_codec == "trt":
+        os.environ["IRODORI_TRT_CODEC"] = "1"
+        from codec_decoder import ensure_selected_plan
+        os.environ["IRODORI_TRT_CODEC_PLAN"] = str(
+            ensure_selected_plan(lambda *a: None, lambda m: print(m, flush=True)))
+    else:
+        os.environ["IRODORI_TRT_CODEC"] = "0"
     embed_dirs = [Path(p) for p in args.embed_dir] or [BOX / "speakers" / "tsukuyomi"]
     started = time.perf_counter()
     adapter = VoicevoxAdapter(args.backend, 0, embed_dirs, plan)
@@ -86,6 +106,8 @@ def run(args) -> int:
 
     for label, text in TEXTS.items():
         query = {"irodori_text": text, "irodori_seed": args.seed}
+        if args.steps is not None:
+            query["irodori_steps"] = args.steps
         adapter.progress_callback = collect(None)
         for _ in range(args.warmup):
             adapter.synthesize(query, speaker_id)
@@ -98,7 +120,9 @@ def run(args) -> int:
             if i == 0:
                 (out / f"{label}.wav").write_bytes(wav)
     backend = adapter.tts.backend
-    summary = {"checkpoint": str(checkpoint), "backend": args.backend, "load_s": load_s,
+    summary = {"checkpoint": str(checkpoint), "backend": args.backend,
+               "codec_backend": args.codec_backend, "effective_codec": effective_codec,
+               "load_s": load_s,
                "repeat": args.repeat, "texts": {},
                "trt_codec": getattr(backend, "codec", None) is not None,
                "cuda_graphs": {name: {"captures": g.captures, "replays": g.replays, "eager": g.eager}
@@ -146,11 +170,14 @@ def compare(before: Path, after: Path) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint")
-    ap.add_argument("--backend", default="trt", choices=("trt", "cuda", "cpu"))
+    ap.add_argument("--backend", default="trt", choices=("trt", "triton", "cuda", "cpu"))
+    ap.add_argument("--codec-backend", default="auto", choices=("auto", "pytorch", "trt"),
+                    help="Vocoder execution backend (auto: TRT for trt/triton when installed)")
     ap.add_argument("--plan", help="DiT plan to use instead of the cached build (A/B checks)")
     ap.add_argument("--speaker", default="tsukuyomi")
     ap.add_argument("--embed-dir", action="append", default=[])
     ap.add_argument("--seed", type=int, default=4763674)
+    ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--repeat", type=int, default=10)
     ap.add_argument("--out", default=str(BOX / "work" / "bench" / "latest"))
