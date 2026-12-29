@@ -356,7 +356,10 @@ def sample_euler_rf_cfg(
         )
 
     t_schedule = _time_schedule(num_steps, t_schedule_mode, sway_coeff, device)
-    times = t_schedule[:-1].tolist()
+    host_schedule = t_schedule.cpu()
+    host_times = host_schedule.tolist()
+    host_dts = host_schedule.diff().tolist()
+    times = host_times[:-1]
 
     # Guided conditions with their scales, and the branch that drops each of them.
     scales = {
@@ -549,7 +552,7 @@ def sample_euler_rf_cfg(
         return v_out
 
     skip_steps = cfg_zero_skip_steps(
-        t_schedule,
+        host_schedule,
         use_cfg_zero_star=use_cfg_zero_star,
         cfg_zero_init_steps=cfg_zero_init_steps,
     )
@@ -561,8 +564,8 @@ def sample_euler_rf_cfg(
     for i in range(num_steps):
         if step_callback is not None:
             step_callback(i, num_steps)
-        t = t_schedule[i]
-        t_next = t_schedule[i + 1]
+        t = host_times[i]
+        t_next = host_times[i + 1]
         if i < skip_steps:
             # CFG-Zero* Zero-Init: v = 0 leaves x_t unchanged, skipping the DiT call.
             if (
@@ -576,8 +579,7 @@ def sample_euler_rf_cfg(
                 speaker_kv_active = False
             continue
 
-        dt = t_next - t
-        dt_f = float(dt.item())
+        dt = host_dts[i]
         active = active_per_step[i]
 
         if solver == "tail_reuse" and not active:
@@ -590,12 +592,12 @@ def sample_euler_rf_cfg(
 
         v = step_velocity(i, active, x_t, t)
 
-        if solver == "heun" and float(t_next.item()) > 1e-4:
+        if solver == "heun" and t_next > 1e-4:
             x_pred = x_t + v * dt
             v_next = step_velocity(i, active, x_pred, t_next)
             v_eff = 0.5 * (v + v_next)
         elif solver == "ab2" and prev_v is not None and prev_dt is not None and active == prev_active:
-            ratio = min(max(dt_f / prev_dt, 0.0), 1.5)
+            ratio = min(max(dt / prev_dt, 0.0), 1.5)
             v_eff = (1.0 + 0.5 * ratio) * v - (0.5 * ratio) * prev_v
         else:
             v_eff = v
@@ -612,7 +614,7 @@ def sample_euler_rf_cfg(
 
         x_t = x_t + v_eff * dt
         prev_v = v
-        prev_dt = dt_f
+        prev_dt = dt
         prev_active = active
 
     if step_callback is not None:

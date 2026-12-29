@@ -69,7 +69,7 @@ class TritonCodecTests(unittest.TestCase):
         with mock.patch.object(jit.JITFunction, "_do_compile", side_effect=AssertionError("compiled during synthesis")):
             for frames in (*range(1, 34), 64, 100, 250, 260):
                 self.decoder(torch.zeros(1, frames, 32))
-            with mock.patch.dict(self.module.TILES, {("conv1", 96): (32, 32, 32, 4, 3)}):  # 見張りが効いているか
+            with mock.patch.dict(self.module.TILES, {("res", 96): (32, 32, 32, 4, 3)}):  # 見張りが効いているか
                 with self.assertRaises(AssertionError):
                     self.decoder(torch.zeros(1, 2, 32))
 

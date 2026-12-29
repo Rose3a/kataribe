@@ -4,7 +4,8 @@ codec_fp16.Decoder（cuDNN の畳み込みと NVRTC の Snake）の約 1.6 倍�
 重みと形は codec_fp16.Decoder と同じで、違うのは計算のまとめ方だけ:
 
 - bias・残差の足し算・Snake を畳み込みの出口に入れる。1x1 の出口では、残差を足した x と、次の畳み込みが使う
-  Snake(x) を同時に書く。メモリの読み書きは、畳み込みの入力と出力だけになる
+  Snake(x) を同時に書く。96ch / 192ch ではさらに 7 タップ → Snake → 1x1 も 1 カーネルにまとめる
+- Snake の sin は sin.approx.f32 を使い（位相と補正は FP32）、レジスタ退避を無くす（本家 #89 による）
 - 行列積は FP16 で足し込む（GeForce では FP32 で足し込む cuDNN より上限が高い）。最後の 96ch だけは FP32。
   FP16 だと静かな所の 12kHz より上に約 0.3dB のノイズが増えるため
 - 出力チャンネルを 3 組まとめて計算し、入力を使い回す（遅さの主な原因は計算ではなく、キャッシュからの読み込み）
@@ -30,11 +31,25 @@ FRONT, BACK = 32, 128  # バッファの前後に付ける 0 の行。カーネ�
 TILES = {
     ("up", 768): (64, 64, 32, 4, 2), ("conv7", 768): (64, 64, 32, 4, 2), ("conv1", 768): (64, 32, 64, 4, 2),
     ("up", 384): (64, 32, 64, 4, 1), ("conv7", 384): (64, 64, 64, 4, 2), ("conv1", 384): (64, 32, 64, 4, 2),
-    ("up", 192): (64, 32, 64, 4, 1), ("conv7", 192): (64, 64, 32, 4, 2), ("conv1", 192): (64, 32, 64, 4, 2),
-    ("up", 96): (64, 32, 64, 4, 2), ("conv7", 96): (64, 32, 32, 4, 2), ("conv1", 96): (64, 32, 32, 4, 3),
+    ("up", 192): (64, 32, 64, 4, 1), ("res", 192): (64, 64, 64, 4, 2),
+    ("up", 96): (64, 32, 64, 4, 2), ("res", 96): (64, 32, 32, 4, 2),
 }
 # 長さや間隔の値（1 か、16 の倍数か）で別のカーネルを作らせない。作ると、合成の途中でコンパイルが始まる
 _PLAIN = ["T", "D", "KEEP"]
+
+
+@triton.jit
+def _snake(x, a):
+    """Snake（x + sin(a * x)^2 / a）。sin.approx.f32 でレジスタ退避を防ぎ、位相と補正は FP32 で保つ。"""
+    z = tl.inline_asm_elementwise(
+        "sin.approx.f32 $0, $1;",
+        constraints="=f,f",
+        args=[a * x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    return x + z * z / (a + 1.0e-9)
 
 
 @triton.jit
@@ -46,8 +61,7 @@ def _emit(acc, col, off, valid, Bias, Alpha, Skip, Raw, Out, KEEP):
     if Raw is not None:
         tl.store(Raw + off, v.to(tl.float16), valid & (KEEP != 0))
     a = tl.load(Alpha + col).to(tl.float32)[None, :]
-    z = tl.sin(a * v)
-    tl.store(Out + off, (v + z * z / (a + 1.0e-9)).to(tl.float16), valid)
+    tl.store(Out + off, _snake(v, a).to(tl.float16), valid)
 
 
 @triton.jit(do_not_specialize=_PLAIN)
@@ -77,6 +91,43 @@ def _conv(X, W, Bias, Alpha, Skip, Raw, Out, T, D, KEEP, C: tl.constexpr, TAPS: 
     _emit(a0, c0, base + c0[None, :], valid, Bias, Alpha, Skip, Raw, Out, KEEP)
     _emit(a1, c1, base + c1[None, :], valid, Bias, Alpha, Skip, Raw, Out, KEEP)
     _emit(a2, c2, base + c2[None, :], valid, Bias, Alpha, Skip, Raw, Out, KEEP)
+
+
+@triton.jit(do_not_specialize=_PLAIN)
+def _residual(X, W1, B1, A1, W2, B2, A2, Skip, Raw, Out, T, D, KEEP, C: tl.constexpr, TAPS: tl.constexpr,
+              M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, WIDE: tl.constexpr):
+    """7 タップ畳み込み → Snake → 1x1 畳み込み → 残差足し算（と次の Snake）を 1 カーネルで計算する。3N == C。"""
+    ACC: tl.constexpr = tl.float32 if WIDE else tl.float16
+    row = tl.program_id(0) * M + tl.arange(0, M)
+    c0 = tl.arange(0, N)
+    c1 = c0 + N
+    c2 = c1 + N
+    kk = tl.arange(0, K)
+    a0 = tl.full((M, N), 0, ACC)
+    a1 = tl.full((M, N), 0, ACC)
+    a2 = tl.full((M, N), 0, ACC)
+    for k in range(0, TAPS * C, K):
+        r = row + (k // C - TAPS // 2) * D
+        x = tl.load(X + r[:, None] * C + k % C + kk[None, :])
+        w = W1 + k + kk[:, None]
+        a0 = tl.dot(x, tl.load(w + c0[None, :] * (TAPS * C)), a0, out_dtype=ACC)
+        a1 = tl.dot(x, tl.load(w + c1[None, :] * (TAPS * C)), a1, out_dtype=ACC)
+        a2 = tl.dot(x, tl.load(w + c2[None, :] * (TAPS * C)), a2, out_dtype=ACC)
+    h0 = _snake(a0.to(tl.float32) + tl.load(B1 + c0).to(tl.float32)[None, :],
+                tl.load(A1 + c0).to(tl.float32)[None, :]).to(tl.float16)
+    h1 = _snake(a1.to(tl.float32) + tl.load(B1 + c1).to(tl.float32)[None, :],
+                tl.load(A1 + c1).to(tl.float32)[None, :]).to(tl.float16)
+    h2 = _snake(a2.to(tl.float32) + tl.load(B1 + c2).to(tl.float32)[None, :],
+                tl.load(A1 + c2).to(tl.float32)[None, :]).to(tl.float16)
+    base = row[:, None] * C
+    valid = row[:, None] < T
+    for o in tl.static_range(3):
+        co = o * N + c0
+        acc = tl.full((M, N), 0, ACC)
+        acc = tl.dot(h0, tl.load(W2 + c0[:, None] + co[None, :] * C), acc, out_dtype=ACC)
+        acc = tl.dot(h1, tl.load(W2 + c1[:, None] + co[None, :] * C), acc, out_dtype=ACC)
+        acc = tl.dot(h2, tl.load(W2 + c2[:, None] + co[None, :] * C), acc, out_dtype=ACC)
+        _emit(acc, co, base + co[None, :], valid, B2, A2, Skip, Raw, Out, KEEP)
 
 
 @triton.jit(do_not_specialize=_PLAIN)
@@ -168,6 +219,16 @@ class Decoder(codec_fp16.Decoder):
             c, taps, m, n, k, c in WIDE, num_warps=warps, num_stages=stages)
 
     @staticmethod
+    def _residual(x, conv, alpha1, point, alpha2, skip, raw, out, keep):
+        frames, c = x.shape
+        taps = conv.weight.shape[-1]
+        m, n, k, warps, stages = TILES["res", c]
+        _residual[(triton.cdiv(frames, m),)](
+            x, conv.weight, conv.bias, alpha1, point.weight, point.bias, alpha2,
+            skip, raw, out, frames, conv.options["dilation"][1], int(keep),
+            c, taps, m, n, k, c in WIDE, num_warps=warps, num_stages=stages)
+
+    @staticmethod
     def _up(x, conv, alpha, raw, out):
         frames, c, stride = x.shape[0], conv.weight.shape[1], conv.options["stride"][1]
         m, n, k, warps, stages = TILES["up", c]
@@ -184,15 +245,23 @@ class Decoder(codec_fp16.Decoder):
         del x
         following = [alpha for alpha, _, _ in self.blocks[1:]] + [self.last[0]]
         for (_, up, units), after in zip(self.blocks, following):
-            shape = s.shape[0] * up.options["stride"][1], up.weight.shape[1]
+            c = up.weight.shape[1]
+            shape = s.shape[0] * up.options["stride"][1], c
             raw, out = _buffer(*shape), _buffer(*shape)  # raw は残差に足す、Snake をかける前の値
             self._up(s, up, units[0][0], raw, out)
             s = out  # 前の段はここで手放す（次の確保より先に）
             y = _buffer(*shape)
-            for i, (_, conv, alpha, point) in enumerate(units):
-                more = i + 1 < len(units)
-                self._conv(s, conv, alpha, y)
-                self._conv(y, point, units[i + 1][0] if more else after, s, skip=raw, raw=raw, keep=more)
+            if ("res", c) in TILES:
+                # 7 タップは隣ブロックの端も読むので、s へ上書きせず y と入れ替える
+                for i, (_, conv, alpha, point) in enumerate(units):
+                    more = i + 1 < len(units)
+                    self._residual(s, conv, alpha, point, units[i + 1][0] if more else after, raw, raw, y, more)
+                    s, y = y, s
+            else:
+                for i, (_, conv, alpha, point) in enumerate(units):
+                    more = i + 1 < len(units)
+                    self._conv(s, conv, alpha, y)
+                    self._conv(y, point, units[i + 1][0] if more else after, s, skip=raw, raw=raw, keep=more)
             del raw, out, y
         conv = self.last[1]
         frames, c = s.shape
