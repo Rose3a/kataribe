@@ -193,13 +193,37 @@ class EditorAdapter:
                 if (saved.get("model") == "model.safetensors"
                         and not (MODEL_DIR / "model.safetensors").is_file()):
                     saved["model"] = self.DEFAULT_SETTINGS["model"]
-            saved = {**self.DEFAULT_SETTINGS, **saved}
+            saved = self._usable_engine({**self.DEFAULT_SETTINGS, **saved})
             self.validate(saved)
             self.settings = saved
         except (OSError, ValueError, TypeError, KeyError):
             pass
         self._apply_asr_settings(self.settings)
         self.refresh()
+
+    @staticmethod
+    def _fallback_backend(available):
+        """選んだエンジンが使えなくなったときに代わりに使うもの。"""
+        return "cuda" if available.get("cuda", False) else "cpu"
+
+    def _usable_engine(self, value):
+        """保存した設定のうち、いまの環境で使えなくなったエンジンの指定だけを置き換えて返す。
+
+        triton-windows や TensorRT を消したあとなどに validate が失敗すると、モデルや話し方まで
+        全部初期値に戻ってしまう。置き換えるのは読み込んだ値だけで、設定ファイルは書き換えない
+        （入れ直して起動すれば元のエンジンに戻る。次に「設定を適用」したときに保存される）。
+        """
+        available = self.available_backends()
+        value = dict(value)
+        backend = value["backend"]
+        if backend in available and not available[backend]:
+            value["backend"] = self._fallback_backend(available)
+            console_ui.notice("editor", f"{backend} が使えないため {value['backend']} で動かします（ほかの設定はそのまま）")
+        if value.get("codec_backend") == "trt" and (
+                not available.get("trt", False) or value["backend"] not in ("trt", "triton", "cuda")):
+            value["codec_backend"] = "auto"
+            console_ui.notice("editor", "TensorRT が使えないため、ボコーダの実行方式を auto にします")
+        return value
 
     def available_backends(self):
         result = {"cpu": True, "cuda": False, "triton": False, "trt": False, "radeon": False}
@@ -1070,7 +1094,7 @@ class EditorAdapter:
         available = self.available_backends()
         with self.state_lock:
             if not available.get(self.settings["backend"], False):
-                self.settings["backend"] = "cpu"
+                self.settings["backend"] = self._fallback_backend(available)
             settings = {**self.DEFAULT_SETTINGS, **self.settings}
             loaded = self.delegate is not None
         with self.progress_lock:

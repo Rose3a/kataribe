@@ -69,5 +69,49 @@ class SetupSettingsTests(unittest.TestCase):
                 self.assertFalse(prepare.triton_works())
 
 
+class UnavailableEngineTests(unittest.TestCase):
+    """保存したエンジンが使えなくなっても、ほかの設定は残る。"""
+
+    SAVED = {"backend": "triton", "model": "Aratako/Irodori-TTS-v5-Small", "seed": 7, "default_steps": 16,
+             "low_vram": True, "codec_decoder": "fast-24k", "audio_cache_mb": 50}
+
+    def start(self, saved, **available):
+        available = {**dict(cpu=True, cuda=False, triton=False, trt=False, radeon=False), **available}
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "editor-settings.json"
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        with patch.object(editor_engine, "ROOT", Path(folder.name)), \
+             patch.object(editor_engine.EditorAdapter, "available_backends", lambda _self: available):
+            adapter = editor_engine.EditorAdapter()
+            status = adapter.status()["settings"]
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), saved)  # ファイルは書き換えない
+        self.assertEqual(status, adapter.settings)
+        return adapter.settings
+
+    def assert_kept(self, settings, saved, **changed):
+        self.assertEqual({key: settings[key] for key in saved}, {**saved, **changed})
+
+    def test_available_engine_is_kept(self):
+        self.assert_kept(self.start(self.SAVED, cuda=True, triton=True), self.SAVED)
+
+    def test_missing_triton_falls_back_to_cuda(self):
+        self.assert_kept(self.start(self.SAVED, cuda=True), self.SAVED, backend="cuda")
+
+    def test_missing_tensorrt_falls_back_to_cuda(self):
+        saved = {**self.SAVED, "backend": "trt", "codec_backend": "trt"}
+        self.assert_kept(self.start(saved, cuda=True), saved, backend="cuda", codec_backend="auto")
+
+    def test_missing_gpu_falls_back_to_cpu(self):
+        self.assert_kept(self.start(self.SAVED), self.SAVED, backend="cpu")
+
+    def test_engine_lost_while_running_falls_back_to_cuda(self):
+        adapter = editor_engine.EditorAdapter()
+        adapter.settings = dict(adapter.DEFAULT_SETTINGS, backend="triton", seed=7)
+        adapter.available_backends = lambda: dict(cpu=True, cuda=True, triton=False, trt=False, radeon=False)
+        settings = adapter.status()["settings"]
+        self.assertEqual((settings["backend"], settings["seed"]), ("cuda", 7))
+
+
 if __name__ == "__main__":
     unittest.main()
