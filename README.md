@@ -83,7 +83,7 @@ cd kataribe
 - 画面を使わず、コマンドラインだけで使う場合: `./setup.sh --engine-only` のあと `./tts_cli.sh --speaker tsukuyomi --text こんにちは。`
 - TensorRT も使う場合: `./setup.sh --trt`（NVIDIA の使用許諾の確認が出ます）
 - GPU サーバーなど別の PC で動かす場合は、手元の PC から `ssh -L 5173:127.0.0.1:5173 -L 50125:127.0.0.1:50125 -L 50126:127.0.0.1:50126 <サーバー>` でつなぎ、手元のブラウザで `http://127.0.0.1:5173` を開きます。
-- Triton: Ubuntu の CUDA 版では、PyTorch と一緒に自動で入ります。設定で「NVIDIA / CUDA (win-triton)」を選ぶと使えます（名前は Windows 版と共通です）。Windows では自動では入らないので、設定画面の「win-triton をインストール」から入れてください。どちらも NVIDIA RTX 30 系以降が必要です。
+- Triton: Ubuntu の CUDA 版では、PyTorch と一緒に自動で入ります。設定で「NVIDIA / CUDA (win-triton)」を選ぶと使えます（名前は Windows 版と共通です）。Windows の CUDA 版でも初回セットアップで自動で入ります（入れられなかったときや、以前の版でセットアップした環境では、設定画面の「win-triton をインストール」から入れてください）。どちらも NVIDIA RTX 30 系以降が必要で、新しくセットアップして Triton が動くと確かめられた PC では、最初からこのエンジンが選ばれます。
 - Rust 版エンジン、デスクトップ版エディタ、設定画面からのコンポーネントの追加・削除は、Windows だけの対応です。
 
 ### うまく読めない語があるとき

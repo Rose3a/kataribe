@@ -160,6 +160,10 @@ try {
         Write-Host '[FOUNDATION] Installing the shared foundation only (PyTorch can be added from the editor)...' -ForegroundColor Cyan
     }
     Install-Foundation $python $PSScriptRoot
+    if ($withPytorch -and $Backend -eq 'cuda') {
+        Write-Host '[TRITON] Installing triton-windows (optional, about 180 MB)...' -ForegroundColor Cyan
+        Install-TritonWindowsOptional $python
+    }
     if (Test-Path -LiteralPath $prebuiltEditor -PathType Leaf) {
         Write-Host '[EDITOR] Using the bundled Electron editor.' -ForegroundColor Cyan
     } else {

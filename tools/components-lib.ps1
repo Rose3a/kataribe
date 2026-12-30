@@ -7,6 +7,9 @@ $script:TorchSpec = @('torch==2.10.0', 'torchaudio==2.10.0', 'torchvision==0.25.
 $script:PytorchPackageNames = @('torch', 'torchaudio', 'torchvision', 'torchao', 'torchcodec')
 $script:PytorchDirs = @('torch', 'functorch', 'torchgen', 'torchaudio', 'torchvision', 'torchao', 'torchcodec')
 
+# Triton for Windows. The Linux CUDA wheel of torch brings its own triton; the Windows one does not. torch 2.10 pairs with triton 3.6.
+$script:TritonWindowsSpec = 'triton-windows<3.7'
+
 function Get-TorchIndexName([string]$Backend) {
     if ($Backend -eq 'cuda') { return 'cu128' }
     return 'cpu'
@@ -52,6 +55,19 @@ function Install-PytorchPart([string]$Python, [string]$Backend, [string]$ToolsDi
     # would silently change the exported codec. Bump the commit hash deliberately.
     Run-Uv @('pip','install','--python',$Python,'--no-deps',$script:DacvaeSpec)
     Run-Uv @('pip','install','--python',$Python,'--no-deps',$script:SilentcipherSpec)
+}
+
+# First setup (Windows / CUDA): add triton-windows. It is optional, so a failure only prints a warning and the setup goes on with
+# CUDA; it can be installed later from the editor (components.ps1 -Component triton-windows).
+function Install-TritonWindowsOptional([string]$Python) {
+    try {
+        Run-Uv @('pip', 'install', '--python', $Python, $script:TritonWindowsSpec)
+        & $Python -c "import triton; print('triton', triton.__version__)"
+        if ($LASTEXITCODE -ne 0) { throw 'triton-windows was installed but cannot be imported.' }
+    } catch {
+        Write-Warning "triton-windows could not be installed: $($_.Exception.Message)"
+        Write-Warning 'Setup continues with CUDA. You can install win-triton later from the editor settings.'
+    }
 }
 
 function Ensure-Uv([string]$StateDir) {

@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -16,6 +17,9 @@ sys.path.insert(0, str(BOX / 'runtime' / 'trt-lab' / 'repo'))
 MODEL_REPO = 'Aratako/Irodori-TTS-v4.1-Small'
 MODEL_REVISION = os.environ.get('IRODORI_MODEL_REVISION', '2b28324dc263ed5e6638b3cf3dd94c82ead07b4b')
 EDITOR_DEFAULT_MODEL = 'Aratako/Irodori-TTS-v5-Small'
+# 画面（voicevox-editor の IRODORI_DEFAULT_SEED）・エンジンの初期値と同じ。ここが違うと、
+# API で irodori_seed を省略したときだけ画面と別の声になる。
+EDITOR_DEFAULT_SEED = 4763674
 CODEC_REPO = 'Aratako/Semantic-DACVAE-Japanese-32dim'
 CODEC_REVISION = os.environ.get('IRODORI_CODEC_REVISION', '47376ee24834d7a05a48ebabfe3cde29b3c5e214')
 
@@ -51,14 +55,83 @@ def prepare_watermark(check_only=False):
         raise RuntimeError('SilentCipher model could not be loaded.')
     print('SilentCipher watermark model verified.', flush=True)
 
+def check_triton():
+    """Triton の小さな計算を GPU で動かし、答えが合うか確かめる。使えなければ例外。"""
+    os.environ['IRODORI_TRITON'] = '1'
+    sys.path.insert(0, str(BOX / 'irodori-tts' / 'wrapper'))
+    import torch
+    import triton_v5
+    if not triton_v5.supported():  # RTX 30 系以降（compute capability 8.0 以上）で、triton を読み込めるか
+        raise RuntimeError('Triton needs an RTX 30 series or newer GPU and the triton package.')
+    triton, tl = triton_v5._import_triton()
+
+    @triton.jit
+    def add_one(x, y, n, BLOCK: tl.constexpr):
+        index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        inside = index < n
+        tl.store(y + index, tl.load(x + index, mask=inside) + 1.0, mask=inside)
+
+    x = torch.arange(1000, dtype=torch.float32, device='cuda')
+    y = torch.zeros_like(x)
+    add_one[(8,)](x, y, x.numel(), BLOCK=128)
+    if not torch.equal(y, x + 1):
+        raise RuntimeError('Triton returned a wrong result.')
+
+def triton_works():
+    """check_triton を別のプロセスで動かした結果。コンパイラが落ちても止まっても、セットアップは続ける。"""
+    try:
+        result = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--check-triton'],
+                                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=300)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'Triton is not available ({exc}). Using CUDA.', flush=True)
+        return False
+    if result.returncode != 0:
+        reason = (result.stderr.strip().splitlines() or ['no message'])[-1]
+        print(f'Triton is not available ({reason}). Using CUDA.', flush=True)
+        return False
+    print('Triton test passed.', flush=True)
+    return True
+
+# セットアップした計算方法で、そのまま使い続けられるエンジン
+USABLE_BACKENDS = {'cuda': ('cuda', 'triton', 'trt', 'cpu'), 'radeon': ('radeon', 'cpu'), 'cpu': ('cpu',)}
+
+def write_editor_settings(path, backend, triton_check=triton_works):
+    """エディタの設定を作る。既にあれば書き換えない（この計算方法では動かないエンジンだけ直す）。"""
+    saved = None
+    if path.exists():
+        try: saved = json.loads(path.read_text(encoding='utf-8-sig'))
+        except (ValueError, OSError): pass
+    if isinstance(saved, dict):
+        if saved.get('backend') in USABLE_BACKENDS[backend]:
+            print(f"Keeping the existing editor settings (engine: {saved['backend']}).", flush=True)
+            return saved
+        value = {**saved, 'backend': backend}
+    else:
+        # 新しく入れたときのエディタの既定モデル（初回の「設定を適用」で取得する）。models/model.safetensors の
+        # v4.1 Small は CLI と TensorRT のセットアップが使う。Radeon（DirectML）では Blockwise の
+        # 「前のセリフから続けて生成」が使えない（読み込み・単独の生成はできる）ので、Radeon では v4.1 Small のまま。
+        engine = 'triton' if backend == 'cuda' and triton_check() else backend
+        value = dict(backend=engine, model='model.safetensors' if backend == 'radeon' else EDITOR_DEFAULT_MODEL,
+                     seed=EDITOR_DEFAULT_SEED)
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(f"Editor settings written (engine: {value['backend']}).", flush=True)
+    return value
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--backend', choices=['cuda', 'cpu', 'radeon'], required=True)
+    parser.add_argument('--backend', choices=['cuda', 'cpu', 'radeon'])
+    parser.add_argument('--check-triton', action='store_true',
+                        help='exit 0 if Triton can compile and run on this GPU')
     parser.add_argument('--watermark-only', action='store_true',
                         help='only install-check / download the SilentCipher weights')
     parser.add_argument('--check', action='store_true',
                         help='with --watermark-only: exit 1 if anything is missing, download nothing')
     args = parser.parse_args()
+    if args.check_triton:
+        check_triton()
+        return
+    if not args.backend:
+        parser.error('--backend is required')
     if args.watermark_only:
         if args.check:
             try:
@@ -92,18 +165,7 @@ def main():
     config = json.loads(metadata['config_json'])
     for repo in {config['text_tokenizer_repo'], config.get('caption_tokenizer_repo') or config['text_tokenizer_repo']}:
         PretrainedTextTokenizer.from_pretrained(repo, revision=config.get('text_encoder_revision'))
-    settings = BOX / 'irodori-tts' / 'editor-settings.json'
-    # 新しく入れたときのエディタの既定モデル（初回の「設定を適用」で取得する）。models/model.safetensors の
-    # v4.1 Small は CLI と TensorRT のセットアップが使う。Radeon（DirectML）では Blockwise の
-    # 「前のセリフから続けて生成」が使えない（読み込み・単独の生成はできる）ので、Radeon では v4.1 Small のまま。
-    # 設定が既にあれば、そのモデルを使い続ける。
-    default_model = 'model.safetensors' if args.backend == 'radeon' else EDITOR_DEFAULT_MODEL
-    value = dict(backend=args.backend, model=default_model, steps=8, seed=1001, seconds=None)
-    if settings.exists():
-        try: value.update(json.loads(settings.read_text(encoding='utf-8-sig')))
-        except (ValueError, OSError): pass
-    value['backend'] = args.backend
-    settings.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+    write_editor_settings(BOX / 'irodori-tts' / 'editor-settings.json', args.backend)
     print('Runtime imports and model download verified.', flush=True)
 
 if __name__ == '__main__':

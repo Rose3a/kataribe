@@ -51,4 +51,18 @@ $process = & ([scriptblock]::Create($start.Extent.Text))
 if ($process.ExitCode -ne 17) { throw "Repair invocation returned $($process.ExitCode), expected 17" }
 $process.Dispose()
 Write-Host 'PASS repair invocation with spaces and exit-code propagation'
+# triton-windows is optional in the first setup: when uv fails, or the package cannot be imported, the setup must go on.
+. (Join-Path $sourceRoot 'tools\components-lib.ps1')
+$fakePython = Join-Path $testRoot 'fake-python.cmd'
+'@exit /b 1' | Set-Content -LiteralPath $fakePython -Encoding ASCII
+$script:uvCalls = @()
+function Run-Uv([string[]]$Arguments) { $script:uvCalls += ($Arguments -join ' '); if ($script:uvFails) { throw 'uv failed (1)' } }
+foreach ($fails in @($true, $false)) {
+    $script:uvFails = $fails
+    Install-TritonWindowsOptional $fakePython 3>$null
+}
+if ($script:uvCalls.Count -ne 2 -or $script:uvCalls[0] -notmatch 'triton-windows<3\.7$') { throw "Unexpected uv calls: $($script:uvCalls -join '; ')" }
+$setupText = Get-Content -LiteralPath (Join-Path $sourceRoot 'tools\setup.ps1') -Raw
+if ($setupText -notmatch "\`$withPytorch -and \`$Backend -eq 'cuda'\)[^}]*Install-TritonWindowsOptional \`$python") { throw 'setup.ps1 does not install triton-windows for CUDA' }
+Write-Host 'PASS a triton-windows failure does not stop the setup'
 Write-Host "Fixtures: $testRoot"

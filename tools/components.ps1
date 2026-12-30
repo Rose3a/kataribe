@@ -449,7 +449,7 @@ function Do-InstallTritonWindows {
     Emit-Progress 3 'Installing triton-windows'
     $script:progressFrom = 5; $script:progressTo = 85; $script:progressText = 'Installing triton-windows'
     $script:expectedBytes = Get-DefaultInstallBytes 'triton-windows' ''
-    try { Run-Uv @('pip', 'install', '--python', $python, 'triton-windows<3.7') } catch { Fail 'install-failed' $_.Exception.Message }
+    try { Run-Uv @('pip', 'install', '--python', $python, $script:TritonWindowsSpec) } catch { Fail 'install-failed' $_.Exception.Message }
     if ($DryRun) { Emit 'DONE 0'; return }
     Emit-Progress 90 'Checking triton'
     & $python -c "import triton; print(triton.__version__)" | Out-Null
