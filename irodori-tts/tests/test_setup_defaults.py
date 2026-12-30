@@ -113,5 +113,57 @@ class UnavailableEngineTests(unittest.TestCase):
         self.assertEqual((settings["backend"], settings["seed"]), ("cuda", 7))
 
 
+class OpenApiDefaultTests(unittest.TestCase):
+    """仕様（/openapi.json）に書いた既定値が、省略したときの実際の値と同じか。"""
+
+    def setUp(self):
+        document = voicevox_engine._openapi_document()
+        self.fields = document["components"]["schemas"]["AudioQuery"]["properties"]
+
+    def documented(self, name, generation):
+        schema = self.fields[name]
+        if "x-irodori-default-by-model" in schema:
+            self.assertNotIn("default", schema)  # 1 つの値に決まらないものに default を書かない
+            return schema["x-irodori-default-by-model"][generation]
+        return schema["default"]
+
+    def test_defaults_match_what_omitted_fields_do(self):
+        for generation in ("v4", "v5"):
+            is_v5 = generation == "v5"
+            sampling = voicevox_engine._sampling_settings("rf_velocity", 8, {}, is_v5=is_v5)
+            options, token_split = voicevox_engine._reading_options({}, is_v5=is_v5)
+            actual = {
+                "irodori_cfg_text": sampling["cfg_scale_text"],
+                "irodori_cfg_caption": sampling["cfg_scale_caption"],
+                "irodori_cfg_speaker": sampling["cfg_scale_speaker"],
+                "irodori_cfg_voice": sampling["cfg_scale_voice"],
+                "irodori_cfg_style": sampling["cfg_scale_style"],
+                "irodori_cfg_tag": sampling["cfg_scale_tag"],
+                "irodori_cfg_range": (1.0 - sampling["cfg_min_t"]) / 0.5,
+                "irodori_schedule": sampling["t_schedule_mode"],
+                "irodori_english_reading": options["english"],
+                "irodori_english_spacing": options["spacing"],
+                "irodori_kana_style": options["kana_style"],
+                "irodori_token_split": "on" if token_split else "off",
+            }
+            for name, value in actual.items():
+                with self.subTest(model=generation, field=name):
+                    self.assertEqual(self.documented(name, generation), value)
+
+    def test_editor_engine_fills_the_same_defaults(self):
+        for generation in ("v4", "v5"):
+            adapter = editor_engine.EditorAdapter()
+            adapter.settings = dict(adapter.DEFAULT_SETTINGS)
+            adapter.model_info = lambda *args, **kwargs: {}
+            adapter.id_to_name = {1: ""}
+            adapter.delegate = Mock(model_generation=generation, name_to_id={"話者なし": 1})
+            query = {}
+            adapter._prepare_line(query, 1)
+            for name in ("irodori_seed", "irodori_cfg_text", "irodori_cfg_caption", "irodori_cfg_speaker",
+                         "irodori_cfg_range", "irodori_schedule"):
+                with self.subTest(model=generation, field=name):
+                    self.assertEqual(query[name], self.documented(name, generation))
+
+
 if __name__ == "__main__":
     unittest.main()

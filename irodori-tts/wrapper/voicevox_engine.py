@@ -199,6 +199,21 @@ SPEED_SCALE_MAX = 4.0
 
 _STRENGTH = {"type": "number", "minimum": 0.0, "maximum": 1.0}
 
+# モデルの世代で既定が違う値。v5 は本家の既定（cfg_scale_speaker=5.0, cfg_min_t=0.5）で、英語をそのまま読める。
+DEFAULT_CFG_SPEAKER = 3.0
+DEFAULT_CFG_SPEAKER_V5 = 5.0
+DEFAULT_CFG_RANGE = 0.75
+DEFAULT_CFG_RANGE_V5 = 1.0
+DEFAULT_ENGLISH_READING = "katakana"
+DEFAULT_ENGLISH_READING_V5 = "off"
+
+
+def _by_model(v4, v5) -> dict:
+    """モデルで既定が変わる項目の仕様。1 つの値に決まらないので default は書かない（default を書くと、
+    仕様から作ったクライアントがその値をいつも送り、もう一方のモデルで既定と違う音声になる）。"""
+    return {"x-irodori-default-by-model": {"v4": v4, "v5": v5}}
+
+
 # 音声クエリで受け付ける Irodori 拡張フィールド。入力チェック（_validate_query）と
 # /openapi.json の両方がこの表を参照するので、仕様と実装がずれない。
 IRODORI_QUERY_FIELDS: dict[str, dict] = {
@@ -212,11 +227,12 @@ IRODORI_QUERY_FIELDS: dict[str, dict] = {
         # torch が受け取れない大きさ（Overflow の 400）は入口で 422 にする。
         "type": "integer", "nullable": True, "default": 4763674,
         "minimum": 0, "maximum": 2**63 - 1,
-        "description": "シード（0〜2^63-1）。null でランダム",
+        "description": "シード（0〜2^63-1）。null でランダム。省略時はエディタの共通設定 seed（初期値 4763674）",
     },
     "irodori_steps": {
         "type": "integer", "minimum": 1, "maximum": 80,
-        "description": "ステップ数。省略時はモデル既定（RF は8、MeanFlow は4）",
+        "description": "ステップ数。省略時はエディタの共通設定 default_steps（初期値 8。MeanFlow も同じ）。"
+                       "PDD モデルでは指定によらずモデルのステップ数（2 か 4）",
     },
     "irodori_schedule": {
         "type": "string", "enum": ["sway", "linear"], "default": "sway",
@@ -274,13 +290,17 @@ IRODORI_QUERY_FIELDS: dict[str, dict] = {
         "description": "[v5] タグ CFG をかける下限 t",
     },
     "irodori_cfg_speaker": {
-        "type": "number", "minimum": 0.0, "maximum": 20.0, "default": 3.0,
-        "description": "前のセリフの続きとして作る行（irodori_context_audio が使われたとき）は、既定の 3 なら 2 にする"
-                       "（3 以外を指定すればその値）。MeanFlow モデルでは無視される",
+        "type": "number", "minimum": 0.0, "maximum": 20.0,
+        **_by_model(DEFAULT_CFG_SPEAKER, DEFAULT_CFG_SPEAKER_V5),
+        "description": "省略時は選択中のモデルで変わる（v4 系は 3、v5 は 5）。v4 系では、前のセリフの続きとして作る行"
+                       "（irodori_context_audio が使われたとき）は、3 なら 2 にする（3 以外を指定すればその値）。"
+                       "MeanFlow・PDD モデルでは無視される",
     },
     "irodori_cfg_range": {
-        "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.75,
-        "description": "CFG をかけるステップの範囲。1 で従来どおり、下げるとノイズ側の数ステップだけになり、0 で CFG なし。MeanFlow モデルでは無視される",
+        "type": "number", "minimum": 0.0, "maximum": 1.0,
+        **_by_model(DEFAULT_CFG_RANGE, DEFAULT_CFG_RANGE_V5),
+        "description": "CFG をかけるステップの範囲。省略時は選択中のモデルで変わる（v4 系は 0.75、v5 は 1）。"
+                       "下げるとノイズ側の数ステップだけになり、0 で CFG なし。MeanFlow・PDD モデルでは無視される",
     },
     "irodori_additional_speakers": {
         "type": "array", "nullable": True, "maxItems": 3,
@@ -326,8 +346,9 @@ IRODORI_QUERY_FIELDS: dict[str, dict] = {
         "description": "エディタ経由では共通設定の値が優先される",
     },
     "irodori_english_reading": {
-        "type": "string", "enum": list(ENGLISH_READINGS), "default": "katakana",
-        "description": "英単語・英文の読み（セリフごと）。off は変換しない、katakana / hiragana はその表記に変換してから合成する",
+        "type": "string", "enum": list(ENGLISH_READINGS),
+        **_by_model(DEFAULT_ENGLISH_READING, DEFAULT_ENGLISH_READING_V5),
+        "description": "英単語・英文の読み（セリフごと）。省略時は選択中のモデルで変わる（v4 系は katakana、v5 は off）。off は変換しない、katakana / hiragana はその表記に変換してから合成する",
     },
     "irodori_english_spacing": {
         "type": "string", "enum": list(ENGLISH_SPACINGS), "default": "keep",
@@ -344,8 +365,8 @@ IRODORI_QUERY_FIELDS: dict[str, dict] = {
     "irodori_length_check": {
         "type": "string", "enum": list(LENGTH_CHECKS), "default": "on",
         "description": "長さの測り直し（セリフごと）。on なら、時間予測が長すぎたとき（末尾の余計な発話・ループの原因）に、"
-                       "1 回目の合成の注意から読み終えた位置を測って短く作り直す。PyTorch の CUDA / CPU で、"
-                       "v4.1 Small 系の RF モデルのときだけ効く（TensorRT・MeanFlow・Large では何もしない）。"
+                       "1 回目の合成の注意から読み終えた位置を測って短く作り直す。v4.1 Small 系の RF モデルのときだけ効く"
+                       "（PyTorch の CUDA / CPU と、TensorRT の adaLN 版の plan。v5・MeanFlow・Large では何もしない）。"
                        "音声長（irodori_seconds）を指定したときも何もしない",
     },
     "irodori_secondary_speaker_style_id": {
@@ -580,13 +601,8 @@ def _resolve_flow_parameterization(checkpoint: str | Path | None) -> tuple[str, 
     return "rf_velocity", "default"
 
 
-# スピーカーCFG の既定と、続きの行（前のセリフの latent を prefix にして作る blockwise の行）で使う値。
+# 続きの行（前のセリフの latent を prefix にして作る blockwise の行）で使うスピーカーCFG。
 # 続きの行は前のセリフの音声が話者の手がかりになるので、話者の条件を既定より弱くかける（v4 blockwise）。
-# v5 の本家既定は cfg_scale_speaker=5.0, cfg_min_t=0.5（cfg_range=1.0）。
-DEFAULT_CFG_SPEAKER = 3.0
-DEFAULT_CFG_SPEAKER_V5 = 5.0
-DEFAULT_CFG_RANGE = 0.75
-DEFAULT_CFG_RANGE_V5 = 1.0
 CONTINUATION_CFG_SPEAKER = 2.0
 
 
@@ -885,7 +901,7 @@ def _speaker_table(tts: IrodoriTTS, progress_callback=None) -> tuple[list[dict],
 
 def _reading_options(query: dict, *, is_v5: bool = False) -> tuple[dict, bool]:
     """英単語の読み変換とカナ表記の指定（セリフごとの設定）。v5 は英語をそのまま読めるため既定オフ。"""
-    default_english = "off" if is_v5 else "katakana"
+    default_english = DEFAULT_ENGLISH_READING_V5 if is_v5 else DEFAULT_ENGLISH_READING
     english = query.get("irodori_english_reading")
     if english is None:
         english = default_english

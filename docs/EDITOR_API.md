@@ -44,9 +44,11 @@ Editor 経由の `/synthesis` では、次のように設定が適用されま�
 
 | 設定 | 保存場所・入力 | 適用範囲 |
 |---|---|---|
-| `backend` | Editor の「エンジン」設定、`/irodori/settings` | 全リクエスト |
+| `backend` | Editor の「エンジン」設定、`/irodori/settings` | 全リクエスト。`cpu` / `cuda` / `triton` / `trt` / `radeon`。`triton` は CUDA 版と同じ PyTorch で動き、計算の一部を Triton のカーネルに置き換えて速くする（v5 では音声を作る本体とボコーダ、v4 系ではボコーダだけ。NVIDIA RTX 30 系以降と、Windows では triton-windows が必要）。使えるものは `GET /irodori/settings` の `availableBackends` で分かる。保存したエンジンが起動時に使えなければ、ほかの設定は残して `cuda`（無ければ `cpu`）で動く |
+| `codec_backend` | Editor の共通設定、`/irodori/settings` | 計算結果を音声の波形に直す部分（ボコーダ）の実行方式。`auto`（既定）/ `pytorch` / `trt`。`auto` は `backend` にそろえる: `trt` なら TensorRT、`triton` なら通常の 48kHz（`codec_decoder` が `full`）と 24kHz（`fast-24k`）は Triton・ほかは PyTorch、それ以外は PyTorch。`pytorch` は TensorRT を使わない指定で、`backend` が `triton` なら上と同じく Triton を使う。`trt` は `backend` が `trt` / `triton` / `cuda` で、TensorRT を導入してあるときだけ選べる。変えるとモデルを読み込み直す |
 | `model` | Editor の「モデル」設定、`/irodori/settings` | 全リクエスト |
-| `seed` | Editor の共通設定 | `irodori_seed` が省略された場合の既定値 |
+| `seed` | Editor の共通設定、`/irodori/settings` | `irodori_seed` が省略された場合の既定値。初期値は画面のセリフの既定と同じ 4763674。古い版でセットアップした環境では 1001 が保存されていることがあり、そのときは省略すると画面と違う音声になる（`GET /irodori/settings` の `settings.seed` で確かめられる） |
+| `default_steps` | Editor の共通設定、`/irodori/settings` | `irodori_steps` が省略された場合のステップ数。初期値 8 |
 | `sway_coeff` | Editor の共通設定 | 行クエリへ適用。入力側の同名値より優先 |
 | `token_split_threshold` | Editor の共通設定、`/irodori/settings` | 語彙分割の境目。`-10` / `-11` / `-12` / `-13`（既定）/ `none`。4文字以上で出現度がこれ以下のトークンを避けて分ける。v4 Small 系（modernbert-ja）のモデルにだけ当たる。変更はモデルの再読み込みなしで次の合成から有効。セリフごとの `irodori_token_split` が `off` なら常に当てない |
 | `token_split_bunsetsu` | Editor の共通設定、`/irodori/settings` | 試験中。`true` なら文節の頭（助詞・助動詞のあとに自立語が来る位置）でも分けてエンコードする（`に乗\|ったら` → `に\|乗った\|ら`）。MeCab（fugashi・unidic-lite）を使う。既定 `false`。当たる条件は `token_split_threshold` と同じ（v4 Small 系・セリフの `irodori_token_split` が `on`）で、境目が `none` でも効く。`GET /irodori/settings` の `tokenSplit.bunsetsu` / `bunsetsuAvailable` で状態が分かる |
@@ -98,27 +100,32 @@ Invoke-WebRequest "$Base/synthesis?speaker=$speaker" `
 JSON のキーは snake_case で指定します。`irodoriSteps` のような camelCase や綴りの間違いは
 **422 で拒否**され、`msg` に正しい名前の候補が入ります（黙って既定値で合成はしません）。
 型・範囲・既定値の一覧は `GET /openapi.json` の `components.schemas.AudioQuery` にもあります。
+選択中のモデルで既定が変わる項目には `default` が無く、`x-irodori-default-by-model` に
+`{"v4": ..., "v5": ...}` の形で入っています。モデルの世代は `GET /irodori/settings` の
+`modelInfo.generation` で分かります。既定のままでよい項目は、値を送らずに省略してください。
 
 | キー | 型 | 範囲・既定 | 説明 |
 |---|---|---|---|
 | `irodori_text` | string | | 元の文章。合成時に辞書を再適用する。省略時は `kana`。`\|`（全角の `｜` も可）を書くと、読まずにその位置でトークンを分ける（`docs/TOKEN_SPLIT.md`） |
-| `irodori_seed` | integer / null | 0〜2^63-1（9223372036854775807）、既定 4763674 | null でランダム。範囲外は 422 |
-| `irodori_steps` | integer | 1〜80、既定はモデル依存（RF 8 / MeanFlow 4） | |
+| `irodori_seed` | integer / null | 0〜2^63-1（9223372036854775807）、既定は共通設定の `seed`（初期値 4763674） | null でランダム。範囲外は 422 |
+| `irodori_steps` | integer | 1〜80、既定は共通設定の `default_steps`（初期値 8） | PDD 蒸留モデルでは指定によらずモデルのステップ数（2 か 4）。MeanFlow は 4 が目安だが、省略時は 4 にならず共通設定の値になる |
 | `irodori_schedule` | string | `sway`（既定） / `linear` | MeanFlow では無視 |
 | `irodori_seconds` | number / null | 0.1〜60、null で自動 | 音声長 |
 | `irodori_caption` | string / null | 2000文字まで | 場面・話し方・感情 |
 | `irodori_caption_strength` | number | 0〜1、既定 1 | |
 | `irodori_speaker_strength` | number | 0〜1、既定 1 | 基本話者の強さ |
-| `irodori_cfg_text` / `irodori_cfg_caption` / `irodori_cfg_speaker` | number | 0〜20、既定 3 / 3 / 5 | MeanFlow では無視 |
-| `irodori_cfg_range` | number | 0〜1、既定 1 | CFG をかけるステップの範囲。cfg_min_t = 1 − 0.5×値（1 で 0.5、0.5 で 0.75）、0 で CFG なし。MeanFlow では無視 |
+| `irodori_cfg_text` / `irodori_cfg_caption` | number | 0〜20、既定 3 / 3 | MeanFlow・PDD では無視 |
+| `irodori_cfg_speaker` | number | 0〜20、**既定はモデルで変わる: v4 系 3 / v5 5** | v4 系で前のセリフの続きとして作る行は、3 なら 2 にする。MeanFlow・PDD では無視 |
+| `irodori_cfg_voice` / `irodori_cfg_style` / `irodori_cfg_tag` | number | 0〜20、既定 3 / 5 / 5 | v5 だけ。声質の指示・話し方の指示・演技タグの CFG。MeanFlow・PDD では無視 |
+| `irodori_cfg_range` | number | 0〜1、**既定はモデルで変わる: v4 系 0.75 / v5 1** | CFG をかけるステップの範囲。cfg_min_t = 1 − 0.5×値（1 で 0.5、0.75 で 0.625、0.5 で 0.75）、0 で CFG なし。MeanFlow・PDD では無視 |
 | `irodori_additional_speakers` | array | 最大3件 | `[{"style_id": 123, "strength": 0.5}]`。音声参照と同時には使えない |
 | `irodori_reference_audio` | object / null | 最大10MB | `{"dataUrl": "data:audio/...;base64,...", "mime": "...", "name": "..."}` |
 | `irodori_reference_strength` | number | 0〜1、既定 1 | 参照音声の強さ |
-| `irodori_english_reading` | string | `off` / `katakana`（既定） / `hiragana` | 英単語・英文の読み。`off` は英字のまま、ほかはその表記に変換してから合成する |
+| `irodori_english_reading` | string | `off` / `katakana` / `hiragana`、**既定はモデルで変わる: v4 系 `katakana` / v5 `off`** | 英単語・英文の読み。v5 は英語をそのまま読めるので変換しない。`off` は英字のまま、ほかはその表記に変換してから合成する |
 | `irodori_english_spacing` | string | `keep`（既定） / `join` | 変換した英語の前後の空白。`join` なら詰めてつなげて読む（`アイ ラブ ユー.` → `アイラブユー.`）。`off` のときは使わない |
 | `irodori_kana_style` | string | `katakana`（既定） / `hiragana` | `hiragana` なら文中のカタカナをひらがなにして読ませる |
-| `irodori_token_split` | string | `on`（既定） / `off` | 語彙分割。4文字以上で出現度が境目以下のまとまりトークン（`浦和レッズ` など）を避けて、細かいトークンで読ませる（`docs/TOKEN_SPLIT.md`） |
-| `irodori_length_check` | string | `on`（既定） / `off` | 長さの測り直し。時間予測が長すぎたとき（末尾の余計な発話・ループの原因）に、1 回目の合成の注意から最後の語に届いた位置を測り、その語の予測の長さを足した見積もりより 1 回目が 1 割以上長ければ、同じシードで短く作り直す（文の中身の予測の 0.8 倍より短くはしない。作り直しが読み終えなければ少し長くしてもう一度、それでもだめなら 1 回目の長さ）。v4.1 Small 系の RF モデルを PyTorch の CUDA / CPU か、TensorRT の adaLN 版の plan（BF16・W8A8）で動かすときだけ効く（従来の plan・INT4・MeanFlow・Large・`irodori_seconds` 指定時・次のセリフの先読みのときは何もしない。前のセリフからの続きでも効く。ストリーミング再生では、作り直さなかったときも 1 回目の音声は流さず最後にまとめて送る） |
+| `irodori_token_split` | string | `on`（既定） / `off` | 語彙分割。v4 Small 系では、4文字以上で出現度が境目以下のまとまりトークン（`浦和レッズ` など）を避けて、細かいトークンで読ませる。v5 では、そのままでは言えないと確かめた語（分け方辞書）だけを分ける（`docs/TOKEN_SPLIT.md`） |
+| `irodori_length_check` | string | `on`（既定） / `off` | 長さの測り直し。v5 では何もしない。時間予測が長すぎたとき（末尾の余計な発話・ループの原因）に、1 回目の合成の注意から最後の語に届いた位置を測り、その語の予測の長さを足した見積もりより 1 回目が 1 割以上長ければ、同じシードで短く作り直す（文の中身の予測の 0.8 倍より短くはしない。作り直しが読み終えなければ少し長くしてもう一度、それでもだめなら 1 回目の長さ）。v4.1 Small 系の RF モデルを PyTorch の CUDA / CPU か、TensorRT の adaLN 版の plan（BF16・W8A8）で動かすときだけ効く（従来の plan・INT4・MeanFlow・Large・`irodori_seconds` 指定時・次のセリフの先読みのときは何もしない。前のセリフからの続きでも効く。ストリーミング再生では、作り直さなかったときも 1 回目の音声は流さず最後にまとめて送る） |
 | `speedScale` | number | 0.25〜4.0、既定 1 | 話速（VOICEVOX と同じ名前） |
 
 - `irodori_text` は元の文章として保持してください。`kana` だけを置き換えると、合成時
