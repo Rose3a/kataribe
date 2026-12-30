@@ -563,7 +563,7 @@
                 <div class="text-body2">
                   セリフのメニュー「速度検証・語彙確認...」で生成時間やトークン分割を確認できます。「設定
                   →
-                  話者学習」では許可を得た音声データから話者埋め込みを作れます。
+                  話者学習」で許可を得た音声データから話者埋め込みを作る手順は、次の章でゼロから詳しく解説しています。
                 </div>
               </QCard>
             </div>
@@ -583,6 +583,17 @@
                 @click="openOptionDialog"
               />
             </div>
+          </template>
+
+          <!-- Step 7: Speaker embedding training -->
+          <template v-else-if="currentStepId === 'speaker_training'">
+            <IrodoriSpeakerTrainTutorial
+              :speakerTrainAvailable
+              :isRustEngine
+              @openSpeakerTrain="openSpeakerTrainDialog"
+              @openOption="openOptionDialog"
+              @goToModelStep="goToStep('model')"
+            />
           </template>
 
           <!-- Shared live status / progress / error -->
@@ -684,6 +695,7 @@ import {
   refreshIrodoriSpeakers,
   saveIrodoriSettings,
 } from "@/helpers/irodoriEngine";
+import IrodoriSpeakerTrainTutorial from "@/components/Dialog/IrodoriSpeakerTrainTutorial.vue";
 
 const dialogOpened = defineModel<boolean>("dialogOpened", { default: false });
 
@@ -723,6 +735,9 @@ const isRustEngine = computed(
 );
 const modelSwitchAvailable = computed(
   () => irodoriBackendInfo.value.features.model_switch,
+);
+const speakerTrainAvailable = computed(
+  () => irodoriBackendInfo.value.features.speaker_train,
 );
 
 const targetEngineId = computed(() => {
@@ -982,6 +997,14 @@ function openDictionaryDialog() {
   void store.actions.SET_DIALOG_OPEN({
     isIrodoriTutorialDialogOpen: false,
     isDictionaryManageDialogOpen: true,
+  });
+}
+
+function openSpeakerTrainDialog() {
+  markCompleted();
+  void store.actions.SET_DIALOG_OPEN({
+    isIrodoriTutorialDialogOpen: false,
+    isSpeakerTrainDialogOpen: true,
   });
 }
 

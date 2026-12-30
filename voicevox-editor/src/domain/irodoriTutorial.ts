@@ -11,7 +11,8 @@ export type IrodoriTutorialStepId =
   | "model"
   | "vocoder_steps"
   | "expression"
-  | "reading_tips";
+  | "reading_tips"
+  | "speaker_training";
 
 export type IrodoriTutorialStep = {
   id: IrodoriTutorialStepId;
@@ -64,6 +65,14 @@ export const IRODORI_TUTORIAL_STEPS: readonly IrodoriTutorialStep[] = [
     shortTitle: "読み方・便利機能",
     icon: "tips_and_updates",
     summary: "手動分割（|）や辞書、続き生成、自動リテイクなどを紹介します。",
+  },
+  {
+    id: "speaker_training",
+    title: "話者埋め込みの学習（自分の話者を作る）",
+    shortTitle: "話者学習",
+    icon: "school",
+    summary:
+      "AI の知識ゼロからわかる、音声データでオリジナル話者を作る手順とグラフの見方です。",
   },
 ] as const;
 

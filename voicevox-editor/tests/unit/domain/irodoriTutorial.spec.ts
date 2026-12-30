@@ -15,7 +15,7 @@ import {
 describe("irodoriTutorial", () => {
   it("defines non-empty version and ordered unique steps", () => {
     expect(IRODORI_TUTORIAL_VERSION.length).toBeGreaterThan(0);
-    expect(IRODORI_TUTORIAL_STEPS.length).toBe(6);
+    expect(IRODORI_TUTORIAL_STEPS.length).toBe(7);
 
     const ids = IRODORI_TUTORIAL_STEPS.map((s) => s.id);
     expect(new Set(ids).size).toBe(ids.length);
@@ -23,6 +23,7 @@ describe("irodoriTutorial", () => {
     expect(ids).toContain("backend");
     expect(ids).toContain("model");
     expect(ids).toContain("vocoder_steps");
+    expect(ids).toContain("speaker_training");
   });
 
   it("updates start step via helper", () => {
@@ -31,6 +32,9 @@ describe("irodoriTutorial", () => {
 
     setIrodoriTutorialStartStep("reading_tips");
     expect(irodoriTutorialStartStep.value).toBe("reading_tips");
+
+    setIrodoriTutorialStartStep("speaker_training");
+    expect(irodoriTutorialStartStep.value).toBe("speaker_training");
 
     setIrodoriTutorialStartStep("welcome");
     expect(irodoriTutorialStartStep.value).toBe("welcome");

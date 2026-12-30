@@ -16,6 +16,21 @@
             >
             <QSpace />
             <QBtn
+              v-if="isIrodoriFork"
+              flat
+              dense
+              noCaps
+              icon="school"
+              label="初心者ガイド"
+              color="display"
+              class="q-mr-sm"
+              @click="openTutorial"
+            >
+              <QTooltip
+                >話者学習のチュートリアルを開きます（学習中は裏でそのまま続きます）</QTooltip
+              >
+            </QBtn>
+            <QBtn
               round
               flat
               icon="close"
@@ -65,15 +80,25 @@ import {
   IRODORI_FEATURE_UNAVAILABLE_REASON,
   irodoriBackendInfo,
 } from "@/domain/irodori";
+import { setIrodoriTutorialStartStep } from "@/domain/irodoriTutorial";
 import { fetchIrodoriStatusQuietly } from "@/helpers/irodoriEngine";
 import { useStore } from "@/store";
 import type { EngineId } from "@/type/preload";
 
 const dialogOpened = defineModel<boolean>("dialogOpened");
 const store = useStore();
+const isIrodoriFork = import.meta.env.VITE_APP_NAME === "voicevox-irodori";
 const speakerTrainAvailable = computed(
   () => irodoriBackendInfo.value.features.speaker_train,
 );
+
+function openTutorial() {
+  setIrodoriTutorialStartStep("speaker_training");
+  void store.actions.SET_DIALOG_OPEN({
+    isSpeakerTrainDialogOpen: false,
+    isIrodoriTutorialDialogOpen: true,
+  });
+}
 
 const engines = computed(() =>
   store.state.engineIds.map((engineId) => {
