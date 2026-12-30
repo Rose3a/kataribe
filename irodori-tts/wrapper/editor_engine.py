@@ -674,13 +674,16 @@ class EditorAdapter:
         self._runtime_log(message)
 
     def _apply_asr_settings(self, settings):
-        """口パク用 ASR のスレッド数と、使わないときに手放すまでの分を反映する（モデルの読み直しは次に使うとき）。"""
+        """口パク用 ASR のスレッド数・手放すまでの分・win-triton 使用可否を反映する（モデルの読み直しは次に使うとき）。"""
         reader = getattr(self, "timeline_reader", None)
         if not hasattr(reader, "configure"):
             return
         reader.log = self._runtime_log
+        use_triton = (settings.get("backend", "cpu") in ("triton", "trt")
+                      and not bool(settings.get("low_vram", False)))
         reader.configure(threads=int(settings.get("asr_threads", 0)),
-                         idle_minutes=int(settings.get("asr_idle_minutes", ASR_DEFAULT_IDLE_MINUTES)))
+                         idle_minutes=int(settings.get("asr_idle_minutes", ASR_DEFAULT_IDLE_MINUTES)),
+                         use_triton=use_triton)
 
     def _apply_keep_vram(self, settings):
         """速度優先（合成のあと VRAM を返さない）を、読み込み済みのエンジンにそのまま反映する。"""
@@ -1025,12 +1028,13 @@ class EditorAdapter:
         result["available"] = True
         result["speaker"] = speaker_name
         result["source"] = "cached" if not payload else "request"
+        asr_backend = self.timeline_reader.status().get("backend") or "cpu"
         print(f"[irodori] asr timeline: {len(result['anchors'])} chars "
-              f"audio={result['audioSeconds']}s asr={result['asrSeconds']}s "
+              f"backend={asr_backend} audio={result['audioSeconds']}s asr={result['asrSeconds']}s "
               f"text={text[:24]!r}", flush=True)
         with self.progress_lock:
             self.logs.append(
-                f"asr timeline: chars={len(result['anchors'])} "
+                f"asr timeline: backend={asr_backend} chars={len(result['anchors'])} "
                 f"audio={result['audioSeconds']}s asr={result['asrSeconds']}s")
         return result
 

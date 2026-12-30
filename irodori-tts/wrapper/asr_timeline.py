@@ -64,6 +64,7 @@ CHUNK_SECONDS = 30.0
 _download_lock = threading.Lock()
 _download_thread: threading.Thread | None = None
 _download_error: str | None = None
+_UNSET = object()
 
 
 def model_ready(folder: Path | None = None, files: dict | None = None) -> bool:
@@ -397,13 +398,14 @@ def spread_over_voice(segments: list[tuple[float, float]], begin: float, end: fl
 
 
 class AsrTimeline:
-    """Haas-ja-v1.5（ONNX int8）を遅延ロードして使い回す。PyTorch は使わない。
+    """Haas-ja-v1.5（ONNX int8）を遅延ロードして使い回す。
 
-    encoder は onnxruntime（CPU）、TDT の探索は同梱の haas_onnx（numpy）で動かす。"""
+    win-triton が使える環境では triton_asr（CUDA + Triton）で GPU 実行し、
+    使えない・VRAM 不足・エラー時は onnxruntime（CPU）+ haas_onnx（numpy）へ自動で戻す。"""
 
     def __init__(self, folder: Path = MODEL_DIR, threads: int = 0, files: dict | None = None,
                  time_shift: float = TIME_SHIFT_SECONDS, head_pad: float = HEAD_PAD_SECONDS,
-                 tail_pad: float = TAIL_PAD_SECONDS):
+                 tail_pad: float = TAIL_PAD_SECONDS, use_triton: bool | None = None):
         self.folder = Path(folder)
         self.files = files or ASR_FILES
         self.directory = self.folder / MODEL_NAME
@@ -416,6 +418,8 @@ class AsrTimeline:
         self.time_shift = float(time_shift)
         self.head_pad = max(0.0, float(head_pad))
         self.tail_pad = max(0.0, float(tail_pad))
+        self._use_triton: bool | None = use_triton
+        self._backend: str | None = None
         self._model = None
         self._lock = threading.Lock()
         self._error: str | None = None
@@ -425,26 +429,61 @@ class AsrTimeline:
     def available(self) -> bool:
         return model_ready(self.folder, self.files)
 
+    @property
+    def using_triton(self) -> bool:
+        return self._backend == "triton"
+
     @staticmethod
     def auto_threads() -> int:
         """スレッド数の自動の値: 論理 CPU の 1/4（最低 2）。"""
         return max(2, (os.cpu_count() or 4) // 4)
 
-    def configure(self, threads: int | None = None, idle_minutes: float | None = None) -> None:
-        """設定 asr_threads（0 は自動）と asr_idle_minutes（0 は手放さない）を反映する。
+    def _release_locked(self) -> bool:
+        model = self._model
+        if model is None:
+            self._backend = None
+            return False
+        self._model = None
+        self._backend = None
+        triton_model = model.get("triton") if isinstance(model, dict) else None
+        if triton_model is not None:
+            try:
+                triton_model.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return True
 
-        onnxruntime のスレッド数は読み込むときに決まるので、変わったら読み込み済みのモデルを手放し、
-        次に使うときに新しいスレッド数で読み直す。"""
+    def release(self) -> bool:
+        """読み込み済みのモデルを手放す（GPU 経路なら VRAM も返す）。"""
+        with self._lock:
+            released = self._release_locked()
+        if released:
+            import gc
+
+            gc.collect()
+        return released
+
+    def configure(self, threads: int | None = None, idle_minutes: float | None = None,
+                  use_triton: bool | None = _UNSET) -> None:
+        """設定 asr_threads（0 は自動）・asr_idle_minutes（0 は手放さない）・use_triton を反映する。
+
+        onnxruntime のスレッド数や実行先は読み込むときに決まるので、変わったら読み込み済みのモデルを
+        手放し、次に使うときに新しい設定で読み直す。"""
         with self._lock:
             if threads is not None:
                 wanted = int(threads) or self.auto_threads()
                 if wanted != self.threads:
                     self.threads = wanted
                     if self._model is not None:
-                        self._model = None
+                        self._release_locked()
                         self._note(f"asr timeline: released the ASR model (threads -> {wanted})")
             if idle_minutes is not None:
                 self.idle_seconds = max(0.0, float(idle_minutes)) * 60.0
+            if use_triton is not _UNSET and use_triton != self._use_triton:
+                self._use_triton = use_triton
+                if self._model is not None:
+                    self._release_locked()
+                    self._note(f"asr timeline: released the ASR model (use_triton -> {use_triton})")
 
     def release_if_idle(self, now: float | None = None) -> bool:
         """使わない時間が idle_seconds を超えていたらモデルを手放す（測っている途中は手放さない）。"""
@@ -453,7 +492,7 @@ class AsrTimeline:
                 return False
             if (time.monotonic() if now is None else now) - self.last_used < self.idle_seconds:
                 return False
-            self._model = None
+            self._release_locked()
         self._note(f"asr timeline: released the ASR model after {self.idle_seconds / 60:g} idle minutes")
         import gc
 
@@ -476,6 +515,7 @@ class AsrTimeline:
         return {
             "available": self.available,
             "loaded": self._model is not None,
+            "backend": self._backend,
             "threads": self.threads,
             "idleMinutes": self.idle_seconds / 60.0,
             "model": MODEL_NAME,
@@ -486,6 +526,68 @@ class AsrTimeline:
             "lastSeconds": self.last_seconds,
         }
 
+    def _ensure_cpu_locked(self):
+        import onnxruntime as ort
+
+        if str(VENDOR_DIR) not in sys.path:
+            sys.path.append(str(VENDOR_DIR))
+        from haas_onnx.decoder import NativeDecoderSession, NativeDecoderWeights
+        from haas_onnx.runtime import (QUIET_WINDOW_SECONDS, SEARCH_SECONDS, MelConfig, MelFrontend,
+                                       Tokenizer, split_at_quiet_points)
+
+        config = json.loads((self.directory / "config.json").read_text(encoding="utf-8"))
+        options = ort.SessionOptions()
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        options.intra_op_num_threads = max(1, int(self.threads))
+        options.inter_op_num_threads = 1
+        self._model = {
+            "config": config,
+            "frontend": functools.partial(log_mel, MelFrontend(self.directory, MelConfig(**config["mel"]))),
+            "tokenizer": Tokenizer(self.directory, config["punctuation"]),
+            "weights": NativeDecoderWeights(self.directory / "decoder.bin"),
+            "encoder": ort.InferenceSession(str(self.directory / "encoder.onnx"), options,
+                                            providers=["CPUExecutionProvider"]),
+            "session": NativeDecoderSession,
+            "split": split_at_quiet_points,
+            "search": SEARCH_SECONDS,
+            "quiet": QUIET_WINDOW_SECONDS,
+        }
+        self._backend = "cpu"
+        return self._model
+
+    def _try_ensure_triton_locked(self):
+        try:
+            import triton_asr
+        except Exception:  # noqa: BLE001
+            return None
+        if not triton_asr.supported():
+            return None
+        if not triton_asr.enough_vram():
+            self._note("asr timeline: not enough free VRAM for win-triton, falling back to CPU")
+            return None
+        try:
+            config = json.loads((self.directory / "config.json").read_text(encoding="utf-8"))
+            triton_model = triton_asr.TritonHaasModel(self.directory, config=config)
+            self._model = {
+                "config": config,
+                "triton": triton_model,
+                "tokenizer": triton_model.tokenizer,
+                "split": triton_model.split,
+                "search": triton_model.search,
+                "quiet": triton_model.quiet,
+            }
+            self._backend = "triton"
+            return self._model
+        except Exception as exc:  # noqa: BLE001
+            self._note(f"asr timeline: win-triton load failed, falling back to CPU ({type(exc).__name__}: {exc})")
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+
     def _ensure(self):
         if self._model is not None:
             return self._model
@@ -494,36 +596,17 @@ class AsrTimeline:
                 return self._model
             if not self.available:
                 raise RuntimeError(f"ASR model not found: {self.directory}")
-            import onnxruntime as ort
-
-            if str(VENDOR_DIR) not in sys.path:
-                sys.path.append(str(VENDOR_DIR))
-            from haas_onnx.decoder import NativeDecoderSession, NativeDecoderWeights
-            from haas_onnx.runtime import (QUIET_WINDOW_SECONDS, SEARCH_SECONDS, MelConfig, MelFrontend,
-                                           Tokenizer, split_at_quiet_points)
-
-            config = json.loads((self.directory / "config.json").read_text(encoding="utf-8"))
-            options = ort.SessionOptions()
-            options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            options.intra_op_num_threads = max(1, int(self.threads))
-            options.inter_op_num_threads = 1
-            self._model = {
-                "config": config,
-                "frontend": functools.partial(log_mel, MelFrontend(self.directory, MelConfig(**config["mel"]))),
-                "tokenizer": Tokenizer(self.directory, config["punctuation"]),
-                "weights": NativeDecoderWeights(self.directory / "decoder.bin"),
-                "encoder": ort.InferenceSession(str(self.directory / "encoder.onnx"), options,
-                                                providers=["CPUExecutionProvider"]),
-                "session": NativeDecoderSession,
-                "split": split_at_quiet_points,
-                "search": SEARCH_SECONDS,
-                "quiet": QUIET_WINDOW_SECONDS,
-            }
+            if self._use_triton is not False:
+                loaded = self._try_ensure_triton_locked()
+            else:
+                loaded = None
+            if loaded is None:
+                loaded = self._ensure_cpu_locked()
             self.last_used = time.monotonic()
             if self._watcher is None:
                 self._watcher = threading.Thread(target=self._watch_idle, name="asr-idle-release", daemon=True)
                 self._watcher.start()
-            return self._model
+            return loaded
 
     def _encode(self, model: dict, mel: np.ndarray) -> np.ndarray:
         """メル [n_mels, T] → joint へ入れる encoder 出力 [T', joint_hidden]（話者の条件付けなし）。"""
@@ -536,8 +619,55 @@ class AsrTimeline:
         projected, length = model["encoder"].run(None, feeds)
         return np.ascontiguousarray(projected[0, : int(length[0])], dtype=np.float32)
 
+    def _transcribe_triton(self, model: dict, triton_model, samples: np.ndarray) -> dict:
+        config = model["config"]
+        x = np.ascontiguousarray(samples, dtype=np.float32).ravel()
+        hop = int(config["mel"]["hop"])
+        head = np.zeros(int(self.head_pad * SAMPLE_RATE), dtype=np.float32)
+        tail = np.zeros(int(self.tail_pad * SAMPLE_RATE), dtype=np.float32)
+        limit = int((CHUNK_SECONDS - self.head_pad - self.tail_pad) * SAMPLE_RATE)
+        ranges = [(0, x.size)] if x.size <= limit else model["split"](
+            x, limit, int(model["search"] * SAMPLE_RATE), int(model["quiet"] * SAMPLE_RATE))
+        frame = hop * int(config["subsampling"]) / SAMPLE_RATE
+        text, tokens, stamps = "", [], []
+        for start, stop in ranges:
+            if stop - start < 2 * hop:
+                continue
+            chunk = np.concatenate([head, x[start:stop], tail])
+            records = triton_model.transcribe_chunk(
+                chunk, start / SAMPLE_RATE - self.head_pad, frame)
+            piece_text, piece_tokens, piece_stamps = pieces_with_times(model["tokenizer"].text, records)
+            text += piece_text
+            tokens += piece_tokens
+            end = stop / SAMPLE_RATE  # 足した無音の中には置かない
+            stamps += [min(end, max(start / SAMPLE_RATE, s - self.time_shift)) for s in piece_stamps]
+        return {"text": text, "tokens": tokens, "timestamps": stamps}
+
     def transcribe(self, samples: np.ndarray) -> dict:
         model = self._ensure()
+        triton_model = model.get("triton")
+        if triton_model is not None:
+            try:
+                return self._transcribe_triton(model, triton_model, samples)
+            except Exception as exc:  # noqa: BLE001
+                is_oom = False
+                try:
+                    import torch
+                    is_oom = isinstance(exc, torch.cuda.OutOfMemoryError)
+                except Exception:  # noqa: BLE001
+                    pass
+                if not is_oom:
+                    raise
+                self._note("asr timeline: GPU out of memory, falling back to CPU")
+                with self._lock:
+                    self._release_locked()
+                    try:
+                        import torch
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    model = self._ensure_cpu_locked()
         config = model["config"]
         x = np.ascontiguousarray(samples, dtype=np.float32).ravel()
         hop = int(config["mel"]["hop"])

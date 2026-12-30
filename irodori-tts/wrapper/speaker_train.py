@@ -282,22 +282,30 @@ def scan(folder: Path) -> list[dict]:
 
 # ---------------------------------------------------------------- 書き起こし（Haas-ja）
 
-def asr_model(pct: float):
-    """文字ごとの表示・口パクと同じ Haas-ja-v1.5（ONNX int8、CPU）。無ければ取得する（約 682MB、初回だけ）。"""
+def asr_model(pct: float, device: str = "auto"):
+    """Haas-ja-v1.5（CUDA + win-triton、使えなければ ONNX int8 CPU）。無ければ取得する（約 682MB、初回だけ）。"""
     import asr_timeline
 
-    try:
-        import onnxruntime  # noqa: F401
-    except ImportError as exc:
-        raise TrainError(asr_timeline.asr_package_error()) from exc
+    want_triton = False
+    if device == "cuda":
+        try:
+            import triton_asr
+            want_triton = triton_asr.supported()
+        except Exception:  # noqa: BLE001
+            want_triton = False
+    if not want_triton:
+        try:
+            import onnxruntime  # noqa: F401
+        except ImportError as exc:
+            raise TrainError(asr_timeline.asr_package_error()) from exc
     if not asr_timeline.model_ready():
         progress("transcribe", pct, "書き起こしのモデル（Haas-ja-v1.5、約 682MB）を取得しています")
         try:
             asr_timeline._fetch(asr_timeline.MODEL_DIR, asr_timeline.ASR_FILES)
         except Exception as exc:  # noqa: BLE001 - 通信・容量など。理由を添えて見せる
             raise TrainError(f"書き起こしのモデル（Haas-ja-v1.5）を取得できませんでした: {exc}") from exc
-    # 1 本を速くするより、1 スレッドずつで何本も並べて読む方が全体では速い
-    return asr_timeline.AsrTimeline(threads=1)
+    # 1 本を速くするより、CPU では 1 スレッドずつで何本も並べて読む方が全体では速い
+    return asr_timeline.AsrTimeline(threads=1, use_triton=True if want_triton else False)
 
 
 def read_asr_audio(path: str):
@@ -309,33 +317,59 @@ def read_asr_audio(path: str):
     return asr_timeline.resample(wav.mean(axis=1), sr, asr_timeline.SAMPLE_RATE)
 
 
-def transcribe(items: list[dict], pct: tuple[float, float]) -> None:
+def transcribe(items: list[dict], pct: tuple[float, float], device: str = "auto") -> None:
     """各音声の書き起こしを it["hyp"] に入れる。読めない音声は空にして続ける。"""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    asr = asr_model(pct[0])
+    asr = asr_model(pct[0], device=device)
     progress("transcribe", pct[0], "書き起こしのモデルを読み込んでいます")
     asr._ensure()
 
-    def one(item: dict) -> str:
+    def load_audio(item: dict):
         try:
-            audio = read_asr_audio(item["wav"])
+            return read_asr_audio(item["wav"])
         except Exception:  # noqa: BLE001
-            return ""
-        return asr.transcribe(audio)["text"]
+            return None
 
-    workers = min(ASR_MAX_WORKERS, max(1, (os.cpu_count() or 4) // 2))
-    with ThreadPoolExecutor(workers) as pool:
-        jobs = {pool.submit(one, it): it for it in items}
-        try:
-            for done, job in enumerate(as_completed(jobs), 1):
-                jobs[job]["hyp"] = job.result()
-                if done % 10 == 0 or done == len(items):
-                    progress("transcribe", pct[0] + (pct[1] - pct[0]) * done / len(items),
-                             f"書き起こし {done}/{len(items)}")
-        except Exception as exc:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise TrainError(f"書き起こし（Haas-ja-v1.5）に失敗しました: {type(exc).__name__}: {exc}") from exc
+    try:
+        if getattr(asr, "using_triton", False):
+            progress("transcribe", pct[0], "書き起こし（win-triton / GPU）")
+            total = len(items)
+            # 音声の読み込み・リサンプリングだけ先行して並べ、GPU 推論は 1 本ずつ順に流す
+            with ThreadPoolExecutor(max_workers=2) as loader:
+                futures = [loader.submit(load_audio, it) for it in items]
+                for done, (item, fut) in enumerate(zip(items, futures), 1):
+                    audio = fut.result()
+                    item["hyp"] = "" if audio is None else asr.transcribe(audio)["text"]
+                    if done % 10 == 0 or done == total:
+                        progress("transcribe", pct[0] + (pct[1] - pct[0]) * done / total,
+                                 f"書き起こし {done}/{total}")
+            return
+
+        def one(item: dict) -> str:
+            audio = load_audio(item)
+            return "" if audio is None else asr.transcribe(audio)["text"]
+
+        workers = min(ASR_MAX_WORKERS, max(1, (os.cpu_count() or 4) // 2))
+        with ThreadPoolExecutor(workers) as pool:
+            jobs = {pool.submit(one, it): it for it in items}
+            try:
+                for done, job in enumerate(as_completed(jobs), 1):
+                    jobs[job]["hyp"] = job.result()
+                    if done % 10 == 0 or done == len(items):
+                        progress("transcribe", pct[0] + (pct[1] - pct[0]) * done / len(items),
+                                 f"書き起こし {done}/{len(items)}")
+            except Exception as exc:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise TrainError(f"書き起こし（Haas-ja-v1.5）に失敗しました: {type(exc).__name__}: {exc}") from exc
+    except TrainError:
+        raise
+    except Exception as exc:
+        raise TrainError(f"書き起こし（Haas-ja-v1.5）に失敗しました: {type(exc).__name__}: {exc}") from exc
+    finally:
+        release = getattr(asr, "release", None)
+        if release is not None:
+            release()
 
 
 # ---------------------------------------------------------------- 無音の詰めと符号化
@@ -1118,7 +1152,7 @@ def run(args) -> dict:
     stats["transcribed"] = 0
     if targets:
         try:
-            transcribe(targets, (2, 25))
+            transcribe(targets, (2, 25), device=args.device)
             stats["transcribed"] = len(targets)
         except TrainError as exc:
             if need:
