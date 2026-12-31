@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -60,6 +61,28 @@ class FastWavTests(unittest.TestCase):
         self.assertEqual(buf.getvalue(), _soundfile_wav(x[0].numpy(), 48000))
         empty = torch.zeros(1, 0)
         self.assertEqual(pcm16_wav_bytes(empty, 48000), _soundfile_wav(empty[0].numpy(), 48000))
+
+    def test_write_wav_scales_only_when_the_peak_passes_full_scale(self):
+        tone = torch.sin(torch.arange(4800) * 0.05)[None]
+        for peak in (0.3, 1.0):
+            buf = io.BytesIO()
+            write_wav(buf, tone / tone.abs().max() * peak, 48000)
+            self.assertEqual(buf.getvalue(), pcm16_wav_bytes(tone / tone.abs().max() * peak, 48000))
+        loud = tone / tone.abs().max() * 1.25
+        before = loud.clone()
+        with tempfile.TemporaryDirectory() as folder:
+            for target in (io.BytesIO(), str(Path(folder) / "loud.wav")):
+                write_wav(target, loud, 48000)
+                if isinstance(target, io.BytesIO):
+                    target.seek(0)
+                samples, _ = sf.read(target, dtype="float32")
+                # 全体に同じ倍率がかかり、頭打ちにならない
+                np.testing.assert_allclose(samples, (loud / 1.25)[0].numpy(), atol=2 / 32768)
+        self.assertTrue(torch.equal(loud, before))
+        stereo = torch.stack([tone[0] * 0.5, tone[0] * 2.0])
+        buf = io.BytesIO()
+        write_wav(buf, stereo, 48000)
+        self.assertEqual(buf.getvalue(), pcm16_wav_bytes(stereo / stereo.abs().max(), 48000))
 
     def test_plain_reader_matches_soundfile_and_digest(self):
         x = torch.randn(1, 48000 * 3 + 7) * 0.3

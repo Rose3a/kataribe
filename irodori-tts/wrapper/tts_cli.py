@@ -198,6 +198,7 @@ def write_wav(target, audio: torch.Tensor, sample_rate: int) -> None:
     (its torchaudio attempt fails here and falls back to soundfile), without
     touching the disk.
     """
+    audio = scale_to_full_scale(audio)
     if isinstance(target, (str, os.PathLike)):
         _import_runtime()[4](str(target), audio, sample_rate)
         return
@@ -211,6 +212,16 @@ def write_wav(target, audio: torch.Tensor, sample_rate: int) -> None:
     import soundfile as sf
     audio_np = audio_cpu.squeeze(0).numpy() if audio_cpu.shape[0] == 1 else audio_cpu.T.numpy()
     sf.write(target, audio_np, sample_rate, format="WAV")
+
+
+def scale_to_full_scale(audio: torch.Tensor) -> torch.Tensor:
+    """ピークが ±1 を超えたときだけ、全体をピークで割る（16bit にするときの音割れを防ぐ。本家 #92 と同じ）。
+
+    今のデコーダの出力はどれも ±1 に収まる（48kHz は tanh、24kHz は fast_decoder.soft_limit）ので、普段は
+    何もしない。そのため、窓ごとに送るストリーミング（stream_decode.to_pcm16）には同じ処理を入れていない。
+    """
+    peak = audio.abs().amax().item() if audio.numel() else 0.0
+    return audio.detach().to(torch.float32) / peak if 1.0 < peak < float("inf") else audio
 
 
 def float_to_pcm16(audio: torch.Tensor) -> torch.Tensor:
