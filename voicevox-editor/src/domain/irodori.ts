@@ -430,6 +430,8 @@ export type IrodoriSpeakerTrainBaseModel = {
   label: string;
   source: "local" | "huggingface";
   generation?: "v4" | "v5";
+  /** まだ手元に無く、学習を始めるときに取得する。 */
+  download?: boolean;
 };
 
 /** 学習の設定（数・選択）。エンジンの既定値と同じ形。 */
@@ -475,6 +477,8 @@ export type IrodoriSpeakerTrainRun = {
 /** GET /irodori/speaker-train/options の応答。 */
 export type IrodoriSpeakerTrainOptions = {
   baseModels: IrodoriSpeakerTrainBaseModel[];
+  /** 最初に選んでおくモデルの path（v5 Small）。古いエンジンは返さない。 */
+  defaultBaseModel?: string;
   cudaAvailable: boolean;
   defaults: IrodoriSpeakerTrainSettings & {
     speed: "learn" | "keep";

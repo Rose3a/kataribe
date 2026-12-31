@@ -44,6 +44,7 @@ MAX_TEXT_LEN = 256
 MIN_SECONDS = 1.0
 MAX_FRAMES = 750  # 30 秒（ベースの学習と同じ上限）
 TRIM_PAD_SECONDS = 0.05
+DEFAULT_BASE_REPO = "Aratako/Irodori-TTS-v5-Small"  # ベースモデルの既定
 DEFAULT_STEPS = 80
 DEFAULT_LR = 0.001
 DEFAULT_LR_SCHEDULE = "cosine"
@@ -159,18 +160,22 @@ def is_v5_checkpoint_config(config: dict | None) -> bool:
     return isinstance(config, dict) and "prefix_dim" in config
 
 
+def default_base_model() -> str:
+    """ベースモデルを指定しないときに使うもの（v5 Small）。手元にあればそのファイル、無ければ取得する repo id。"""
+    return next((m["path"] for m in list_base_models() if m["label"] == DEFAULT_BASE_REPO), DEFAULT_BASE_REPO)
+
+
 def checkpoint_generation_for_spec(spec: str | None) -> str:
     """ベースモデル指定（ローカルパスまたは HF repo id）から世代 ('v5'/'v4') を推定する。"""
     if not spec:
-        path = BOX_ROOT / "models" / "model.safetensors"
-    else:
-        path = Path(spec).expanduser()
+        return "v5"  # default_base_model
+    path = Path(spec).expanduser()
     if path.is_file():
         try:
             return "v5" if is_v5_checkpoint_config(checkpoint_config(path)) else "v4"
         except (OSError, ValueError):
             pass
-    if spec and "v5" in str(spec).lower():
+    if "v5" in str(spec).lower():
         return "v5"
     return "v4"
 
@@ -441,8 +446,7 @@ def encode(items: list[dict], device: str, work: Path, pct: tuple[float, float],
 
 def resolve_checkpoint(spec: str | None) -> Path:
     """ローカルの .safetensors か、Hugging Face の repo id（owner/repo[/subfolder]）。"""
-    if not spec:
-        spec = str(BOX_ROOT / "models" / "model.safetensors")
+    spec = spec or default_base_model()
     path = Path(spec).expanduser()
     if path.is_file():
         return path.resolve()
@@ -458,7 +462,9 @@ def resolve_checkpoint(spec: str | None) -> Path:
             from irodori_tts import inference_runtime as ir
             return Path(ir.download_hf_checkpoint(spec))
     except Exception as exc:  # noqa: BLE001
-        raise TrainError(f"ベースモデルが見つかりません: {spec}（{exc}）") from exc
+        hint = ("。ネットワークを確かめるか、手元にある別のモデルをベースモデルに選んでください"
+                if spec == DEFAULT_BASE_REPO else "")
+        raise TrainError(f"ベースモデルが見つかりません: {spec}{hint}（{exc}）") from exc
 
 
 def checkpoint_config(path: Path) -> dict:
@@ -1124,7 +1130,10 @@ def run(args) -> dict:
     check_settings(args)
 
     data_dir = Path(args.data).expanduser().resolve()
-    ckpt = resolve_checkpoint(args.base)
+    spec = args.base or default_base_model()
+    if spec == DEFAULT_BASE_REPO:
+        progress("scan", 0, "ベースモデル（v5 Small、約 4.7GB）を取得しています")
+    ckpt = resolve_checkpoint(spec)
     ckpt_cfg = checkpoint_config(ckpt)
     why = compatible(ckpt_cfg)
     if why:
@@ -1245,7 +1254,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="音声から話者（話者埋め込み）を学習する")
     ap.add_argument("--name", required=True, help="話者の名前（speakers/学習した話者/<名前>/ に保存）")
     ap.add_argument("--data", required=True, help="音声のフォルダ（同じ名前の .txt があればセリフとして使う。無ければ Haas-ja で書き起こす）")
-    ap.add_argument("--base", default=None, help="ベースモデル（.safetensors か HF の repo id）。既定 models/model.safetensors")
+    ap.add_argument("--base", default=None, help=f"ベースモデル（.safetensors か HF の repo id）。既定 {DEFAULT_BASE_REPO}（無ければ取得）")
     ap.add_argument("--tokens", type=int, default=DEFAULT_TOKENS,
                     help=f"話者埋め込みのトークン数（1〜64、既定 {DEFAULT_TOKENS}）")
     ap.add_argument("--init-mode", choices=INIT_MODES, default=DEFAULT_INIT_MODE,
@@ -1273,6 +1282,8 @@ def main(argv=None) -> int:
     ap.add_argument("--work-dir", default=None)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
+    # コマンドから直接動かしたときも、エディタと同じ所にモデルを置く
+    os.environ.setdefault("HF_HOME", str(BOX_ROOT / ".cache" / "huggingface"))
     try:
         result = run(args)
     except TrainError as exc:

@@ -97,8 +97,15 @@ class SpeakerTrainJob:
             cuda = bool(torch.cuda.is_available())
         except Exception:  # noqa: BLE001
             cuda = False
+        models = st.list_base_models()
+        default = next((m for m in models if m["label"] == st.DEFAULT_BASE_REPO), None)
+        if default is None:  # まだ手元に無くても選べるようにする（学習を始めたときに取得する）
+            default = {"path": st.DEFAULT_BASE_REPO, "label": st.DEFAULT_BASE_REPO, "source": "huggingface",
+                       "generation": "v5", "download": True}
+            models = [default, *models]
         return {
-            "baseModels": st.list_base_models(),
+            "baseModels": models,
+            "defaultBaseModel": default["path"],
             "cudaAvailable": cuda,
             "defaults": {"tokens": st.DEFAULT_TOKENS, "initMode": st.DEFAULT_INIT_MODE,
                          "steps": st.DEFAULT_STEPS, "speed": "learn", "device": "cuda" if cuda else "cpu",

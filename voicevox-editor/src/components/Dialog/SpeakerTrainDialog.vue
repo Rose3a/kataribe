@@ -58,7 +58,6 @@
                 <IrodoriSpeakerTraining
                   :endpoint="engine.endpoint"
                   :engineId="engine.engineId"
-                  :currentModel="currentModels[engine.engineId]"
                   :disable="locked"
                 />
               </div>
@@ -71,7 +70,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed } from "vue";
 import BaseScrollArea from "@/components/Base/BaseScrollArea.vue";
 import SwitchToPythonButton from "@/components/Dialog/EngineFlow/SwitchToPythonButton.vue";
 import IrodoriSpeakerTraining from "@/components/Talk/IrodoriSpeakerTraining.vue";
@@ -81,9 +80,7 @@ import {
   irodoriBackendInfo,
 } from "@/domain/irodori";
 import { setIrodoriTutorialStartStep } from "@/domain/irodoriTutorial";
-import { fetchIrodoriStatusQuietly } from "@/helpers/irodoriEngine";
 import { useStore } from "@/store";
-import type { EngineId } from "@/type/preload";
 
 const dialogOpened = defineModel<boolean>("dialogOpened");
 const store = useStore();
@@ -115,16 +112,6 @@ const engines = computed(() =>
 );
 // このダイアログ自身が UI を 1 つロックしているので、それより多いときだけ止める
 const locked = computed(() => store.state.uiLockCount > 1);
-
-// ベースモデルの初期値に使う、エディタで選んでいるモデル
-const currentModels = ref<Partial<Record<EngineId, string>>>({});
-watch(dialogOpened, async (opened) => {
-  if (!opened) return;
-  for (const engine of engines.value) {
-    const status = await fetchIrodoriStatusQuietly(engine.endpoint);
-    if (status) currentModels.value[engine.engineId] = status.settings.model;
-  }
-});
 </script>
 
 <style scoped lang="scss">

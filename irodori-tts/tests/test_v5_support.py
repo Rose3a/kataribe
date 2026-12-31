@@ -572,6 +572,29 @@ class V5SynthesizeAndApiTests(unittest.TestCase):
 
 
 class V5SpeakerTrainTests(unittest.TestCase):
+    def test_speaker_training_defaults_to_v5_small(self):
+        import speaker_train as st
+        import speaker_train_job as stj
+
+        repo = "Aratako/Irodori-TTS-v5-Small"
+        v4 = {"path": "models/model.safetensors", "label": "model.safetensors", "source": "local", "generation": "v4"}
+        pdd = {"path": "pdd", "label": "dena-ai/Irodori-TTS-v5-Small-PDD-4step", "source": "huggingface",
+               "generation": "v5"}
+        cached = {"path": "cache/v5.safetensors", "label": repo, "source": "huggingface", "generation": "v5"}
+        for models, path in (([v4, pdd, cached], cached["path"]), ([v4, pdd], repo), ([], repo)):
+            with self.subTest(models=[m["label"] for m in models]), \
+                    patch.object(st, "list_base_models", return_value=models):
+                self.assertEqual(st.default_base_model(), path)
+                opts = stj.SpeakerTrainJob.options()
+                self.assertEqual(opts["defaultBaseModel"], path)
+                self.assertIn(path, [m["path"] for m in opts["baseModels"]])
+                self.assertEqual([m for m in opts["baseModels"] if m is not cached and m.get("download")],
+                                 [] if cached in models else [opts["baseModels"][0]])
+                for model in models:  # v4.1 も今までどおり選べる
+                    self.assertIn(model, opts["baseModels"])
+        self.assertEqual(st.checkpoint_generation_for_spec(None), "v5")
+        self.assertEqual(st.checkpoint_generation_for_spec(repo), "v5")
+
     def test_v5_checkpoint_compatibility_and_coexisting_output_paths(self):
         import speaker_train as st
         import speaker_train_job as stj
@@ -624,6 +647,8 @@ class V5SpeakerTrainTests(unittest.TestCase):
                     opts = stj.SpeakerTrainJob.options()
                 self.assertEqual(opts["existingByGeneration"]["v4"], ["hana"])
                 self.assertEqual(opts["existingByGeneration"]["v5"], [])
+
+                self.assertEqual(opts["defaultBaseModel"], "Aratako/Irodori-TTS-v5-Small")
 
         # _query preserves v5 tags in kana when is_v5=True, while converting to emojis on v4
         q_v5 = voicevox_engine._query("[giggle] こんにちは", is_v5=True)

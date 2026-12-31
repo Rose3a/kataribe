@@ -63,7 +63,7 @@
               mapOptions
               :options="baseModelOptions"
               label="ベースモデル"
-              hint="v4.1 Small / v5 Small と同じ構造のモデルが出ます（量子化版・MeanFlow・Large は不可）。v5 モデルで学習した話者は .v5.speaker.safetensors として保存され、v4 版と同名共存できます。"
+              :hint="baseModelHint"
               :disable="locked"
             >
               <template #after>
@@ -773,8 +773,6 @@ import type { EngineId } from "@/type/preload";
 const props = defineProps<{
   endpoint: string;
   engineId: EngineId;
-  /** いまエディタで選んでいるモデル（ベースの初期値にする）。 */
-  currentModel?: string;
   disable?: boolean;
 }>();
 const store = useStore();
@@ -957,6 +955,14 @@ const baseModelOptions = computed(() =>
     };
   }),
 );
+const baseModelHint = computed(() => {
+  const selected = options.value?.baseModels.find(
+    (model) => model.path === baseModel.value,
+  );
+  return selected?.download
+    ? "まだ手元にありません。学習を始めるときに取得します（約 4.7GB）。"
+    : "既定は v5 Small です。量子化版・MeanFlow・Large は使えません。";
+});
 const deviceOptions = computed(() => [
   {
     label: "GPU（CUDA）",
@@ -1400,15 +1406,11 @@ function message(cause: unknown): string {
 }
 
 // ───────── 操作
-/** エディタで選んでいるモデルと同じものを、ベースの初期値にする。 */
+/** ベースの初期値は v5 Small。エディタで選んでいるモデルには合わせない（蒸留版などで学習してしまうため）。 */
 function pickBaseModel(value: Options) {
   if (value.baseModels.some((model) => model.path === baseModel.value)) return;
-  const current = (props.currentModel ?? "").replace(/\\/g, "/");
   const match = value.baseModels.find(
-    (model) =>
-      current.length > 0 &&
-      (model.label === current ||
-        model.path.replace(/\\/g, "/").endsWith(current)),
+    (model) => model.path === value.defaultBaseModel,
   );
   baseModel.value = (match ?? value.baseModels[0])?.path ?? "";
 }
