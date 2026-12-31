@@ -78,6 +78,23 @@ describe("口の動き", () => {
     expect(at(1.1)).toEqual({ type: "open", stage: 0 });
   });
 
+  it("母音モードがオフならタイムラインがあっても開閉だけで動かす", () => {
+    const levels = Array<number>(60).fill(0.2);
+    const timeline = [
+      { mora: "い", vowel: "i" as const, start: 0, end: 0.4 },
+      { mora: "う", vowel: "u" as const, start: 0.4, end: 0.8 },
+      { mora: "あ", vowel: "a" as const, start: 0.8, end: 1.2 },
+    ];
+    const motion = new MouthMotion("normal");
+    const poses = [0.2, 0.6, 1.0].map((seconds) =>
+      motion.update({ levels, seconds }, 3, seconds * 1000, timeline, false),
+    );
+    expect(poses.every((pose) => pose.type === "open")).toBe(true);
+    expect(poses).not.toContainEqual(
+      expect.objectContaining({ type: "vowel" }),
+    );
+  });
+
   it("開き具合の段階だけの口も、母音の時刻に合わせて開け方を変える", () => {
     const levels = Array<number>(80).fill(0.2);
     const timeline = (["a", "i", "n", "a"] as const).map((vowel, i) => ({

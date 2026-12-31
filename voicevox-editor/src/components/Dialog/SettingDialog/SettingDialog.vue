@@ -35,7 +35,7 @@
                 <SelectCell
                   v-model="lipSyncModeComputed"
                   title="口パク"
-                  description="声の大きさに合わせて立ち絵の口を動かします。『あいうえお』の口がある立ち絵では、セリフの母音にも合わせます。"
+                  description="「開閉のみ（標準）」は声の大きさに合わせて口閉じ・口開けだけで動かします。「母音（あいうえお）」を選ぶと、『あいうえお』の口がある立ち絵でセリフの母音にも合わせます。"
                   :options="lipSyncModeOptions"
                 />
                 <SelectCell
@@ -56,7 +56,7 @@
                   title="口の形の時刻の決め方"
                   :description="
                     lipSyncTimelineDescription +
-                    'ASRは、生成した音声から文字ごとの発話時刻を測り、口の形や開き具合を合わせます（ASRモデルが必要です）。推定は『あいうえお』の口がある立ち絵だけで使い、セリフの文字数から時刻を割り振ります。'
+                    'ASRは、生成した音声から文字ごとの発話時刻を測り、口の形や開き具合を合わせます（ASRモデルが必要です）。推定は「母音（あいうえお）」のときだけ使い、セリフの文字数から時刻を割り振ります。'
                   "
                   :disable="
                     lipSyncModeComputed === 'off' || showPlaybackTextFollow
@@ -846,7 +846,8 @@ const [lipSyncBlink, setLipSyncBlink] = useRootMiscSetting(
 );
 const lipSyncModeOptions = [
   { label: "なし", value: "off" },
-  { label: "あり", value: "simple" },
+  { label: "開閉のみ（標準）", value: "simple" },
+  { label: "母音（あいうえお）", value: "vowel" },
 ];
 const lipSyncSpeedOptions = [
   { label: "ゆっくり", value: "slow" },
@@ -913,9 +914,8 @@ const lipSyncTimelineComputed = computed({
   set: (value: string) => setLipSyncTimeline(value as "mora" | "asr"),
 });
 const lipSyncModeComputed = computed({
-  // vowel は以前の設定値。今は立ち絵に合わせて自動で切り替わる
-  get: () => (lipSyncMode.value === "off" ? "off" : "simple"),
-  set: (value: string) => setLipSyncMode(value as "off" | "simple"),
+  get: () => lipSyncMode.value,
+  set: (value: string) => setLipSyncMode(value as "off" | "simple" | "vowel"),
 });
 const lipSyncSpeedComputed = computed({
   get: () => lipSyncSpeed.value,

@@ -6,13 +6,15 @@
     }}</span>
     <TachieCanvas
       v-if="puppet"
-      class="character-portrait"
+      class="character-portrait character-portrait-canvas"
       role="img"
       :aria-label="characterName"
       :puppet
       :speaking="isPlaying && lipSyncEnabled"
       :playback="getPlaybackLevels"
       :timeline="currentTimeline"
+      :useVowels="useVowels"
+      :view="info?.config?.view"
       :speed="store.state.lipSyncSpeed"
       :blink="store.state.lipSyncBlink"
     />
@@ -140,8 +142,8 @@ const portraitPath = computed(
 );
 const isPlaying = computed(() => store.getters.NOW_PLAYING === true);
 const uiLocked = computed(() => store.getters.UI_LOCKED);
-// 「母音」は以前の設定値。今は立ち絵に『あいうえお』の口があれば自動で使う
 const lipSyncEnabled = computed(() => store.state.lipSyncMode !== "off");
+const useVowels = computed(() => store.state.lipSyncMode === "vowel");
 
 const endpoint = computed(() => {
   const engineId = audioItem.value?.voice.engineId;
@@ -274,7 +276,12 @@ watch(
 );
 function currentTimeline(): readonly MoraStep[] | undefined {
   // ASR を使うときは、測れるまで音量だけで動かす（文字数からの推定はずれる）
-  if (timeline == undefined && !useAsr.value && puppet.value?.mouth?.vowels) {
+  if (
+    timeline == undefined &&
+    !useAsr.value &&
+    useVowels.value &&
+    puppet.value?.mouth?.vowels
+  ) {
     // 音声の長さはデコードが終わってから分かる
     const duration = getAudioDurationSeconds();
     const text = spokenText(audioItem.value?.text ?? "");
@@ -326,6 +333,11 @@ const isMultipleEngine = computed(() => store.state.engineIds.length > 1);
     max-height: 100%;
     object-fit: contain;
     object-position: center center;
+  }
+  .character-portrait-canvas {
+    position: relative;
+    flex: 1 1 0;
+    height: 100%;
   }
   .character-portrait-empty {
     width: 100%;

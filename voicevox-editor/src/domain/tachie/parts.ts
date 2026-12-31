@@ -28,7 +28,11 @@ export type EyeParts = {
 
 /** 画面で直した割り当て。無ければ自動、"none" は動かさない。 */
 export type PartsOverride = {
-  mouth?: Pick<MouthParts, "closed" | "opens"> | "none";
+  mouth?:
+    | (Pick<MouthParts, "closed" | "opens"> & {
+        vowels?: Partial<Record<Vowel, string>>;
+      })
+    | "none";
   eyes?: Pick<EyeParts, "closed" | "mids"> | "none";
 };
 
@@ -335,17 +339,38 @@ export function resolveParts(
   let mouth: MouthParts | undefined;
   if (override.mouth == undefined) {
     mouth = detectMouth(tree, checked, sizeOf);
-  } else if (
-    override.mouth !== "none" &&
-    exists(override.mouth.closed) &&
-    override.mouth.opens.some(exists)
-  ) {
-    const opens = override.mouth.opens.filter(exists);
-    mouth = {
-      closed: override.mouth.closed,
-      opens,
-      group: siblingPaths(tree, [override.mouth.closed, ...opens]),
-    };
+  } else if (override.mouth !== "none" && exists(override.mouth.closed)) {
+    const vowels: Partial<Record<Vowel, string>> = {};
+    for (const [key, path] of Object.entries(override.mouth.vowels ?? {})) {
+      if (typeof path === "string" && path !== "" && exists(path)) {
+        vowels[key as Vowel] = path;
+      }
+    }
+    const vowelEntries = Object.entries(vowels);
+    let opens = override.mouth.opens.filter(exists);
+    if (opens.length === 0 && vowelEntries.length > 0) {
+      const preferred = vowelEntries.filter(
+        ([vowel]) => vowel === "a" || vowel === "e" || vowel === "o",
+      );
+      const fallback = (preferred.length > 0 ? preferred : vowelEntries)
+        .map(([, path]) => tree.byPath.get(path))
+        .filter((node) => node != undefined)
+        .map((node) => ({ node, number: 0 }));
+      opens = sortByOpening(fallback, sizeOf);
+    }
+    if (opens.length > 0) {
+      const vowelPaths = Object.values(vowels);
+      mouth = {
+        closed: override.mouth.closed,
+        opens,
+        group: siblingPaths(tree, [
+          override.mouth.closed,
+          ...opens,
+          ...vowelPaths,
+        ]),
+        vowels: vowelEntries.length > 0 ? vowels : undefined,
+      };
+    }
   }
   let eyes: EyeParts | undefined;
   if (override.eyes == undefined) {

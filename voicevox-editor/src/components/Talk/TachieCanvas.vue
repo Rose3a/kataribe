@@ -1,9 +1,11 @@
 <template>
-  <canvas ref="canvas" class="tachie-canvas"></canvas>
+  <div class="tachie-viewport">
+    <canvas ref="canvas" class="tachie-canvas" :style="canvasStyle"></canvas>
+  </div>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   BlinkMotion,
   MouthMotion,
@@ -14,6 +16,7 @@ import type {
   LipSyncSpeed,
   MoraStep,
 } from "@/helpers/portraitLipSync";
+import { isDefaultView, type TachieView } from "@/helpers/tachie/icon";
 import type { MouthPose, TachiePuppet } from "@/helpers/tachie/puppet";
 
 const props = defineProps<{
@@ -24,9 +27,24 @@ const props = defineProps<{
   playback: () => PlaybackLevels | undefined;
   /** 文字ごとの口の形と時刻。 */
   timeline?: () => readonly MoraStep[] | undefined;
+  /** 『あいうえお』の口をセリフの母音に合わせて切り替えるか。 */
+  useVowels?: boolean;
+  /** 表示位置（拡大率・中心座標）。 */
+  view?: TachieView;
   speed: LipSyncSpeed;
   blink: LipSyncBlink;
 }>();
+
+const canvasStyle = computed(() => {
+  const { width, height } = props.puppet.document;
+  const aspect = width / Math.max(height, 1);
+  const style: Record<string, string> = { "--tachie-aspect": String(aspect) };
+  if (props.view != undefined && !isDefaultView(props.view)) {
+    const { zoom, x, y } = props.view;
+    style.transform = `translate(-50%, -50%) translate(${(0.5 - x) * zoom * 100}%, ${(0.5 - y) * zoom * 100}%) scale(${zoom})`;
+  }
+  return style;
+});
 
 const canvas = ref<HTMLCanvasElement>();
 let context: CanvasRenderingContext2D | undefined;
@@ -58,7 +76,7 @@ function tick() {
             puppet.mouthStages,
             now,
             props.timeline?.(),
-            puppet.mouth?.vowels != undefined,
+            props.useVowels === true && puppet.mouth?.vowels != undefined,
           );
   }
   const eyes = blinkMotion.update(now, puppet.eyeStages);
@@ -97,13 +115,26 @@ watch(
     tick();
   },
 );
-watch(() => props.speaking, tick);
+watch([() => props.speaking, () => props.useVowels], tick);
 onBeforeUnmount(cancel);
 </script>
 
 <style scoped lang="scss">
+.tachie-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  container-type: size;
+}
 .tachie-canvas {
+  position: absolute;
+  left: 50%;
+  top: 50%;
   display: block;
-  object-fit: contain;
+  width: min(100cqw, calc(100cqh * var(--tachie-aspect, 1)));
+  height: min(100cqh, calc(100cqw / var(--tachie-aspect, 1)));
+  transform: translate(-50%, -50%);
+  transform-origin: 50% 50%;
 }
 </style>

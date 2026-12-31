@@ -967,7 +967,7 @@ const v5TagMenuItems: MenuItemData[] = [
   },
   {
     type: "root",
-    label: "スコープタグ（範囲を囲む）",
+    label: "スコープタグ（選択範囲・行全体を囲む）",
     disableWhenUiLocked: true,
     subMenu: [
       ...V5_SCOPED_TAGS.map(({ name, label }) => ({

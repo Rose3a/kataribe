@@ -40,16 +40,36 @@
         <QPage>
           <div class="panes" @dragover.prevent @drop.prevent="dropFile">
             <section class="preview">
-              <div v-if="puppet" class="stage">
+              <div
+                v-if="puppet"
+                ref="stageEl"
+                class="stage"
+                :class="{
+                  'stage-pannable': tab === 'view',
+                  'stage-panning': viewDrag != undefined,
+                }"
+                @pointerdown="startViewDrag"
+                @pointermove="moveViewDrag"
+                @pointerup="endViewDrag"
+                @pointercancel="endViewDrag"
+                @wheel="wheelViewZoom"
+              >
                 <TachieCanvas
                   class="picture"
                   :puppet
                   :speaking="testing && tab !== 'icon'"
                   :playback="testPlayback"
-                  :timeline="testTimeline"
+                  :timeline="useVowels ? testTimeline : undefined"
+                  :useVowels="useVowels"
+                  :view="tab === 'view' ? view : undefined"
                   :speed="store.state.lipSyncSpeed"
                   :blink="tab === 'icon' ? 'off' : store.state.lipSyncBlink"
                 />
+                <div
+                  v-if="tab === 'view'"
+                  class="view-center-guide"
+                  aria-hidden="true"
+                ></div>
                 <TachieIconFrame
                   v-if="tab === 'icon' && iconFrame"
                   v-model="iconFrame"
@@ -149,6 +169,7 @@
                       label="着せ替え・表情"
                     />
                     <QTab v-if="info.psd" name="parts" label="口と目" />
+                    <QTab v-if="info.psd" name="view" label="表示位置" />
                     <QTab name="icon" label="アイコン" />
                     <QTab v-if="info.readme" name="readme" label="説明" />
                   </QTabs>
@@ -290,11 +311,132 @@
                         />
                       </template>
                       <div
-                        v-if="part.kind === 'mouth' && puppet.mouth?.vowels"
-                        class="note"
+                        v-if="
+                          part.kind === 'mouth' &&
+                          (part.mode === 'manual' ||
+                            puppet.mouth?.vowels != undefined)
+                        "
+                        class="vowel-section"
                       >
-                        『あいうえお』の口が見つかったので、セリフの母音に合わせて切り替えます。
+                        <div class="note">母音（あいうえお・任意）</div>
+                        <div class="vowel-grid">
+                          <QSelect
+                            v-for="slot in VOWEL_SLOTS"
+                            :key="slot.key"
+                            dense
+                            outlined
+                            optionsDense
+                            emitValue
+                            mapOptions
+                            useInput
+                            hideSelected
+                            fillInput
+                            inputDebounce="0"
+                            :clearable="part.mode === 'manual'"
+                            :label="slot.label"
+                            :readonly="part.mode !== 'manual'"
+                            :modelValue="part.vowels?.[slot.key] ?? null"
+                            :options="filteredLayers"
+                            @filter="filterLayers"
+                            @update:modelValue="setVowel(slot.key, $event)"
+                          />
+                        </div>
+                        <div
+                          v-if="puppet.mouth?.vowels != undefined"
+                          class="vowel-option"
+                        >
+                          <QToggle
+                            :modelValue="useVowels"
+                            :disable="lipSyncMode === 'off'"
+                            dense
+                            label="『あいうえお』の口をセリフの母音に合わせる"
+                            @update:modelValue="setUseVowels"
+                          />
+                          <div class="note">
+                            {{
+                              lipSyncMode === "off"
+                                ? "設定の「口パク」が「なし」のため動きません。"
+                                : useVowels
+                                  ? "セリフの母音に合わせて『あいうえお』を切り替えます。"
+                                  : "オフのときは口閉じと口開けだけで動かします。"
+                            }}
+                          </div>
+                        </div>
+                        <div v-else class="note">
+                          あ・い・う・え・お のレイヤーを選ぶと、セリフの母音に合わせた口パクも使えます。
+                        </div>
                       </div>
+                    </div>
+                  </div>
+
+                  <div v-else-if="tab === 'view' && info.psd" class="tab">
+                    <div class="note">
+                      左のプレビューをドラッグで移動、ホイールで拡大縮小できます。トーク画面の立ち絵に反映されます。
+                    </div>
+                    <div class="view-presets">
+                      <QBtn
+                        outline
+                        dense
+                        noCaps
+                        label="全身"
+                        @click="applyViewPreset('full')"
+                      />
+                      <QBtn
+                        outline
+                        dense
+                        noCaps
+                        label="上半身"
+                        @click="applyViewPreset('upper')"
+                      />
+                      <QBtn
+                        outline
+                        dense
+                        noCaps
+                        label="顔アップ"
+                        @click="applyViewPreset('face')"
+                      />
+                    </div>
+                    <div class="view-slider">
+                      <div class="view-slider-label">
+                        <span>拡大</span>
+                        <span>{{ view.zoom.toFixed(2) }}×</span>
+                      </div>
+                      <QSlider
+                        :modelValue="view.zoom"
+                        :min="MIN_TACHIE_ZOOM"
+                        :max="MAX_TACHIE_ZOOM"
+                        :step="0.05"
+                        aria-label="拡大"
+                        @update:modelValue="updateView({ zoom: $event ?? 1 })"
+                      />
+                    </div>
+                    <div class="view-slider">
+                      <div class="view-slider-label">
+                        <span>横位置</span>
+                        <span>{{ Math.round(view.x * 100) }}%</span>
+                      </div>
+                      <QSlider
+                        :modelValue="view.x"
+                        :min="0"
+                        :max="1"
+                        :step="0.005"
+                        aria-label="横位置"
+                        @update:modelValue="updateView({ x: $event ?? 0.5 })"
+                      />
+                    </div>
+                    <div class="view-slider">
+                      <div class="view-slider-label">
+                        <span>縦位置</span>
+                        <span>{{ Math.round(view.y * 100) }}%</span>
+                      </div>
+                      <QSlider
+                        :modelValue="view.y"
+                        :min="0"
+                        :max="1"
+                        :step="0.005"
+                        aria-label="縦位置"
+                        @update:modelValue="updateView({ y: $event ?? 0.5 })"
+                      />
                     </div>
                   </div>
 
@@ -349,7 +491,7 @@ import {
   stringifyPfv,
   type Pfv,
 } from "@/domain/tachie/pfv";
-import type { PartsOverride } from "@/domain/tachie/parts";
+import type { PartsOverride, Vowel } from "@/domain/tachie/parts";
 import {
   applyPartialState,
   applyState,
@@ -358,14 +500,23 @@ import {
   serializeChecked,
   toggleNode,
 } from "@/domain/tachie/tree";
+import { useRootMiscSetting } from "@/composables/useRootMiscSetting";
 import { irodoriBackendInfo } from "@/domain/irodori";
 import { createEngineUrl } from "@/domain/url";
 import type { MoraStep } from "@/helpers/portraitLipSync";
 import {
   clampFrame,
+  clampView,
   cropIcon,
+  DEFAULT_TACHIE_VIEW,
+  guessFaceView,
   guessIconFrame,
+  guessUpperBodyView,
+  isDefaultView,
+  MAX_TACHIE_ZOOM,
+  MIN_TACHIE_ZOOM,
   type IconFrame,
+  type TachieView,
 } from "@/helpers/tachie/icon";
 import {
   deleteTachie,
@@ -385,6 +536,11 @@ import { useStore } from "@/store";
 
 const dialogOpened = defineModel<boolean>("dialogOpened");
 const store = useStore();
+const [lipSyncMode, setLipSyncMode] = useRootMiscSetting(store, "lipSyncMode");
+const useVowels = computed(() => lipSyncMode.value === "vowel");
+function setUseVowels(enabled: boolean) {
+  setLipSyncMode(enabled ? "vowel" : "simple");
+}
 
 const errorText = (value: unknown) =>
   value instanceof Error ? value.message : String(value);
@@ -447,10 +603,11 @@ const base = shallowRef(new Set<string>());
 const pfv = shallowRef<Pfv>(emptyPfv());
 const pfvBroken = ref(false);
 const parts = ref<PartsOverride>({});
+const view = ref<TachieView>({ ...DEFAULT_TACHIE_VIEW });
 /** いま変えている表情。空文字はいつもの見た目。 */
 const editing = ref("");
 const newName = ref("");
-const tab = ref<"layers" | "parts" | "icon" | "readme">("layers");
+const tab = ref<"layers" | "parts" | "view" | "icon" | "readme">("layers");
 
 const busy = ref(false);
 const error = ref("");
@@ -521,6 +678,9 @@ watch(
       const saved = info.value;
       editing.value = "";
       parts.value = saved?.config?.parts ?? {};
+      view.value = saved?.config?.view
+        ? clampView(saved.config.view)
+        : { ...DEFAULT_TACHIE_VIEW };
       pfvBroken.value = false;
       pfv.value = emptyPfv();
       if (saved?.pfv != undefined) {
@@ -564,6 +724,7 @@ function scheduleSave(includePfv: boolean) {
     ...info.value?.config,
     state: serializeChecked(tree, base.value),
     parts: parts.value,
+    view: isDefaultView(view.value) ? undefined : clampView(view.value),
   };
   const withPfv = includePfv || pendingPfv;
   pendingPfv = withPfv;
@@ -662,6 +823,13 @@ async function pickPfv(event: Event) {
 
 // ---- 口と目 ----
 type PartKind = "mouth" | "eyes";
+const VOWEL_SLOTS = [
+  { key: "a", label: "あ" },
+  { key: "i", label: "い" },
+  { key: "u", label: "う" },
+  { key: "e", label: "え" },
+  { key: "o", label: "お" },
+] as const;
 const layerOptions = computed(() =>
   [...(document.value?.tree.byPath.values() ?? [])]
     .filter((node) => !node.isFlipVariant && node.kind !== "force")
@@ -710,6 +878,7 @@ const partRows = computed(() => {
       stepsLabel: "開いた口（小さい順）",
       closed: chosenMouth?.closed ?? mouth?.closed,
       steps: chosenMouth?.opens ?? mouth?.opens ?? [],
+      vowels: chosenMouth?.vowels ?? mouth?.vowels ?? {},
     },
     {
       kind: "eyes" as const,
@@ -722,20 +891,44 @@ const partRows = computed(() => {
       stepsLabel: "途中の目（開いている順、無くてもよい）",
       closed: chosenEyes?.closed ?? eyes?.closed,
       steps: chosenEyes?.mids ?? eyes?.mids ?? [],
+      vowels: undefined,
     },
   ];
 });
-function setPart(kind: PartKind, closed: string, steps: string[]) {
-  parts.value =
-    kind === "mouth"
-      ? { ...parts.value, mouth: { closed, opens: steps } }
-      : { ...parts.value, eyes: { closed, mids: steps } };
+function compactVowels(
+  vowels: Partial<Record<Vowel, string>> | undefined,
+): Partial<Record<Vowel, string>> | undefined {
+  if (vowels == undefined) return undefined;
+  const entries = Object.entries(vowels).filter(
+    ([, path]) => typeof path === "string" && path !== "",
+  );
+  return entries.length > 0
+    ? (Object.fromEntries(entries) as Partial<Record<Vowel, string>>)
+    : undefined;
+}
+function setPart(
+  kind: PartKind,
+  closed: string,
+  steps: string[],
+  vowels?: Partial<Record<Vowel, string>>,
+) {
+  if (kind === "mouth") {
+    const cleaned = compactVowels(vowels);
+    parts.value = {
+      ...parts.value,
+      mouth: cleaned
+        ? { closed, opens: steps, vowels: cleaned }
+        : { closed, opens: steps },
+    };
+  } else {
+    parts.value = { ...parts.value, eyes: { closed, mids: steps } };
+  }
   scheduleSave(false);
 }
 function setPartMode(kind: PartKind, mode: "auto" | "manual" | "none") {
   if (mode === "manual") {
     const row = partRows.value.find((item) => item.kind === kind);
-    setPart(kind, row?.closed ?? "", [...(row?.steps ?? [])]);
+    setPart(kind, row?.closed ?? "", [...(row?.steps ?? [])], row?.vowels);
     return;
   }
   const next = { ...parts.value };
@@ -746,11 +939,18 @@ function setPartMode(kind: PartKind, mode: "auto" | "manual" | "none") {
 }
 function setClosed(kind: PartKind, closed: string) {
   const row = partRows.value.find((item) => item.kind === kind);
-  setPart(kind, closed, [...(row?.steps ?? [])]);
+  setPart(kind, closed, [...(row?.steps ?? [])], row?.vowels);
 }
 function setSteps(kind: PartKind, steps: string[]) {
   const row = partRows.value.find((item) => item.kind === kind);
-  setPart(kind, row?.closed ?? "", steps);
+  setPart(kind, row?.closed ?? "", steps, row?.vowels);
+}
+function setVowel(vowel: Vowel, path: string | null) {
+  const row = partRows.value.find((item) => item.kind === "mouth");
+  const nextVowels: Partial<Record<Vowel, string>> = { ...(row?.vowels ?? {}) };
+  if (path) nextVowels[vowel] = path;
+  else delete nextVowels[vowel];
+  setPart("mouth", row?.closed ?? "", [...(row?.steps ?? [])], nextVowels);
 }
 
 // ---- 口の試し動かし ----
@@ -773,6 +973,80 @@ const testPlayback = () => ({
   seconds: (performance.now() / 1000) % 4,
 });
 const testTimeline = () => TEST_TIMELINE;
+
+// ---- 表示位置 ----
+const stageEl = ref<HTMLElement>();
+const viewDrag = ref<{
+  clientX: number;
+  clientY: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}>();
+function updateView(patch: Partial<TachieView>) {
+  view.value = clampView({ ...view.value, ...patch });
+  scheduleSave(false);
+}
+function applyViewPreset(preset: "full" | "upper" | "face") {
+  if (preset === "full" || puppet.value == undefined) {
+    view.value = { ...DEFAULT_TACHIE_VIEW };
+  } else if (preset === "upper") {
+    view.value = guessUpperBodyView(puppet.value);
+  } else {
+    view.value = guessFaceView(puppet.value);
+  }
+  scheduleSave(false);
+}
+function fittedStageSize(): { width: number; height: number } | undefined {
+  const rect = stageEl.value?.getBoundingClientRect();
+  const doc = puppet.value?.document;
+  if (rect == undefined || doc == undefined || rect.width <= 0 || rect.height <= 0)
+    return undefined;
+  const aspect = doc.width / Math.max(doc.height, 1);
+  const width = Math.min(rect.width, rect.height * aspect);
+  const height = Math.min(rect.height, rect.width / aspect);
+  return { width: Math.max(width, 1), height: Math.max(height, 1) };
+}
+function startViewDrag(event: PointerEvent) {
+  if (tab.value !== "view" || event.button !== 0) return;
+  const size = fittedStageSize();
+  if (size == undefined) return;
+  stageEl.value?.setPointerCapture(event.pointerId);
+  viewDrag.value = {
+    clientX: event.clientX,
+    clientY: event.clientY,
+    x: view.value.x,
+    y: view.value.y,
+    ...size,
+  };
+}
+function moveViewDrag(event: PointerEvent) {
+  const drag = viewDrag.value;
+  if (drag == undefined) return;
+  const zoom = view.value.zoom;
+  const dx = event.clientX - drag.clientX;
+  const dy = event.clientY - drag.clientY;
+  let nextX = drag.x - dx / (drag.width * zoom);
+  if (Math.abs(nextX - 0.5) < 0.012) nextX = 0.5;
+  updateView({
+    x: nextX,
+    y: drag.y - dy / (drag.height * zoom),
+  });
+}
+function endViewDrag(event: PointerEvent) {
+  if (viewDrag.value == undefined) return;
+  viewDrag.value = undefined;
+  if (stageEl.value?.hasPointerCapture(event.pointerId)) {
+    stageEl.value.releasePointerCapture(event.pointerId);
+  }
+}
+function wheelViewZoom(event: WheelEvent) {
+  if (tab.value !== "view") return;
+  event.preventDefault();
+  const delta = event.deltaY < 0 ? 0.15 : -0.15;
+  updateView({ zoom: view.value.zoom + delta });
+}
 
 // ---- アイコン ----
 const iconFrame = ref<IconFrame>();
@@ -910,6 +1184,49 @@ async function removePsd() {
   min-height: 0;
   background: #fff;
 }
+.stage-pannable {
+  touch-action: none;
+  cursor: grab;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 12%);
+}
+.view-center-guide {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.view-center-guide::before,
+.view-center-guide::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  height: 28px;
+  border-left: 1.5px dashed rgb(220 38 38 / 75%);
+  transform: translateX(-50%);
+}
+.view-center-guide::before {
+  top: 0;
+}
+.view-center-guide::after {
+  bottom: 0;
+}
+.stage-panning {
+  cursor: grabbing;
+}
+.view-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.view-slider {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.view-slider-label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.85rem;
+}
 .picture {
   position: absolute;
   inset: 0;
@@ -962,6 +1279,21 @@ async function removePsd() {
 }
 .part {
   padding-bottom: 16px;
+}
+.vowel-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.vowel-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px;
+}
+.vowel-option {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 .note {
   font-size: 0.85rem;

@@ -277,7 +277,8 @@ export function applyV5BracketTag(
 
 /**
  * スコープタグ（またはスコープ＋ブラケットの定番セット）で選択範囲を囲む。
- * 選択範囲が空なら内側へ、選択範囲があれば閉じタグの後ろへカーソルを移動する。
+ * 選択範囲が空で行に文字がある場合は行全体を囲んで末尾へ、空行なら内側へ、
+ * 選択範囲があれば閉じタグの後ろへカーソルを移動する。
  */
 export function applyV5ScopedWrap(
   text: string,
@@ -288,13 +289,17 @@ export function applyV5ScopedWrap(
 ): V5TagEditResult {
   const safeStart = Math.max(0, Math.min(start, text.length));
   const safeEnd = Math.max(safeStart, Math.min(end, text.length));
+  if (safeStart === safeEnd) {
+    if (text.length === 0) {
+      return { text: open + close, cursor: open.length };
+    }
+    const nextText = open + text + close;
+    return { text: nextText, cursor: nextText.length };
+  }
   const selected = text.slice(safeStart, safeEnd);
   const nextText =
     text.slice(0, safeStart) + open + selected + close + text.slice(safeEnd);
-  const cursor =
-    selected.length === 0
-      ? safeStart + open.length
-      : safeStart + open.length + selected.length + close.length;
+  const cursor = safeStart + open.length + selected.length + close.length;
   return { text: nextText, cursor };
 }
 

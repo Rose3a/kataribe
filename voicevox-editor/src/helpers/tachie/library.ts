@@ -19,7 +19,19 @@ import type { CharacterInfo, StyleInfo } from "@/type/preload";
 const partsOverrideSchema = z.object({
   mouth: z
     .union([
-      z.object({ closed: z.string(), opens: z.array(z.string()) }),
+      z.object({
+        closed: z.string(),
+        opens: z.array(z.string()),
+        vowels: z
+          .object({
+            a: z.string().optional(),
+            i: z.string().optional(),
+            u: z.string().optional(),
+            e: z.string().optional(),
+            o: z.string().optional(),
+          })
+          .optional(),
+      }),
       z.literal("none"),
     ])
     .optional(),
@@ -31,6 +43,12 @@ const partsOverrideSchema = z.object({
     .optional(),
 });
 
+const viewSchema = z.object({
+  zoom: z.number().min(1).max(4),
+  x: z.number().min(0).max(1),
+  y: z.number().min(0).max(1),
+});
+
 const configSchema = z.object({
   /** 読み込んだファイルの名前。 */
   sourceName: z.string().optional(),
@@ -38,6 +56,8 @@ const configSchema = z.object({
   state: z.string().optional(),
   /** 口と目の割り当てを手で直した分。 */
   parts: partsOverrideSchema.optional(),
+  /** 立ち絵の表示位置（拡大・中心位置）。 */
+  view: viewSchema.optional(),
 });
 export type TachieConfig = z.infer<typeof configSchema>;
 

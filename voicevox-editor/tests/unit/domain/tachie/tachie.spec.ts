@@ -331,4 +331,63 @@ describe("口と目の割り当て", () => {
     expect(last(parts.eyes?.open)).toBe("*はわわ");
     expect(parts.eyes?.mids).toEqual([]);
   });
+
+  it("手で選んだ母音（あいうえお）を保持し、group にも含める", () => {
+    const tree = make(
+      folder(
+        "口",
+        layers(["閉じ", "開き小", "開き大", "母音あ", "母音い", "母音う"], [
+          "閉じ",
+        ]),
+      ),
+    );
+    const parts = resolveParts(tree, initialChecked(tree), () => undefined, {
+      mouth: {
+        closed: "口/閉じ",
+        opens: ["口/開き小", "口/開き大"],
+        vowels: { a: "口/母音あ", i: "口/母音い", u: "口/母音う" },
+      },
+    });
+    expect(parts.mouth?.closed).toBe("口/閉じ");
+    expect(parts.mouth?.opens).toEqual(["口/開き小", "口/開き大"]);
+    expect(parts.mouth?.vowels).toEqual({
+      a: "口/母音あ",
+      i: "口/母音い",
+      u: "口/母音う",
+    });
+    expect(parts.mouth?.group).toEqual(
+      expect.arrayContaining(["口/閉じ", "口/母音あ", "口/母音い", "口/母音う"]),
+    );
+  });
+
+  it("手動の開きが無くても母音だけで補完し、い・うは開閉フォールバックから外す", () => {
+    const tree = make(
+      folder("口", layers(["閉じ", "あ", "い", "う", "え", "お"], ["閉じ"])),
+    );
+    const size = (path: string) =>
+      ({ "口/あ": 300, "口/お": 200, "口/え": 100 } as Record<string, number>)[
+        path
+      ];
+    const parts = resolveParts(tree, initialChecked(tree), size, {
+      mouth: {
+        closed: "口/閉じ",
+        opens: [],
+        vowels: {
+          a: "口/あ",
+          i: "口/い",
+          u: "口/う",
+          e: "口/え",
+          o: "口/お",
+        },
+      },
+    });
+    expect(parts.mouth?.opens).toEqual(["口/え", "口/お", "口/あ"]);
+    expect(parts.mouth?.vowels).toEqual({
+      a: "口/あ",
+      i: "口/い",
+      u: "口/う",
+      e: "口/え",
+      o: "口/お",
+    });
+  });
 });

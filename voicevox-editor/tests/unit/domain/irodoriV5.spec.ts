@@ -202,6 +202,20 @@ describe("Irodori v5 domain helpers", () => {
       text: "<whisper>[tender, breathy]<slow></slow></whisper>",
       cursor: 32,
     });
+
+    for (const pos of [0, 3, 12]) {
+      const whole = applyV5ScopedWrap(
+        "こんにちは、世界です。",
+        pos,
+        pos,
+        "<fast>",
+        "</fast>",
+      );
+      expect(whole).toStrictEqual({
+        text: "<fast>こんにちは、世界です。</fast>",
+        cursor: "<fast>こんにちは、世界です。</fast>".length,
+      });
+    }
   });
 
   test("splitTextForPaste keeps closing tags attached to periods and balances scopes across split cells", () => {

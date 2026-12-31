@@ -1,6 +1,12 @@
 import { writePsd, type Layer, type Psd } from "ag-psd";
 import { describe, expect, it } from "vitest";
 import { initialChecked } from "@/domain/tachie/tree";
+import {
+  clampView,
+  guessFaceView,
+  guessUpperBodyView,
+  isDefaultView,
+} from "@/helpers/tachie/icon";
 import { loadImageSet, loadPsd } from "@/helpers/tachie/loader";
 import { TachiePuppet } from "@/helpers/tachie/puppet";
 import { renderTachie, type Rect } from "@/helpers/tachie/renderer";
@@ -265,5 +271,39 @@ describe("画像の組", () => {
     const puppet = new TachiePuppet(set, initialChecked(set.tree));
     expect([puppet.mouthStages, puppet.eyeStages]).toEqual([0, 0]);
     expectPixel(puppet.still, 20, 20, RED);
+  });
+});
+
+describe("表示位置（ズーム・フォーカス）", () => {
+  it("clampView と isDefaultView が範囲と初期値を正しく扱う", () => {
+    expect(isDefaultView(undefined)).toBe(true);
+    expect(isDefaultView({ zoom: 1, x: 0.5, y: 0.5 })).toBe(true);
+    expect(isDefaultView({ zoom: 1.5, x: 0.5, y: 0.5 })).toBe(false);
+    expect(clampView({ zoom: 10, x: -0.5, y: 2 })).toEqual({
+      zoom: 4,
+      x: 0,
+      y: 1,
+    });
+    expect(clampView({ zoom: 0.2, x: 0.25, y: 0.75 })).toEqual({
+      zoom: 1,
+      x: 0.25,
+      y: 0.75,
+    });
+  });
+
+  it("全身の立ち絵から上半身と顔のフォーカス位置を推定できる", async () => {
+    const doc = await load(
+      [box("全身", at(30, 5, 40, 90), [200, 150, 100, 255])],
+      100,
+    );
+    const puppet = new TachiePuppet(doc, initialChecked(doc.tree));
+    const upper = guessUpperBodyView(puppet);
+    expect(upper.zoom).toBeGreaterThan(1.5);
+    expect(upper.y).toBeLessThan(0.4);
+    expect(upper.x).toBeGreaterThan(0.3);
+    expect(upper.x).toBeLessThan(0.7);
+    const face = guessFaceView(puppet);
+    expect(face.zoom).toBeGreaterThanOrEqual(upper.zoom);
+    expect(face.y).toBeLessThan(upper.y);
   });
 });

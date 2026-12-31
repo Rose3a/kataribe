@@ -10,6 +10,67 @@ import {
 
 export type IconFrame = { x: number; y: number; size: number };
 
+/** 立ち絵の表示位置（zoom は拡大率、x/y は中心位置 0〜1）。 */
+export type TachieView = { zoom: number; x: number; y: number };
+
+export const MIN_TACHIE_ZOOM = 1;
+export const MAX_TACHIE_ZOOM = 4;
+export const DEFAULT_TACHIE_VIEW: TachieView = { zoom: 1, x: 0.5, y: 0.5 };
+
+export function clampView(view: TachieView): TachieView {
+  const zoom = Math.min(
+    MAX_TACHIE_ZOOM,
+    Math.max(MIN_TACHIE_ZOOM, view.zoom),
+  );
+  return {
+    zoom: Math.round(zoom * 100) / 100,
+    x: Math.round(Math.min(1, Math.max(0, view.x)) * 1000) / 1000,
+    y: Math.round(Math.min(1, Math.max(0, view.y)) * 1000) / 1000,
+  };
+}
+
+export function isDefaultView(view: TachieView | undefined): boolean {
+  if (view == undefined) return true;
+  return (
+    view.zoom <= 1.005 &&
+    Math.abs(view.x - 0.5) < 0.005 &&
+    Math.abs(view.y - 0.5) < 0.005
+  );
+}
+
+/** 上半身（頭〜腰あたり）にフォーカスする表示位置を推定する。 */
+export function guessUpperBodyView(puppet: TachiePuppet): TachieView {
+  const { document } = puppet;
+  const drawn = drawnBounds(puppet.still) ?? {
+    x: 0,
+    y: 0,
+    width: document.width,
+    height: document.height,
+  };
+  const face = guessIconFrame(puppet);
+  const top = Math.max(0, drawn.y - drawn.height * 0.02);
+  const span = Math.min(
+    drawn.height * 0.6,
+    Math.max(drawn.height * 0.48, face.size * 1.9),
+  );
+  return clampView({
+    zoom: document.height / Math.max(span, 1),
+    x: (face.x + face.size / 2) / document.width,
+    y: (top + span / 2) / document.height,
+  });
+}
+
+/** 顔を中心にアップする表示位置を推定する。 */
+export function guessFaceView(puppet: TachiePuppet): TachieView {
+  const { document } = puppet;
+  const face = guessIconFrame(puppet);
+  return clampView({
+    zoom: Math.max(1.5, document.height / Math.max(face.size * 1.45, 1)),
+    x: (face.x + face.size / 2) / document.width,
+    y: (face.y + face.size / 2) / document.height,
+  });
+}
+
 const ICON_SIZE = 512;
 
 /** 絵のある範囲。 */
