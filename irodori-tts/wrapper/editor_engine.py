@@ -24,7 +24,7 @@ import console_ui
 import debug_metrics
 from voicevox_engine import (Handler, VoicevoxAdapter, ROOT, ENGINE_UUID_NAMESPACE,
                               TINY_PNG, SESSION_TOKEN, MAX_BODY_BYTES, MAX_TEXT_CHARS,
-                              MAX_TEXT_CHARS_V5, DEFAULT_SPEAKER_NAME, _speaker_resource_index,
+                              MAX_TEXT_CHARS_V5, DEFAULT_SPEAKER_NAME, ENGINE_VERSION, _speaker_resource_index,
                               _speaker_uuid_index)
 from speaker_catalog import (
     _fallback_icon,
@@ -1384,7 +1384,7 @@ class EditorAdapter:
                 gen_match = match_fn(name, model_gen) if (name and match_fn) else None
                 speaker_tokens = tokens_fn(name) if (name and tokens_fn) else None
                 speakers_json.append(dict(name=label, speaker_uuid=str(uid),
-                    styles=[dict(name="ノーマル", id=sid, type="talk")], version="0.2.0",
+                    styles=[dict(name="ノーマル", id=sid, type="talk")], version=ENGINE_VERSION,
                     icon=encoded, portrait=portrait[1] if portrait else encoded,
                     mouth_open=mouth[1] if mouth else None,
                     blink=blink[1] if blink else None,
