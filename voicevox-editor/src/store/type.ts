@@ -99,6 +99,8 @@ export type AudioItem = {
   query?: EditorAudioQuery;
   presetKey?: PresetKey;
   morphingInfo?: MorphingInfo;
+  /** この行で立ち絵に使う表情の名前。音声には影響しない。 */
+  tachieExpression?: string;
   irodori?: {
     seed?: number | null;
     steps?: number;
@@ -594,6 +596,13 @@ export type AudioCommandStoreTypes = {
       irodori: AudioItem["irodori"];
     }): void;
   };
+  COMMAND_SET_TACHIE_EXPRESSION: {
+    mutation: { audioKey: AudioKey; expression: string | undefined };
+    action(payload: {
+      audioKey: AudioKey;
+      expression: string | undefined;
+    }): void;
+  };
   COMMAND_REGISTER_AUDIO_ITEM: {
     mutation: {
       audioItem: AudioItem;
@@ -826,9 +835,6 @@ export type AudioPlayerStoreState = {
 };
 
 export type AudioPlayerStoreTypes = {
-  AUDIO_PLAYBACK_VOLUME: {
-    getter: () => number;
-  };
   ACTIVE_AUDIO_ELEM_CURRENT_TIME_GETTER: {
     getter: () => number | undefined;
   };
@@ -2366,6 +2372,7 @@ export type DialogStates = {
   isPresetManageDialogOpen: boolean;
   isHelpDialogOpen: boolean;
   isSpeakerTrainDialogOpen: boolean;
+  isTachieDialogOpen: boolean;
   isIrodoriTutorialDialogOpen: boolean;
 };
 

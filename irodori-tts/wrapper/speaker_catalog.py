@@ -75,9 +75,13 @@ _DIM_TAG = re.compile(r"\.\d{2,5}$")
 _VARIANT_TAG = re.compile(r"(?:\.v5)?(?:\.\d{2,5})?$")
 
 
-def thumbnail_for(path: Path) -> tuple[str, str] | None:
-    """Find a raster icon/sidecar, falling back to the bundled default."""
+def icon_file_for(path: Path) -> Path | None:
+    """話者のアイコンにする画像。無ければ None（同梱の絵を使う）。"""
     stem = speaker_stem(path)
+    # 画面で切り抜いたアイコン（tachie_store.py）は、もう一度切り抜かずにそのまま使う
+    chosen = path.with_name(stem + ".icon.png")
+    if chosen.is_file() and chosen.stat().st_size <= 2_000_000:
+        return chosen
     extensions = (".png", ".jpg", ".jpeg", ".webp")
     # A speaker may provide its UI icon in an ``icon`` directory.  Prefer it
     # over legacy sidecars so custom icons are used when both are present.
@@ -89,35 +93,42 @@ def thumbnail_for(path: Path) -> tuple[str, str] | None:
     candidates += [path.with_name(stem + ext) for ext in extensions]
     candidates = [path.parent / "thumbnails" / (stem + ext) for ext in extensions] + candidates
     candidates += [path.with_suffix(ext) for ext in extensions]
-    for image in candidates:
-        if image.is_file() and image.stat().st_size <= 2_000_000:
-            mime = "image/png"
-            raw = image.read_bytes()
-            try:
-                from PIL import Image
-                source = Image.open(io.BytesIO(raw)).convert("RGBA")
-                alpha = source.getchannel("A")
-                bbox = alpha.getbbox()
-                if bbox:
-                    left, top, right, bottom = bbox
-                    width, height = right - left, bottom - top
-                    # Prefer the face/upper body for the square UI thumbnail.
-                    side = max(width, int(height * 0.72))
-                    center_x = (left + right) // 2
-                    center_y = top + int(height * 0.36)
-                    crop_left = max(0, min(source.width - side, center_x - side // 2))
-                    crop_top = max(0, min(source.height - side, center_y - side // 2))
-                    source = source.crop((crop_left, crop_top, crop_left + side, crop_top + side))
-                source.thumbnail((512, 512), Image.Resampling.LANCZOS)
-                canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
-                canvas.alpha_composite(source, ((512 - source.width) // 2, (512 - source.height) // 2))
-                output = io.BytesIO()
-                canvas.save(output, format="PNG", optimize=True)
-                raw = output.getvalue()
-            except Exception:
-                pass
-            encoded = base64.b64encode(raw).decode("ascii")
-            return mime, encoded
+    return next((i for i in candidates if i.is_file() and i.stat().st_size <= 2_000_000), None)
+
+
+def thumbnail_for(path: Path) -> tuple[str, str] | None:
+    """Find a raster icon/sidecar, falling back to the bundled default."""
+    image = icon_file_for(path)
+    if image is not None:
+        if image.name == speaker_stem(path) + ".icon.png":
+            return "image/png", base64.b64encode(image.read_bytes()).decode("ascii")
+        mime = "image/png"
+        raw = image.read_bytes()
+        try:
+            from PIL import Image
+            source = Image.open(io.BytesIO(raw)).convert("RGBA")
+            alpha = source.getchannel("A")
+            bbox = alpha.getbbox()
+            if bbox:
+                left, top, right, bottom = bbox
+                width, height = right - left, bottom - top
+                # Prefer the face/upper body for the square UI thumbnail.
+                side = max(width, int(height * 0.72))
+                center_x = (left + right) // 2
+                center_y = top + int(height * 0.36)
+                crop_left = max(0, min(source.width - side, center_x - side // 2))
+                crop_top = max(0, min(source.height - side, center_y - side // 2))
+                source = source.crop((crop_left, crop_top, crop_left + side, crop_top + side))
+            source.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+            canvas.alpha_composite(source, ((512 - source.width) // 2, (512 - source.height) // 2))
+            output = io.BytesIO()
+            canvas.save(output, format="PNG", optimize=True)
+            raw = output.getvalue()
+        except Exception:
+            pass
+        encoded = base64.b64encode(raw).decode("ascii")
+        return mime, encoded
     return _fallback_icon()
 
 
@@ -181,15 +192,19 @@ def blink_thumbnail_for(path: Path) -> tuple[str, str] | None:
     return None
 
 
+def portrait_file_for(path: Path) -> Path | None:
+    """話者の立ち絵にする画像。無ければ None（同梱の絵を使う）。"""
+    images = [path.with_name(speaker_stem(path) + ext) for ext in (".png", ".jpg", ".jpeg", ".webp")]
+    return next((i for i in images if i.is_file() and i.stat().st_size <= 8_000_000), None)
+
+
 def portrait_for(path: Path) -> tuple[str, str] | None:
     """Return the original portrait, or the bundled SVG icon when absent."""
-    extensions = (".png", ".jpg", ".jpeg", ".webp")
-    stem = speaker_stem(path)
-    for image in [path.with_name(stem + ext) for ext in extensions]:
-        if image.is_file() and image.stat().st_size <= 8_000_000:
-            mime = "image/png" if image.suffix.lower() == ".png" else (mimetypes.guess_type(image.name)[0] or "image/png")
-            return mime, base64.b64encode(image.read_bytes()).decode("ascii")
-    return _fallback_icon()
+    image = portrait_file_for(path)
+    if image is None:
+        return _fallback_icon()
+    mime = "image/png" if image.suffix.lower() == ".png" else (mimetypes.guess_type(image.name)[0] or "image/png")
+    return mime, base64.b64encode(image.read_bytes()).decode("ascii")
 
 
 def credit_for(path: Path) -> str | None:

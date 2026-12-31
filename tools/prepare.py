@@ -145,8 +145,8 @@ def main():
     verify_audio_io()
     if args.backend == 'cuda':
         if not torch.cuda.is_available():
-            raise RuntimeError('CUDA is unavailable. Update the NVIDIA driver, then retry setup.')
-        print('CUDA test:', torch.cuda.get_device_name(0), flush=True)
+            raise RuntimeError('The GPU is unavailable. Update the NVIDIA (or AMD) driver, then retry setup.')
+        print('ROCm test:' if torch.version.hip else 'CUDA test:', torch.cuda.get_device_name(0), flush=True)
         print((torch.ones(4, device='cuda') * 2).cpu(), flush=True)
     from huggingface_hub import hf_hub_download
     from safetensors import safe_open

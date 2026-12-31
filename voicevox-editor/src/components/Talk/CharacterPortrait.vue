@@ -1,20 +1,53 @@
 <template>
-  <div
-    class="character-portrait-wrapper"
-    :data-lipsync="lipSyncMode"
-    :data-mouth="isPlaying ? mouthShape : 'n'"
-  >
+  <div class="character-portrait-wrapper">
     <span class="character-name">{{ characterName }}</span>
     <span v-if="isMultipleEngine" class="character-engine-name">{{
       engineName
     }}</span>
+    <TachieCanvas
+      v-if="puppet"
+      class="character-portrait"
+      role="img"
+      :aria-label="characterName"
+      :puppet
+      :speaking="isPlaying && lipSyncEnabled"
+      :playback="getPlaybackLevels"
+      :timeline="currentTimeline"
+      :speed="store.state.lipSyncSpeed"
+      :blink="store.state.lipSyncBlink"
+    />
     <img
-      v-if="portraitPath"
-      :src="displayPortraitPath"
+      v-else-if="portraitPath && found && !info?.psd"
+      :src="portraitPath"
       class="character-portrait"
       :alt="characterName"
     />
     <div v-else class="character-portrait-empty" aria-hidden="true"></div>
+    <div v-if="info != undefined" class="tachie-controls">
+      <QSelect
+        v-if="expressionOptions.length > 1"
+        class="expression-select"
+        dense
+        outlined
+        optionsDense
+        emitValue
+        mapOptions
+        :disable="uiLocked"
+        :modelValue="expression ?? ''"
+        :options="expressionOptions"
+        aria-label="この行の表情"
+        @update:modelValue="setExpression"
+      />
+      <QBtn
+        flat
+        dense
+        size="sm"
+        icon="checkroom"
+        :label="info.psd == undefined ? '立ち絵を付ける' : '立ち絵'"
+        @click="openTachieDialog"
+      />
+    </div>
+    <div v-if="tachieError" class="tachie-error">{{ tachieError }}</div>
     <div v-if="characterInfo?.credit" class="character-credit">
       {{ characterInfo.credit }}
     </div>
@@ -25,38 +58,46 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, ref, shallowRef, watch } from "vue";
+import TachieCanvas from "./TachieCanvas.vue";
 import {
-  BlinkScheduler,
-  LipSyncDriver,
   moraTimeline,
   moraTimelineFromAnchors,
-  resolveLipSyncOptions,
-  type LipSyncMode,
-  type LipSyncSpeed,
-  type LipSyncBlink,
-  type MouthShape,
+  usesAsrLipSync,
   type MoraStep,
-  type TimelineSource,
 } from "@/helpers/portraitLipSync";
+import {
+  expressionsOf,
+  imageSetOf,
+  loadPortraitImages,
+  loadSpeakerPsd,
+  loadTachieInfo,
+  makePuppet,
+  tachieInfo,
+} from "@/helpers/tachie/library";
+import type { TachiePuppet } from "@/helpers/tachie/puppet";
 import { getAsrTimelineCached } from "@/helpers/asrTimelineCache";
-import type { AsrTimelineResponse } from "@/domain/irodori";
+import { spokenText } from "@/helpers/spokenText";
+import { irodoriBackendInfo } from "@/domain/irodori";
 import { createEngineUrl } from "@/domain/url";
-import { getAudioDurationSeconds, getPlaybackBlob } from "@/store/audioPlayer";
+import {
+  getAudioDurationSeconds,
+  getPlaybackBlob,
+  getPlaybackLevels,
+} from "@/store/audioPlayer";
 import { useStore } from "@/store";
-import type { AudioKey } from "@/type/preload";
 import { formatCharacterStyleName } from "@/store/utility";
 
 const store = useStore();
 
-const characterInfo = computed(() => {
-  const activeAudioKey: AudioKey | undefined = store.getters.ACTIVE_AUDIO_KEY;
-  const audioItem = activeAudioKey
-    ? store.state.audioItems[activeAudioKey]
-    : undefined;
+const audioItem = computed(() => {
+  const activeAudioKey = store.getters.ACTIVE_AUDIO_KEY;
+  return activeAudioKey ? store.state.audioItems[activeAudioKey] : undefined;
+});
 
-  const engineId = audioItem?.voice.engineId;
-  const styleId = audioItem?.voice.styleId;
+const characterInfo = computed(() => {
+  const engineId = audioItem.value?.voice.engineId;
+  const styleId = audioItem.value?.voice.styleId;
 
   if (
     engineId == undefined ||
@@ -68,19 +109,11 @@ const characterInfo = computed(() => {
   return store.getters.CHARACTER_INFO(engineId, styleId);
 });
 
-const styleInfo = computed(() => {
-  const activeAudioKey = store.getters.ACTIVE_AUDIO_KEY;
-
-  const audioItem = activeAudioKey
-    ? store.state.audioItems[activeAudioKey]
-    : undefined;
-
-  const styleId = audioItem?.voice.styleId;
-  const style = characterInfo.value?.metas.styles.find(
-    (style) => style.styleId === styleId,
-  );
-  return style;
-});
+const styleInfo = computed(() =>
+  characterInfo.value?.metas.styles.find(
+    (style) => style.styleId === audioItem.value?.voice.styleId,
+  ),
+);
 
 const characterName = computed(() => {
   // 初期化前・未選択時
@@ -96,11 +129,7 @@ const characterName = computed(() => {
 });
 
 const engineName = computed(() => {
-  const activeAudioKey = store.getters.ACTIVE_AUDIO_KEY;
-  const audioItem = activeAudioKey
-    ? store.state.audioItems[activeAudioKey]
-    : undefined;
-  const engineId = audioItem?.voice.engineId ?? store.state.engineIds[0];
+  const engineId = audioItem.value?.voice.engineId ?? store.state.engineIds[0];
   const engineManifest = store.state.engineManifests[engineId];
   const engineInfo = store.state.engineInfos[engineId];
   return engineManifest ? engineManifest.brandName : engineInfo.name;
@@ -109,197 +138,150 @@ const engineName = computed(() => {
 const portraitPath = computed(
   () => styleInfo.value?.portraitPath || characterInfo.value?.portraitPath,
 );
-const mouthPaths = computed(() => styleInfo.value?.mouthPaths);
-// 開いた口の絵。無い話者でも母音パーツがあれば『あ』を開閉用に使う。
-const mouthOpenPath = computed(
-  () => styleInfo.value?.mouthOpenPath ?? styleInfo.value?.mouthPaths?.a,
-);
-const blinkPath = computed(() => styleInfo.value?.blinkPath);
-const isMouthOpen = ref(false);
-const isBlinking = ref(false);
-const mouthShape = ref<MouthShape>("n");
-let mouthTimer: number | undefined;
-let blinkTimer: number | undefined;
 const isPlaying = computed(() => store.getters.NOW_PLAYING === true);
+const uiLocked = computed(() => store.getters.UI_LOCKED);
+// 「母音」は以前の設定値。今は立ち絵に『あいうえお』の口があれば自動で使う
+const lipSyncEnabled = computed(() => store.state.lipSyncMode !== "off");
 
-// 設定（設定 / オプション → 立ち絵と口パク）
-const lipSyncMode = computed<LipSyncMode>(() => store.state.lipSyncMode);
-const lipSyncSpeed = computed<LipSyncSpeed>(() => store.state.lipSyncSpeed);
-const lipSyncBlink = computed<LipSyncBlink>(() => store.state.lipSyncBlink);
-const lipSyncTimeline = computed<TimelineSource>(
-  () => store.state.lipSyncTimeline,
-);
-const lipSyncOptions = computed(() =>
-  resolveLipSyncOptions({
-    mode: lipSyncMode.value,
-    speed: lipSyncSpeed.value,
-    blink: lipSyncBlink.value,
-    timelineSource: lipSyncTimeline.value,
-  }),
-);
-const hasVowelParts = computed(() => {
-  const paths = mouthPaths.value;
-  return paths != undefined && Object.keys(paths).length > 0;
-});
-
-/**
- * 母音モードでは、母音パーツがあればそれを、無ければ従来の口パク画像を使う。
- * 口が閉じているときは通常の立ち絵に戻す。
- */
-const displayPortraitPath = computed(() => {
-  if (lipSyncMode.value === "off") return portraitPath.value;
-  if (isPlaying.value && isMouthOpen.value) {
-    if (lipSyncMode.value === "vowel") {
-      const part = mouthPaths.value?.[mouthShape.value];
-      if (part) return part;
-    }
-    if (mouthOpenPath.value) return mouthOpenPath.value;
-  }
-  if (!isPlaying.value && isBlinking.value && blinkPath.value)
-    return blinkPath.value;
-  return portraitPath.value;
-});
-
-// ASR で作ったタイムラインのキャッシュ（同じセリフの再生で再要求しない）
-const asrTimelineCache = new WeakMap<Blob, Map<string, MoraStep[]>>();
-let asrRequestId = 0;
-
-/** ASR タイムラインを取りに行く。取れなければ null（=推定タイムラインへ戻す）。 */
-async function loadAsrTimeline(
-  text: string,
-  audio: Blob,
-): Promise<MoraStep[] | null> {
-  const cached = asrTimelineCache.get(audio)?.get(text);
-  if (cached != undefined) return cached.length > 0 ? cached : null;
-  const activeKey = store.getters.ACTIVE_AUDIO_KEY;
-  const engineId = activeKey
-    ? store.state.audioItems[activeKey]?.voice.engineId
-    : undefined;
-  if (engineId == undefined) return null;
-  const info = store.state.engineInfos[engineId];
-  if (info == undefined) return null;
-  const endpoint = createEngineUrl({
-    ...info,
-    port: store.state.altPortInfos[engineId] ?? info.defaultPort,
+const endpoint = computed(() => {
+  const engineId = audioItem.value?.voice.engineId;
+  const engine =
+    engineId == undefined ? undefined : store.state.engineInfos[engineId];
+  if (engineId == undefined || engine == undefined) return undefined;
+  return createEngineUrl({
+    ...engine,
+    port: store.state.altPortInfos[engineId] ?? engine.defaultPort,
   });
-  // セリフを文字ごとに追う表示と同じ要求を共有する（ASR は音声ごとに 1 回）
-  const response: AsrTimelineResponse | null = await getAsrTimelineCached(
-    endpoint,
-    text,
-    audio,
-  );
-  if (response?.anchors == undefined) {
-    return null;
-  }
-  const steps = moraTimelineFromAnchors(response.anchors);
-  const cachedTimelines =
-    asrTimelineCache.get(audio) ?? new Map<string, MoraStep[]>();
-  cachedTimelines.set(text, steps);
-  asrTimelineCache.set(audio, cachedTimelines);
-  return steps;
+});
+const speakerUuid = computed(() => characterInfo.value?.metas.speakerUuid);
+
+const found = computed(() =>
+  endpoint.value == undefined || speakerUuid.value == undefined
+    ? undefined
+    : tachieInfo(endpoint.value, speakerUuid.value),
+);
+const info = computed(() =>
+  found.value === "unavailable" ? undefined : found.value,
+);
+watch(
+  // 話者一覧を読み直したときも取り直す（フォルダに置かれた PSD を拾う）
+  [endpoint, speakerUuid, characterInfo],
+  ([url, speaker]) => {
+    if (url == undefined || speaker == undefined) return;
+    void loadTachieInfo(url, speaker).catch(() => undefined);
+  },
+  { immediate: true },
+);
+
+const expression = computed(() => audioItem.value?.tachieExpression);
+const expressionOptions = computed(() => [
+  { label: "いつもの表情", value: "" },
+  ...expressionsOf(info.value).map(({ name }) => ({
+    label: name,
+    value: name,
+  })),
+]);
+function setExpression(value: string) {
+  const audioKey = store.getters.ACTIVE_AUDIO_KEY;
+  if (audioKey == undefined) return;
+  void store.actions.COMMAND_SET_TACHIE_EXPRESSION({
+    audioKey,
+    expression: value === "" ? undefined : value,
+  });
+}
+function openTachieDialog() {
+  void store.actions.SET_DIALOG_OPEN({ isTachieDialogOpen: true });
 }
 
+const puppet = shallowRef<TachiePuppet>();
+const tachieError = ref("");
+/** いま出している絵の元。読み込みを待つ間、別の話者の絵を残さないために見る。 */
+let shownSource = "";
+let loadId = 0;
+const imageSet = computed(() =>
+  imageSetOf(characterInfo.value, styleInfo.value),
+);
+watch(
+  [endpoint, speakerUuid, found, expression, imageSet],
+  async ([url, speaker, current, name, images]) => {
+    const id = ++loadId;
+    // PSD があるか分かるまで、別の絵を出さない
+    if (current == undefined && speaker != undefined) return;
+    const own = current === "unavailable" ? undefined : current;
+    const psd = own?.psd;
+    const source =
+      psd != undefined
+        ? `${url} ${speaker} ${psd.version}`
+        : JSON.stringify(images ?? "");
+    if (source !== shownSource) puppet.value = undefined;
+    tachieError.value = "";
+    try {
+      const document =
+        psd != undefined && url != undefined && speaker != undefined
+          ? await loadSpeakerPsd(url, speaker, psd.version)
+          : images != undefined
+            ? await loadPortraitImages(images)
+            : undefined;
+      if (id !== loadId) return;
+      shownSource = source;
+      puppet.value =
+        document &&
+        makePuppet(document, psd != undefined ? own : undefined, name);
+    } catch (error) {
+      if (id !== loadId) return;
+      puppet.value = undefined;
+      // 画像の組は <img> でそのまま出せるので、PSD のときだけ知らせる
+      if (psd != undefined)
+        tachieError.value = `立ち絵を読み込めませんでした: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  },
+  { immediate: true },
+);
+
+/** いま鳴っているセリフの、文字ごとの口の形と時刻。 */
+let timeline: MoraStep[] | undefined;
+let timelineId = 0;
+const useAsr = computed(
+  () =>
+    irodoriBackendInfo.value.features.timeline && usesAsrLipSync(store.state),
+);
 watch(
   [
     isPlaying,
-    mouthOpenPath,
-    lipSyncMode,
-    lipSyncSpeed,
-    lipSyncTimeline,
-    hasVowelParts,
     () => store.getters.ACTIVE_AUDIO_KEY,
+    useAsr,
+    // 生成しながら鳴らすときは、音声の全体が揃った所で測る
+    () => (isPlaying.value ? getPlaybackBlob() : undefined),
   ],
-  ([playing, mouth]) => {
-    const requestId = ++asrRequestId;
-    const audio = getPlaybackBlob();
-    if (mouthTimer != undefined) {
-      window.clearInterval(mouthTimer);
-      mouthTimer = undefined;
-    }
-    isMouthOpen.value = false;
-    mouthShape.value = "n";
-    if (!playing || lipSyncMode.value === "off") return;
-    if (lipSyncMode.value === "simple" && !mouth) return;
-
-    const options = lipSyncOptions.value;
-    const activeKey = store.getters.ACTIVE_AUDIO_KEY;
-    const text = activeKey
-      ? (store.state.audioItems[activeKey]?.text ?? "")
-      : "";
-    const driver = new LipSyncDriver(options, []);
-    // 音声の長さはデコード完了後に確定するので、pollごとに遅延生成する
-    let timelineBuilt = false;
-    const ensureTimeline = () => {
-      if (timelineBuilt || text === "") return;
-      // ASR のタイムラインが既にあればそれを最優先で使う
-      const asr =
-        lipSyncTimeline.value === "asr" && audio
-          ? asrTimelineCache.get(audio)?.get(text)
-          : undefined;
-      if (asr != undefined && asr.length > 0) {
-        driver.setTimeline(asr);
-        timelineBuilt = true;
-        return;
-      }
-      const duration = getAudioDurationSeconds();
-      if (duration <= 0) return;
-      driver.setTimeline(moraTimeline(text, duration));
-      timelineBuilt = true;
-    };
-    if (lipSyncTimeline.value === "asr" && text !== "" && audio) {
-      void loadAsrTimeline(text, audio).then((steps) => {
-        // 再生中のセリフが変わっていたら破棄する
-        if (requestId !== asrRequestId || steps == null) return;
-        driver.setTimeline(steps);
-        timelineBuilt = true;
-      });
-    }
-    mouthTimer = window.setInterval(() => {
-      ensureTimeline();
-      const level = store.getters.AUDIO_PLAYBACK_VOLUME();
-      const seconds =
-        store.getters.ACTIVE_AUDIO_ELEM_CURRENT_TIME_GETTER() ?? 0;
-      const frame = driver.update(level, seconds, performance.now());
-      isMouthOpen.value = frame.open;
-      mouthShape.value = frame.shape;
-    }, options.pollMs);
+  async ([playing, , asr, audio]) => {
+    const id = ++timelineId;
+    timeline = undefined;
+    const text = audioItem.value?.text ?? "";
+    if (
+      !playing ||
+      !asr ||
+      text === "" ||
+      audio == undefined ||
+      endpoint.value == undefined ||
+      !lipSyncEnabled.value
+    )
+      return;
+    // セリフを文字ごとに追う表示と同じ要求を共有する（ASR は音声ごとに 1 回）
+    const response = await getAsrTimelineCached(endpoint.value, text, audio);
+    if (id !== timelineId || response?.anchors == undefined) return;
+    timeline = moraTimelineFromAnchors(response.anchors);
   },
-  { immediate: true },
 );
-watch(
-  [blinkPath, isPlaying, lipSyncBlink],
-  ([blink, playing, blinkMode]) => {
-    if (blinkTimer != undefined) window.clearTimeout(blinkTimer);
-    isBlinking.value = false;
-    if (!blink || playing || blinkMode === "off") return;
-    const options = lipSyncOptions.value.blink;
-    if (options.durationMs <= 0) return;
-    const scheduler = new BlinkScheduler(
-      options.minMs,
-      options.maxMs,
-      options.durationMs,
-    );
-    // 瞬きは全体絵の差し替えなので、発話中は使わない
-    const tick = () => {
-      if (isPlaying.value) {
-        blinkTimer = window.setTimeout(tick, 200);
-        return;
-      }
-      isBlinking.value = scheduler.update(performance.now());
-      const wait = isBlinking.value
-        ? 40
-        : Math.max(120, 2200 + Math.random() * 3200);
-      blinkTimer = window.setTimeout(tick, wait);
-    };
-    blinkTimer = window.setTimeout(tick, 1200 + Math.random() * 2000);
-  },
-  { immediate: true },
-);
-onBeforeUnmount(() => {
-  ++asrRequestId;
-  if (mouthTimer != undefined) window.clearInterval(mouthTimer);
-  if (blinkTimer != undefined) window.clearTimeout(blinkTimer);
-});
+function currentTimeline(): readonly MoraStep[] | undefined {
+  // ASR を使うときは、測れるまで音量だけで動かす（文字数からの推定はずれる）
+  if (timeline == undefined && !useAsr.value && puppet.value?.mouth?.vowels) {
+    // 音声の長さはデコードが終わってから分かる
+    const duration = getAudioDurationSeconds();
+    const text = spokenText(audioItem.value?.text ?? "");
+    if (duration > 0 && text !== "") timeline = moraTimeline(text, duration);
+  }
+  return timeline;
+}
 
 const isInitializingSpeaker = computed(() => {
   const activeAudioKey = store.getters.ACTIVE_AUDIO_KEY;
@@ -351,6 +333,26 @@ const isMultipleEngine = computed(() => store.state.engineIds.length > 1);
     min-height: 0;
     flex: 1 1 auto;
     background: #fff;
+  }
+  .tachie-controls {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    width: 100%;
+    padding: 2px 6px;
+    color: #555;
+  }
+  .expression-select {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .tachie-error {
+    flex: 0 0 auto;
+    padding: 4px 8px;
+    color: #b3261e;
+    font-size: 0.75rem;
   }
   .character-credit {
     flex: 0 1 auto;

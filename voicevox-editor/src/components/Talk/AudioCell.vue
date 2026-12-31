@@ -174,7 +174,9 @@
             @click="adoptTake(take.id)"
           >
             <QIcon
-              :name="take.id === takeGroup.selectedTakeId ? 'star' : 'star_border'"
+              :name="
+                take.id === takeGroup.selectedTakeId ? 'star' : 'star_border'
+              "
               size="13px"
             />
           </button>
@@ -222,8 +224,8 @@
         :key="i"
         class="km-follow__ch"
         :class="{
-          'is-read': i < followRead,
-          'is-current': i === followCurrent,
+          'is-read': item.spoken && i < followRead,
+          'is-current': item.spoken && i === followCurrent,
         }"
         >{{ item.char }}</span
       >
@@ -427,7 +429,12 @@ async function fetchFollowTimeline(text: string): Promise<CharTime[] | null> {
 }
 
 watch(
-  [isPlayingThisCell, showPlaybackTextFollow],
+  // 生成しながら鳴らすときは、音声の全体が揃った所で測り直す
+  [
+    isPlayingThisCell,
+    showPlaybackTextFollow,
+    () => (isPlayingThisCell.value ? getPlaybackBlob() : undefined),
+  ],
   async ([playing, enabled]) => {
     const request = ++followRequest;
     cancelAnimationFrame(followFrame);
@@ -1038,8 +1045,7 @@ const readyForContextMenu = () => {
     textFieldSelection.selectionStart ?? audioTextBuffer.value.length;
   tagSelectionStart =
     textFieldSelection.selectionStart ?? audioTextBuffer.value.length;
-  tagSelectionEnd =
-    textFieldSelection.selectionEnd ?? tagSelectionStart;
+  tagSelectionEnd = textFieldSelection.selectionEnd ?? tagSelectionStart;
   const getMenuItemButton = (label: string) => {
     const item = baseContextMenuActions.value.find(
       (item) => item.label === label,
@@ -1228,7 +1234,11 @@ const appendTake = () => {
     flex-direction: column;
   }
 
-  &:not(:hover) .audio-cell-body > .q-input > .q-field__after > .q-btn:not(:focus):not(:active) {
+  &:not(:hover)
+    .audio-cell-body
+    > .q-input
+    > .q-field__after
+    > .q-btn:not(:focus):not(:active) {
     @include visually-hidden.visually-hidden;
   }
 

@@ -56,6 +56,7 @@ export async function irodoriSessionToken(
 
 export type IrodoriRequestInit = {
   method?: "GET" | "POST";
+  /** JSON にして送る。Blob は中身をそのまま送る。 */
   body?: unknown;
   timeoutMs?: number;
   /** 呼び出し側から中断するためのシグナル（ストリーミング再生の停止用）。 */
@@ -78,10 +79,18 @@ export async function irodoriRequest(
     await fetch(`${endpoint}${path}`, {
       method,
       headers: {
-        ...(body != undefined ? { "Content-Type": "application/json" } : {}),
+        ...(body != undefined
+          ? {
+              "Content-Type":
+                body instanceof Blob
+                  ? "application/octet-stream"
+                  : "application/json",
+            }
+          : {}),
         "X-Irodori-Session": token,
       },
-      body: body != undefined ? JSON.stringify(body) : undefined,
+      body:
+        body == undefined || body instanceof Blob ? body : JSON.stringify(body),
       signal:
         signal == undefined
           ? AbortSignal.timeout(timeoutMs)

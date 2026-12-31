@@ -22,6 +22,9 @@ importers:
       '@std/path':
         specifier: jsr:1.1.4
         version: '@jsr/std__path@1.1.4'
+      ag-psd:
+        specifier: 34.2.8
+        version: 34.2.8
       async-lock:
         specifier: 1.4.1
         version: 1.4.1
@@ -2236,6 +2239,9 @@ packages:
     resolution: {integrity: sha512-UVJyE9MttOsBQIDKw1skb9nAwQuR5wuGD3+82K6JgJlm/Y+KI92oNsMNGZCYdDsVtRHSak0pcV5Dno5+4jh9sw==}
     engines: {node: '>=0.4.0'}
     hasBin: true
+
+  ag-psd@34.2.8:
+    resolution: {integrity: sha512-iE/W/m8gOOncQUbSfs7CTZ6CK1yL7a43pXCyG9IRHPjQEpJ6A3hv5od3PgNnV9UIQ0uhvBQDiydbq+qcRcTz3w==}
 
   agent-base@6.0.2:
     resolution: {integrity: sha512-RZNwNclF7+MS/8bDg70amg32dyeZGZxiDuQmZxKLAlQjr3jGyLx+4Kkk58UO7D2QdgFIQCovuSuZESne6RG6XQ==}
@@ -4554,6 +4560,9 @@ packages:
 
   pako@1.0.11:
     resolution: {integrity: sha512-4hLB8Py4zZce5s4yd9XzopqwVv/yGNhV1Bl8NTmCq1763HeK2+EwVTv+leGeL13Dnh2wfbqowVPXCIO0z4taYw==}
+
+  pako@2.1.0:
+    resolution: {integrity: sha512-w+eufiZ1WuJYgPXbV/PO3NCMEc3xqylkKHzp8bxp1uW4qaSNQUkwmLLEc3kKsfz8lpV1F8Ht3U1Cm+9Srog2ug==}
 
   parent-module@1.0.1:
     resolution: {integrity: sha512-GQ2EWRpQV8/o+Aw8YqtfZZPfNRWZYkbidE9k5rpl/hC3vtHHBfGm2Ifi6qWV+coDGkrUKZAxE3Lot5kcsRlh+g==}
@@ -7971,6 +7980,11 @@ snapshots:
 
   acorn@8.16.0: {}
 
+  ag-psd@34.2.8:
+    dependencies:
+      base64-js: 1.5.1
+      pako: 2.1.0
+
   agent-base@6.0.2:
     dependencies:
       debug: 4.4.3
@@ -10703,6 +10717,8 @@ snapshots:
   package-json-from-dist@1.0.1: {}
 
   pako@1.0.11: {}
+
+  pako@2.1.0: {}
 
   parent-module@1.0.1:
     dependencies:

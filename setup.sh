@@ -6,7 +6,8 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 使い方: ./setup.sh [オプション]
-  --backend auto|cuda|cpu   使う計算方法（既定: auto。NVIDIA の GPU があれば cuda）
+  --backend auto|cuda|cpu|rocm   使う計算方法（既定: auto。NVIDIA の GPU があれば cuda）
+                            rocm は AMD の GPU 用（試験中。auto では選ばれない）
   --engine-only             画面（Node.js とエディタ）を入れない。コマンドラインだけで使うとき
   --trt                     TensorRT も入れる（NVIDIA の使用許諾への同意が要る）
   --accept-trt-license      TensorRT の使用許諾に同意済みとして、確認を出さない
@@ -52,7 +53,10 @@ fi
 case "$BACKEND" in
   cuda) TORCH_INDEX=cu128 ;;
   cpu) TORCH_INDEX=cpu ;;
-  *) fail "--backend は auto / cuda / cpu のどれかです（$BACKEND）" ;;
+  rocm)
+    TORCH_INDEX=rocm7.0  # ほかと同じ 2.10.0 の torch・torchaudio・torchvision がそろっている版
+    [ -e /dev/kfd ] || fail "AMD の GPU（/dev/kfd）が見つかりません。amdgpu のドライバを確かめてください" ;;
+  *) fail "--backend は auto / cuda / cpu / rocm のどれかです（$BACKEND）" ;;
 esac
 [ "$WITH_TRT" = 0 ] || [ "$BACKEND" = cuda ] || fail "TensorRT には NVIDIA の GPU が要ります"
 
@@ -130,7 +134,9 @@ if [ "$ENGINE_ONLY" = 0 ]; then
 fi
 
 step "モデルを取得して、動くか確かめる"
-"$PY" "$BOX/tools/prepare.py" --backend "$BACKEND"
+# ROCm 版の PyTorch は、AMD の GPU を cuda という名前で扱う。kataribe のエンジン名も cuda のまま。
+ENGINE="$BACKEND"; [ "$BACKEND" != rocm ] || ENGINE=cuda
+"$PY" "$BOX/tools/prepare.py" --backend "$ENGINE"
 "$PY" "$BOX/tools/generate_runtime_licenses.py" || echo "（ライブラリのライセンス一覧は作れませんでした。使うのに支障はありません）"
 
 printf '\n\033[32mセットアップが終わりました。\033[0m\n'

@@ -1,14 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  BlinkScheduler,
-  LipSyncDriver,
-  LIP_SYNC_SPEED_PRESETS,
-  flapWindows,
-  inSpans,
+  createVolumeEnvelope,
   moraTimeline,
   moraTimelineFromAnchors,
-  resolveLipSyncOptions,
-  speechSpans,
   vowelAt,
   vowelOf,
 } from "@/helpers/portraitLipSync";
@@ -82,110 +76,6 @@ describe("vowelAt", () => {
   });
 });
 
-describe("LipSyncDriver", () => {
-  const options = resolveLipSyncOptions({
-    mode: "vowel",
-    speed: "normal",
-    blink: "off",
-  });
-
-  it("口パクなしのときは常に閉じている", () => {
-    const driver = new LipSyncDriver(
-      resolveLipSyncOptions({ mode: "off", speed: "fast", blink: "off" }),
-      moraTimeline("あいう", 3),
-    );
-    const frame = driver.update(0.5, 0.1, 0);
-    expect(frame).toEqual({ shape: "n", open: false });
-  });
-
-  it("簡易モードもタイムラインの窓で開閉する", () => {
-    const driver = new LipSyncDriver(
-      resolveLipSyncOptions({ mode: "simple", speed: "fast", blink: "off" }),
-      moraTimeline("あいう", 3),
-    );
-    // 窓の中でもレベルが床(closeThreshold)未満なら開かない
-    expect(driver.update(0.0001, 0.1, 0).open).toBe(false);
-    expect(driver.update(0.4, 0.1, 100)).toEqual({ shape: "a", open: true });
-    // モーラの切れ目（閉じている時間）では閉じる
-    expect(driver.update(0.4, 0.98, 200).open).toBe(false);
-    // 次のモーラの窓に入ればまた開く
-    expect(driver.update(0.4, 1.0, 300).open).toBe(true);
-  });
-
-  it("母音モードはタイムラインの母音を返す", () => {
-    const timeline = moraTimeline("あいう", 3);
-    const driver = new LipSyncDriver(options, timeline);
-    expect(driver.update(0.4, 0.2, 0).shape).toBe("a");
-    expect(driver.update(0.4, 1.5, 200).shape).toBe("i");
-    expect(driver.update(0.4, 2.5, 400).shape).toBe("u");
-  });
-
-  it("無音になると閉じて n に戻る", () => {
-    const driver = new LipSyncDriver(options, moraTimeline("あ", 1));
-    driver.update(0.4, 0.2, 0);
-    const closed = driver.update(0, 0.2, 500);
-    expect(closed).toEqual({ shape: "n", open: false });
-  });
-
-  it("タイムラインが無くても開閉だけは動く", () => {
-    const driver = new LipSyncDriver(options, []);
-    const frame = driver.update(0.4, 0.2, 0);
-    expect(frame.open).toBe(true);
-    expect(frame.shape).toBe("a");
-  });
-});
-
-describe("BlinkScheduler", () => {
-  it("指定間隔と長さで瞬きする", () => {
-    const scheduler = new BlinkScheduler(1000, 1000, 100, () => 0);
-    expect(scheduler.update(500)).toBe(false);
-    expect(scheduler.update(1000)).toBe(true);
-    expect(scheduler.update(1090)).toBe(true);
-    expect(scheduler.update(1200)).toBe(false);
-  });
-
-  it("なし設定では瞬きしない", () => {
-    const scheduler = new BlinkScheduler(0, 0, 0, () => 0);
-    expect(scheduler.update(10_000)).toBe(false);
-  });
-});
-
-describe("resolveLipSyncOptions", () => {
-  it("速度プリセットを数値へ展開する", () => {
-    const resolved = resolveLipSyncOptions({
-      mode: "vowel",
-      speed: "max",
-      blink: "often",
-    });
-    expect(resolved.pollMs).toBe(LIP_SYNC_SPEED_PRESETS.max.pollMs);
-    expect(resolved.releaseMs).toBe(LIP_SYNC_SPEED_PRESETS.max.releaseMs);
-    expect(resolved.blink.durationMs).toBeGreaterThan(0);
-    expect(resolved.openThreshold).toBeGreaterThan(resolved.closeThreshold);
-  });
-});
-
-describe("speechSpans", () => {
-  it("短い隙間は連結し、長い無音は分ける", () => {
-    const timeline = [
-      { mora: "あ", vowel: "a" as const, start: 0, end: 0.2 },
-      { mora: "い", vowel: "i" as const, start: 0.25, end: 0.45 },
-      { mora: "、", vowel: "n" as const, start: 1.0, end: 1.2 },
-    ];
-    const spans = speechSpans(timeline, 0.08);
-    expect(spans).toHaveLength(2);
-    expect(spans[0]).toEqual({ start: 0, end: 0.45 });
-    expect(spans[1]).toEqual({ start: 1.0, end: 1.2 });
-    expect(inSpans(spans, 0.1)).toBe(true);
-    expect(inSpans(spans, 0.5)).toBe(false);
-    expect(inSpans(spans, 1.1)).toBe(true);
-  });
-
-  it("空のタイムラインでは区間を作らない", () => {
-    expect(speechSpans([])).toEqual([]);
-    expect(inSpans([], 1)).toBe(false);
-  });
-});
-
 describe("moraTimelineFromAnchors", () => {
   it("ASRの文字時刻をモーラへ変換し、拗音・長音を畳む", () => {
     const anchors = [
@@ -217,102 +107,33 @@ describe("moraTimelineFromAnchors", () => {
   });
 });
 
-describe("LipSyncDriver (タイムライン基準)", () => {
-  const options = resolveLipSyncOptions({
-    mode: "simple",
-    speed: "fast",
-    blink: "normal",
-    timelineSource: "mora",
-  });
-
-  it("簡易モードでもタイムラインの発話区間でだけ口を開く", () => {
-    const timeline = moraTimeline("あいうえお", 1.0);
-    const driver = new LipSyncDriver(options, timeline);
-    // 開いた瞬間はゲートのヒステリシスで開かない（level がしきい値未満）
-    expect(driver.update(0, 0.1, 0).open).toBe(false);
-    expect(driver.update(0.5, 0.11, 20)).toEqual({ shape: "a", open: true });
-    // 発話区間の外（末尾の余白）では閉じる
-    const tail = timeline[timeline.length - 1].end + 0.5;
-    for (let time = 40; time < 400; time += 20) driver.update(0.5, 1.0, time);
-    expect(driver.update(0.5, tail, 420).open).toBe(false);
-  });
-
-  it("タイムラインが無いときは音量だけで開閉する（従来動作）", () => {
-    const driver = new LipSyncDriver(options, []);
-    expect(driver.update(0.5, 0.1, 0).open).toBe(true);
-    expect(driver.update(0, 0.2, 30).open).toBe(true); // release中は開いたまま
-    expect(driver.update(0, 0.3, 5000).open).toBe(false);
+describe("読みの分からない文字", () => {
+  it("漢字は閉じた口と決めつけず、長さは 2 モーラ弱で数える", () => {
+    const [kanji, kana, stop] = moraTimeline("今は。", 3.6);
+    expect(kanji.vowel).toBeUndefined();
+    expect(kanji.end - kanji.start).toBeCloseTo(1.8, 3);
+    expect(kana.vowel).toBe("a");
+    expect(stop.vowel).toBe("n");
+    const [first, last] = moraTimelineFromAnchors([
+      { char: "今", start: 0, end: 0.3 },
+      { char: "、", start: 0.3, end: 0.5 },
+    ]);
+    expect([first.vowel, last.vowel]).toEqual([undefined, "n"]);
   });
 });
 
-describe("flapWindows", () => {
-  it("モーラごとに開閉の窓を作り、終わりに閉じる時間を残す", () => {
-    const timeline = [
-      { mora: "あ", vowel: "a" as const, start: 0, end: 0.2 },
-      { mora: "い", vowel: "i" as const, start: 0.2, end: 0.4 },
-      { mora: "う", vowel: "u" as const, start: 0.4, end: 0.45 },
+describe("createVolumeEnvelope", () => {
+  it("preserves silence, opposite-phase stereo and the final partial frame", () => {
+    const channels = [
+      new Float32Array([0, 0, 0.5, -0.5, 0.25]),
+      new Float32Array([0, 0, -0.5, 0.5, -0.25]),
     ];
-    const windows = flapWindows(timeline, 0.06, 0.06);
-    expect(windows).toHaveLength(3);
-    expect(windows[0]).toEqual({ start: 0, end: 0.14 });
-    // 最後のモーラは短いので、モーラ長ぶんだけ開く（窓はモーラからはみ出さない）
-    expect(windows[2].end - windows[2].start).toBeCloseTo(0.05, 5);
-    expect(inSpans(windows, 0.17)).toBe(false); // 窓の間は閉じている
-  });
-});
-
-describe("LipSyncDriver 簡易モードのリズム", () => {
-  it("モーラごとに開閉し、口の開閉回数がモーラ数と一致する", () => {
-    const timeline = moraTimeline("あいうえお", 1.0);
-    const options = resolveLipSyncOptions({
-      mode: "simple",
-      speed: "normal",
-      blink: "off",
-      timelineSource: "mora",
-    });
-    const driver = new LipSyncDriver(options, timeline);
-    let transitions = 0;
-    let previous = false;
-    const stepMs = 10;
-    for (let ms = 0; ms <= 2000; ms += stepMs) {
-      const seconds = ms / 1000;
-      const frame = driver.update(0.4, seconds, ms);
-      if (frame.open !== previous) transitions++;
-      previous = frame.open;
-    }
-    // 5モーラ → 開いて閉じるで 約10回（両端のぶん多少ずれる）
-    expect(transitions).toBeGreaterThanOrEqual(8);
-    expect(transitions).toBeLessThanOrEqual(12);
-  });
-});
-
-describe("ASRの認識漏れと再生時刻", () => {
-  it.each(["simple", "vowel"] as const)(
-    "%s: 認識漏れは音量で補い、無音では閉じる",
-    (mode) => {
-      const driver = new LipSyncDriver(
-        resolveLipSyncOptions({
-          mode,
-          speed: "fast",
-          blink: "off",
-          timelineSource: "asr",
-        }),
-        [
-          { mora: "あ", vowel: "a", start: 0, end: 0.3 },
-          { mora: "い", vowel: "i", start: 1, end: 1.3 },
-        ],
-      );
-      expect(driver.update(0.4, 0.5, 0).open).toBe(true);
-      expect(driver.update(0, 0.6, 500).open).toBe(false);
-      expect(driver.update(0.4, 1.5, 1000).open).toBe(true);
-    },
-  );
-  it("120ms先読みせず短い発話も実際の時刻で開く", () => {
-    const driver = new LipSyncDriver(
-      resolveLipSyncOptions({ mode: "simple", speed: "fast", blink: "off" }),
-      [{ mora: "あ", vowel: "a", start: 0.5, end: 0.6 }],
-    );
-    expect(driver.update(0.4, 0.4, 0).open).toBe(false);
-    expect(driver.update(0.4, 0.51, 110).open).toBe(true);
+    const audio = {
+      sampleRate: 100,
+      length: 5,
+      numberOfChannels: 2,
+      getChannelData: (channel: number) => channels[channel],
+    } as AudioBuffer;
+    expect([...createVolumeEnvelope(audio)]).toEqual([0, 0.5, 0.25]);
   });
 });

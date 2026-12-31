@@ -1,13 +1,8 @@
 /**
- * 立ち絵の口パク制御。
+ * 立ち絵の口パクに使う、音量・設定・母音の時刻。
  *
- * 2段階の精度を扱う。
- * - simple: 通常/口パクの2枚（全体立ち絵）を開閉で切り替える。切り替え速度は可変。
- * - vowel : あいうえおの口パーツがある場合に、母音ごとに切り替える。
- *
- * 母音の時刻は「タイムライン」で与える。タイムラインは音声の長さとセリフから
- * モーラ数比例で作れるため、ASRや強制アラインメントが無くても動く。
- * 音量（RMSエンベロープ）は口の開き具合に使い、母音は形の選択に使う。
+ * 口の開き具合は音量で決める。『あいうえお』の口がある立ち絵では、開いている間の形を母音の時刻から選ぶ。
+ * どの絵をいつ出すかは domain/tachie/motion.ts が決める。
  */
 
 /** 20ms のRMSエンベロープ。音声の追加ルーティングはしない。 */
@@ -23,6 +18,17 @@ export const TIMELINE_SOURCE_LABELS: Record<TimelineSource, string> = {
   asr: "ASR（発話時刻から）",
 };
 
+/**
+ * 口パクに ASR で測った発話時刻を使うか。
+ * セリフの文字ごとの表示が同じ時刻を測るので、表示がオンなら口もそれに合わせる。
+ */
+export function usesAsrLipSync(settings: {
+  lipSyncTimeline: TimelineSource;
+  showPlaybackTextFollow: boolean;
+}): boolean {
+  return settings.lipSyncTimeline === "asr" || settings.showPlaybackTextFollow;
+}
+
 /** n = 口を閉じた状態（無音・鼻音・促音） */
 export type MouthShape = "n" | "a" | "i" | "u" | "e" | "o";
 
@@ -35,109 +41,32 @@ export const MOUTH_SHAPES: readonly MouthShape[] = [
   "o",
 ];
 
-/** 切り替え速度のプリセット。数値は口パクの判定間隔と閉じるまでの猶予(ms)。 */
+/**
+ * 口の動きの速さ。
+ * holdMs は口の形を変えてから次に変えるまでの最短、flutter は 1 音ごとの細かい開閉をどれだけ付けるか。
+ */
 export type LipSyncSpeed = "slow" | "normal" | "fast" | "max";
 
 export const LIP_SYNC_SPEED_PRESETS: Record<
   LipSyncSpeed,
-  {
-    pollMs: number;
-    releaseMs: number;
-    vowelHoldMs: number;
-    /** 簡易立ち絵で、モーラとモーラの間で口を閉じている時間。 */
-    flapGapMs: number;
-    label: string;
-  }
+  { holdMs: number; flutter: number; label: string }
 > = {
-  slow: {
-    pollMs: 100,
-    releaseMs: 220,
-    vowelHoldMs: 140,
-    flapGapMs: 100,
-    label: "ゆっくり",
-  },
-  normal: {
-    pollMs: 40,
-    releaseMs: 80,
-    vowelHoldMs: 90,
-    flapGapMs: 65,
-    label: "標準",
-  },
-  fast: {
-    pollMs: 24,
-    releaseMs: 50,
-    vowelHoldMs: 60,
-    flapGapMs: 40,
-    label: "速い",
-  },
-  max: {
-    pollMs: 16,
-    releaseMs: 30,
-    vowelHoldMs: 45,
-    flapGapMs: 25,
-    label: "最速",
-  },
+  slow: { holdMs: 120, flutter: 0.1, label: "ゆっくり" },
+  normal: { holdMs: 55, flutter: 0.4, label: "標準" },
+  fast: { holdMs: 35, flutter: 0.7, label: "速い" },
+  max: { holdMs: 0, flutter: 1, label: "最速" },
 };
 
 export type LipSyncBlink = "off" | "normal" | "often";
 
 export const LIP_SYNC_BLINK_PRESETS: Record<
   LipSyncBlink,
-  { minMs: number; maxMs: number; durationMs: number; label: string }
+  { minMs: number; maxMs: number; closedMs: number; label: string }
 > = {
-  off: { minMs: 0, maxMs: 0, durationMs: 0, label: "なし" },
-  normal: { minMs: 2200, maxMs: 5400, durationMs: 160, label: "標準" },
-  often: { minMs: 1200, maxMs: 2800, durationMs: 110, label: "多め" },
+  off: { minMs: 0, maxMs: 0, closedMs: 0, label: "なし" },
+  normal: { minMs: 2200, maxMs: 5400, closedMs: 110, label: "標準" },
+  often: { minMs: 1200, maxMs: 2800, closedMs: 90, label: "多め" },
 };
-
-export type LipSyncOptions = {
-  mode: LipSyncMode;
-  speed: LipSyncSpeed;
-  blink: LipSyncBlink;
-  /** タイムラインの作り方（設定で切り替え）。 */
-  timelineSource?: TimelineSource;
-  /** 口を開き始めるRMS。 */
-  openThreshold?: number;
-  /** 閉じる側のしきい値（ヒステリシス）。 */
-  closeThreshold?: number;
-};
-
-export type ResolvedLipSyncOptions = {
-  mode: LipSyncMode;
-  timelineSource: TimelineSource;
-  pollMs: number;
-  releaseMs: number;
-  vowelHoldMs: number;
-  /** 簡易立ち絵でモーラの切れ目に口を閉じる時間(ms)。 */
-  flapGapMs: number;
-  openThreshold: number;
-  closeThreshold: number;
-  blink: { minMs: number; maxMs: number; durationMs: number };
-};
-
-export function resolveLipSyncOptions(
-  options: LipSyncOptions,
-): ResolvedLipSyncOptions {
-  const speed =
-    LIP_SYNC_SPEED_PRESETS[options.speed] ?? LIP_SYNC_SPEED_PRESETS.normal;
-  const blink =
-    LIP_SYNC_BLINK_PRESETS[options.blink] ?? LIP_SYNC_BLINK_PRESETS.normal;
-  return {
-    mode: options.mode,
-    timelineSource: options.timelineSource ?? "mora",
-    pollMs: speed.pollMs,
-    releaseMs: speed.releaseMs,
-    vowelHoldMs: speed.vowelHoldMs,
-    flapGapMs: speed.flapGapMs,
-    openThreshold: options.openThreshold ?? 0.015,
-    closeThreshold: options.closeThreshold ?? 0.008,
-    blink: {
-      minMs: blink.minMs,
-      maxMs: blink.maxMs,
-      durationMs: blink.durationMs,
-    },
-  };
-}
 
 export function createVolumeEnvelope(audio: AudioBuffer): Float32Array {
   const frameSize = Math.max(
@@ -157,29 +86,6 @@ export function createVolumeEnvelope(audio: AudioBuffer): Float32Array {
     }
   }
   return levels;
-}
-
-/** しきい値とヒステリシスで「今しゃべっているか」を判定する。 */
-export class MouthGate {
-  private lastVoiceTime = -Infinity;
-  private opened = false;
-
-  constructor(
-    private openThreshold = 0.015,
-    private closeThreshold = 0.008,
-    private releaseMs = 80,
-  ) {}
-
-  update(level: number, timeMs: number): boolean {
-    const threshold = this.opened ? this.closeThreshold : this.openThreshold;
-    if (level >= threshold) this.lastVoiceTime = timeMs;
-    this.opened = timeMs - this.lastVoiceTime < this.releaseMs;
-    return this.opened;
-  }
-
-  get isOpen(): boolean {
-    return this.opened;
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -228,10 +134,19 @@ export function vowelOf(char: string): MouthShape | undefined {
 
 export type MoraStep = {
   mora: string;
-  vowel: MouthShape;
+  /** 漢字など、文字から読みが分からなければ undefined。 */
+  vowel: MouthShape | undefined;
   start: number;
   end: number;
 };
+
+/** 声に出さない文字。口を閉じる。 */
+function isPause(char: string): boolean {
+  return /[\p{P}\p{S}\p{Z}]/u.test(char);
+}
+
+/** 漢字 1 字の読みの長さは平均で 2 モーラ弱。 */
+const KANJI_WEIGHT = 1.8;
 
 /** 母音の時間配分に使う重み。小書きかなは前のモーラへ合成する。 */
 const MORA_WEIGHTS: Record<string, number> = {
@@ -251,14 +166,15 @@ const MORA_WEIGHTS: Record<string, number> = {
  *
  * ASRやアラインメント無しでも「あいうえお」を切り替えられるようにするための
  * 簡易配分。モーラ数を数えて発話時間を比例配分するだけなので、実際の発話と
- * 数十ミリ秒ずれることはあるが、口パクとしては十分目立たない。
+ * 実際より早い・遅い所は出る。
  */
 export function moraTimeline(
   text: string,
   durationSeconds: number,
 ): MoraStep[] {
   const chars = [...text].filter((char) => char.trim() !== "");
-  const slots: { mora: string; vowel: MouthShape; weight: number }[] = [];
+  const slots: { mora: string; vowel: MoraStep["vowel"]; weight: number }[] =
+    [];
 
   for (const char of chars) {
     const kana = toHiragana(char);
@@ -278,7 +194,13 @@ export function moraTimeline(
     }
     const vowel = vowelOf(char);
     if (vowel == undefined) {
-      slots.push({ mora: char, vowel: "n", weight: MORA_WEIGHTS[kana] ?? 0.7 });
+      slots.push({
+        mora: char,
+        vowel: isPause(char) ? "n" : undefined,
+        weight:
+          MORA_WEIGHTS[kana] ??
+          (/\p{Script=Han}/u.test(char) ? KANJI_WEIGHT : 0.7),
+      });
       continue;
     }
     slots.push({ mora: char, vowel, weight: MORA_WEIGHTS[kana] ?? 1 });
@@ -327,7 +249,7 @@ export function moraTimelineFromAnchors(
     }
     steps.push({
       mora: anchor.char,
-      vowel: vowelOf(anchor.char) ?? "n",
+      vowel: vowelOf(anchor.char) ?? (isPause(anchor.char) ? "n" : undefined),
       start: Number(anchor.start.toFixed(4)),
       end: Number(anchor.end.toFixed(4)),
     });
@@ -349,209 +271,4 @@ export function vowelAt(
     if (seconds >= step.start && seconds < step.end) return step.vowel;
   }
   return undefined;
-}
-
-export type SpeechSpan = { start: number; end: number };
-
-/**
- * モーラの並びから「声が出ている区間」を作る。
- *
- * 短い隙間（促音・無音の切れ目）は連結するので、口パクは飛び飛びにならない。
- * これがタイムライン基準の開閉スケジュールになる。
- */
-export function speechSpans(
-  timeline: readonly MoraStep[],
-  gapSeconds = 0.08,
-): SpeechSpan[] {
-  const spans: SpeechSpan[] = [];
-  for (const step of timeline) {
-    const last = spans[spans.length - 1];
-    if (last && step.start - last.end <= gapSeconds) {
-      last.end = Math.max(last.end, step.end);
-      continue;
-    }
-    spans.push({ start: step.start, end: step.end });
-  }
-  return spans;
-}
-
-/**
- * モーラごとの「口を開いている窓」を作る。
- *
- * 簡易立ち絵（通常/口パクの2枚）でもタイムライン基準で開閉させるため、
- * 1モーラ=1回の開閉になるよう、モーラの終わりに少しだけ閉じる時間を作る。
- * 閉じている時間は速度設定（速いほど短い）で変わる。
- */
-export function flapWindows(
-  timeline: readonly MoraStep[],
-  gapSeconds = 0.065,
-  minOpenSeconds = 0.06,
-): SpeechSpan[] {
-  const windows: SpeechSpan[] = [];
-  for (const step of timeline) {
-    const duration = Math.max(0, step.end - step.start);
-    const open = Math.max(
-      Math.min(minOpenSeconds, duration),
-      duration - gapSeconds,
-    );
-    const end = step.start + Math.min(duration, open);
-    const previous = windows[windows.length - 1];
-    if (previous && previous.end >= end) continue; // 短いモーラは前の窓へ吸収
-    windows.push({ start: step.start, end });
-  }
-  return windows;
-}
-
-/** 指定時刻が発話区間の中かどうか。 */
-export function inSpans(
-  spans: readonly SpeechSpan[],
-  seconds: number,
-): boolean {
-  for (const span of spans) {
-    if (seconds >= span.start && seconds < span.end) return true;
-  }
-  return false;
-}
-
-// ---------------------------------------------------------------------------
-// ドライバ
-// ---------------------------------------------------------------------------
-
-export type LipSyncFrame = {
-  shape: MouthShape;
-  open: boolean;
-};
-
-/**
- * 音量とタイムラインから、その瞬間に表示すべき口の形を決める。
- * 表示側はこの結果を画像の選択に使う。
- */
-export class LipSyncDriver {
-  private gate: MouthGate;
-  private options: ResolvedLipSyncOptions;
-  private lastVowel: MouthShape = "n";
-  private lastVowelAt = -Infinity;
-  private spans: SpeechSpan[] = [];
-  private windows: SpeechSpan[] = [];
-
-  constructor(
-    options: ResolvedLipSyncOptions,
-    private timeline: readonly MoraStep[] = [],
-  ) {
-    this.options = options;
-    this.gate = new MouthGate(
-      options.openThreshold,
-      options.closeThreshold,
-      options.releaseMs,
-    );
-    this.spans = speechSpans(timeline);
-    this.windows = flapWindows(timeline, options.flapGapMs / 1000);
-  }
-
-  setOptions(options: ResolvedLipSyncOptions): void {
-    this.options = options;
-    this.gate = new MouthGate(
-      options.openThreshold,
-      options.closeThreshold,
-      options.releaseMs,
-    );
-    this.windows = flapWindows(this.timeline, options.flapGapMs / 1000);
-  }
-
-  setTimeline(timeline: readonly MoraStep[]): void {
-    if (this.timeline === timeline) return;
-    this.timeline = timeline;
-    this.spans = speechSpans(timeline);
-    this.windows = flapWindows(timeline, this.options.flapGapMs / 1000);
-    this.lastVowel = "n";
-    this.lastVowelAt = -Infinity;
-  }
-
-  get pollMs(): number {
-    return this.options.pollMs;
-  }
-
-  /**
-   * @param level 現在のRMS
-   * @param seconds 音声の再生位置(秒)
-   * @param timeMs performance.now() などの単調時刻
-   *
-   * ASRの認識漏れ区間では音量にフォールバックする。
-   * 音量はその中での微調整（無音のフレームで開かない）に使うので、
-   * 簡易立ち絵でもモーラのリズムどおりに開閉する。
-   */
-  update(level: number, seconds: number, timeMs: number): LipSyncFrame {
-    if (this.options.mode === "off") return { shape: "n", open: false };
-    const position = seconds;
-    const outsideAsr =
-      this.options.timelineSource === "asr" && !inSpans(this.spans, position);
-    const voiced = this.gate.update(level, timeMs);
-
-    if (this.options.mode === "simple") {
-      // 簡易立ち絵: モーラごとの窓で開閉する（タイムライン基準）。
-      // タイムラインが無いときだけ音量だけで動かす。
-      const open =
-        this.windows.length === 0 || outsideAsr
-          ? voiced
-          : inSpans(this.windows, position) &&
-            level >= this.options.closeThreshold;
-      this.lastVowel = open ? "a" : "n";
-      this.lastVowelAt = open ? timeMs : -Infinity;
-      return { shape: open ? "a" : "n", open };
-    }
-
-    const inSpeech = this.spans.length === 0 || inSpans(this.spans, position);
-    if (!voiced || (!inSpeech && !outsideAsr)) {
-      this.lastVowel = "n";
-      this.lastVowelAt = -Infinity;
-      return { shape: "n", open: false };
-    }
-
-    const vowel = vowelAt(this.timeline, seconds) ?? "a";
-    // 切り替えが細かすぎるとチラつくので、最短保持時間を設ける
-    if (
-      vowel !== this.lastVowel &&
-      timeMs - this.lastVowelAt < this.options.vowelHoldMs
-    ) {
-      return {
-        shape: this.lastVowel === "n" ? "a" : this.lastVowel,
-        open: true,
-      };
-    }
-    if (vowel !== this.lastVowel) this.lastVowelAt = timeMs;
-    this.lastVowel = vowel;
-    return { shape: vowel, open: true };
-  }
-}
-
-/** 瞬きのタイミングを決める。update() が true を返したら目を閉じる。 */
-export class BlinkScheduler {
-  private nextAt = Infinity;
-  private closeUntil = -Infinity;
-
-  constructor(
-    private minMs: number,
-    private maxMs: number,
-    private durationMs: number,
-    private random: () => number = Math.random,
-  ) {
-    this.schedule(0);
-  }
-
-  private schedule(now: number): void {
-    if (this.durationMs <= 0 || this.maxMs <= 0) {
-      this.nextAt = Infinity;
-      return;
-    }
-    this.nextAt = now + this.minMs + this.random() * (this.maxMs - this.minMs);
-  }
-
-  update(timeMs: number): boolean {
-    if (timeMs >= this.closeUntil) this.closeUntil = -Infinity;
-    if (timeMs >= this.nextAt && this.closeUntil === -Infinity) {
-      this.closeUntil = timeMs + this.durationMs;
-      this.schedule(this.closeUntil);
-    }
-    return timeMs < this.closeUntil;
-  }
 }

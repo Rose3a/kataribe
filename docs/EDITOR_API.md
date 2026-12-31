@@ -190,6 +190,19 @@ Invoke-RestMethod "$Base/user_dict"
 - キャプションは「落ち着いた男性の声で、低めのトーンでゆっくり読み上げてください。」のような
   「〜の声で、〜読み上げてください」の形が効きやすい（体言止めの説明文は効きにくい）。
 
+## 立ち絵
+
+話者ファイルの隣に `<名前>.psd`・`.pfv`・`.tachie.json`・`.tachie.txt`・`.icon.png` として保存する。`speaker` は `/speakers` の `speaker_uuid`。どれもセッショントークンが要る。話者ファイルの無い話者は 404。
+
+| 用途 | メソッド | パス | 内容 |
+| --- | --- | --- | --- |
+| 情報 | GET | `/irodori/tachie?speaker=...` | `{"psd": {"version", "bytes", "name"} か null, "config", "pfv", "readme", "hasIcon", "hasPortrait"}` |
+| PSD 本体 | GET | `/irodori/tachie/psd?speaker=...` | PSD のバイト列 |
+| PSD を付ける | POST | `/irodori/tachie/psd?speaker=...&name=...&entry=...` | 本文は PSD か ZIP のバイト列（512MB まで）。ZIP に PSD が 2 つ以上あり `entry` が無ければ、何も変えずに `{"choices": [...]}` を返す |
+| 着せ替え・表情の保存 | POST | `/irodori/tachie/save` | `{"speaker", "config"?, "pfv"?}` |
+| アイコン | POST | `/irodori/tachie/icon` | `{"speaker", "icon": PNG の data URL}` |
+| 外す | POST | `/irodori/tachie/delete` | `{"speaker"}`。切り抜いたアイコンも消し、元のアイコンに戻す |
+
 ## エラー
 
 | ステータス | 意味 | 本文 |

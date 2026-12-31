@@ -56,6 +56,7 @@ export const audioItemSchema = z.object({
   query: audioQuerySchema.optional(),
   presetKey: presetKeySchema.optional(),
   morphingInfo: morphingInfoSchema.optional(),
+  tachieExpression: z.string().max(500).optional(),
   // prettier-ignore
   irodori: z.object({
     seed: z.number().nullable().optional(),

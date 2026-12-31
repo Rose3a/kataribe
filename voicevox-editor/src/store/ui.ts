@@ -82,6 +82,7 @@ export const uiStoreState: UiStoreState = {
   isPresetManageDialogOpen: false,
   isHelpDialogOpen: false,
   isSpeakerTrainDialogOpen: false,
+  isTachieDialogOpen: false,
   isIrodoriTutorialDialogOpen: false,
   isMaximized: false,
   isPinned: false,

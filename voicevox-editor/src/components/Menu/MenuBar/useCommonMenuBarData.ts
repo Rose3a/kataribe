@@ -380,6 +380,16 @@ export const useCommonMenuBarData = (store: Store) => {
           },
           disableWhenUiLocked: true,
         },
+        {
+          type: "button",
+          label: "立ち絵・アイコン",
+          onClick() {
+            void store.actions.SET_DIALOG_OPEN({
+              isTachieDialogOpen: true,
+            });
+          },
+          disableWhenUiLocked: true,
+        },
         ...(isIrodoriFork
           ? [
               {

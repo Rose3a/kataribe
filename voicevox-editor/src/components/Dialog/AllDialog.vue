@@ -38,6 +38,7 @@
   <PresetManageDialog v-model:dialogOpened="isPresetManageDialogOpenComputed" />
   <HelpDialog v-model:dialogOpened="isHelpDialogOpenComputed" />
   <SpeakerTrainDialog v-model:dialogOpened="isSpeakerTrainDialogOpenComputed" />
+  <TachieDialog v-model:dialogOpened="isTachieDialogOpenComputed" />
   <IrodoriTutorialDialog
     v-if="isIrodoriFork"
     v-model:dialogOpened="isIrodoriTutorialDialogOpenComputed"
@@ -65,6 +66,7 @@ import ExportSongAudioDialog from "@/components/Dialog/ExportSongAudioDialog/Con
 import PresetManageDialog from "@/components/Dialog/PresetManageDialog.vue";
 import HelpDialog from "@/components/Dialog/HelpDialog/HelpDialog.vue";
 import SpeakerTrainDialog from "@/components/Dialog/SpeakerTrainDialog.vue";
+import TachieDialog from "@/components/Dialog/TachieDialog/TachieDialog.vue";
 import IrodoriTutorialDialog from "@/components/Dialog/IrodoriTutorialDialog.vue";
 import IrodoriSpotlightTour from "@/components/Dialog/IrodoriSpotlightTour.vue";
 import IrodoriInspectDialog from "@/components/Dialog/IrodoriInspectDialog.vue";
@@ -224,6 +226,15 @@ const isSpeakerTrainDialogOpenComputed = computed({
   set: (val) =>
     store.actions.SET_DIALOG_OPEN({
       isSpeakerTrainDialogOpen: val,
+    }),
+});
+
+// 立ち絵ダイアログ
+const isTachieDialogOpenComputed = computed({
+  get: () => store.state.isTachieDialogOpen,
+  set: (val) =>
+    store.actions.SET_DIALOG_OPEN({
+      isTachieDialogOpen: val,
     }),
 });
 

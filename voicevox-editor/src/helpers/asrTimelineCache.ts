@@ -7,6 +7,7 @@
  * 失敗（ASR モデルの取得中など）は覚えず、次の再生でもう一度取りに行く。
  */
 import { fetchAsrTimeline } from "@/helpers/irodoriEngine";
+import { spokenText } from "@/helpers/spokenText";
 import { irodoriBackendInfo } from "@/domain/irodori";
 import type { AsrTimelineResponse } from "@/domain/irodori";
 import { createEngineUrl } from "@/domain/url";
@@ -17,11 +18,14 @@ const timelines = new WeakMap<
   Map<string, Promise<AsrTimelineResponse | null>>
 >();
 
+/** anchors は、演出タグと絵文字を除いた、声に出す文字だけの時刻。 */
 export function getAsrTimelineCached(
   endpoint: string,
-  text: string,
+  lineText: string,
   audio: Blob,
 ): Promise<AsrTimelineResponse | null> {
+  const text = spokenText(lineText);
+  if (text.trim() === "") return Promise.resolve(null);
   // ASR のタイムラインを持たないエンジン（12 月 18 日より前の Rust 版）では、取りに行かず「なし」にする
   if (!irodoriBackendInfo.value.features.timeline) return Promise.resolve(null);
   let byText = timelines.get(audio);

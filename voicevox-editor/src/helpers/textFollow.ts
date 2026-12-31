@@ -5,6 +5,7 @@
  * （irodori-tts/wrapper/asr_timeline.py の normalize と同じ）。ここで元のセリフの文字へ戻す。
  */
 import type { AsrAnchor } from "@/domain/irodori";
+import { markSpoken, spokenText } from "@/helpers/spokenText";
 
 /** asr_timeline.py の _PUNCTUATION と同じ。時刻を持たない文字 */
 const UNTIMED = new Set([
@@ -19,6 +20,8 @@ export type CharTime = {
   t: number;
   /** 長さ（秒） */
   d: number;
+  /** 演出タグ・絵文字など、声に出さない書き込みなら false */
+  spoken: boolean;
 };
 
 const isTimed = (char: string) => !(UNTIMED.has(char) || /\s/.test(char));
@@ -51,9 +54,9 @@ function toCharTimes(
   const chars: CharTime[] = [];
   let k = 0;
   let previousEnd = starts[0] ?? 0;
-  for (const char of text) {
-    if (!isTimed(char) || k >= starts.length) {
-      chars.push({ char, t: previousEnd, d: 0.12 });
+  for (const { char, spoken } of markSpoken(text)) {
+    if (!spoken || !isTimed(char) || k >= starts.length) {
+      chars.push({ char, t: previousEnd, d: 0.12, spoken });
       continue;
     }
     const start = starts[k];
@@ -61,6 +64,7 @@ function toCharTimes(
     k++;
     chars.push({
       char,
+      spoken,
       t: start,
       d: Math.min(Math.max(end - start, MIN_SECONDS), MAX_SECONDS),
     });
@@ -85,7 +89,7 @@ export function charTimesFromAnchors(
 
 /** ASR が使えないときの推定（声の出ている文字を、音声の長さに均等に並べる） */
 export function estimateCharTimes(text: string, duration: number): CharTime[] {
-  const count = [...text].filter(isTimed).length;
+  const count = [...spokenText(text)].filter(isTimed).length;
   if (count === 0 || duration <= 0) return [];
   const begin = duration * 0.04;
   const span = duration * 0.92;

@@ -1,12 +1,11 @@
 /**
  * HTMLAudioElement周りの音声再生・停止などを担当する。
  */
-import {
-  createVolumeEnvelope,
-  ENVELOPE_SECONDS,
-} from "@/helpers/portraitLipSync";
+import { shallowRef } from "vue";
 import { createPartialStore } from "./vuex";
 import type { AudioPlayerStoreState, AudioPlayerStoreTypes } from "./type";
+import type { PlaybackLevels } from "@/domain/tachie/motion";
+import { createVolumeEnvelope } from "@/helpers/portraitLipSync";
 import type { AudioKey } from "@/type/preload";
 import { showAlertDialog } from "@/components/Dialog/Dialog";
 
@@ -31,9 +30,11 @@ export function setActiveAudioStream(
   activeAudioStream = stream;
 }
 
-let playbackBlob: Blob | undefined;
+// 生成しながら鳴らすときは後から決まるので、watch できるようにする
+const playbackBlob = shallowRef<Blob>();
+/** いま鳴っている音声。生成しながら鳴らしていて、まだ全体が揃っていなければ undefined。 */
 export function getPlaybackBlob(): Blob | undefined {
-  return playbackBlob;
+  return playbackBlob.value;
 }
 
 let volumeEnvelope: Float32Array | undefined;
@@ -57,7 +58,7 @@ export function startScheduledPlayback(params: {
   startAt: number;
 }) {
   envelopeVersion++;
-  playbackBlob = params.blob;
+  playbackBlob.value = params.blob;
   volumeEnvelope = createVolumeEnvelope(params.buffer);
   audioDurationSeconds = params.buffer.duration;
   scheduledClock = { now: params.now, startAt: params.startAt };
@@ -65,6 +66,53 @@ export function startScheduledPlayback(params: {
 
 export function endScheduledPlayback() {
   scheduledClock = undefined;
+}
+
+// 生成しながら鳴らしている音声の音量と位置。
+let streamLevels: (() => PlaybackLevels | undefined) | undefined;
+let streamSeconds = 0;
+
+/** 生成しながらの再生が始まった。前に鳴らした音声の長さや時刻を使い回さない。 */
+export function startStreamPlayback(source: () => PlaybackLevels | undefined) {
+  envelopeVersion++;
+  playbackBlob.value = undefined;
+  volumeEnvelope = undefined;
+  audioDurationSeconds = 0;
+  streamSeconds = 0;
+  streamLevels = source;
+}
+
+/** 生成しながら鳴らしている音声の全体が揃った。 */
+export function completeStreamPlayback(params: {
+  blob: Blob;
+  seconds: number;
+}) {
+  if (streamLevels == undefined) return;
+  audioDurationSeconds = params.seconds;
+  playbackBlob.value = params.blob;
+}
+
+export function endStreamPlayback() {
+  streamLevels = undefined;
+}
+
+/** 生成しながら鳴らしている音声の再生位置。途切れている間は、最後の位置で待つ。 */
+function streamPosition(): number | undefined {
+  if (streamLevels == undefined) return undefined;
+  streamSeconds = streamLevels()?.seconds ?? streamSeconds;
+  return streamSeconds;
+}
+
+/** いま鳴っている音声の音量と位置。鳴っていなければ undefined。 */
+export function getPlaybackLevels(): PlaybackLevels | undefined {
+  if (streamLevels != undefined) return streamLevels();
+  if (volumeEnvelope == undefined) return undefined;
+  const scheduled = scheduledSeconds();
+  if (scheduled != undefined)
+    return { levels: volumeEnvelope, seconds: scheduled };
+  const audio = getAudioElement();
+  if (audio.paused || audio.ended || audio.readyState < 3) return undefined;
+  return { levels: volumeEnvelope, seconds: audio.currentTime };
 }
 
 /** 直近に読み込んだ音声の長さ(秒)。口パクの母音タイムライン配分に使う。 */
@@ -101,24 +149,10 @@ export const audioPlayerStore = createPartialStore<AudioPlayerStoreTypes>({
     getter: (state) => {
       return () =>
         state._activeAudioKey != undefined
-          ? (scheduledSeconds() ?? getAudioElement().currentTime)
+          ? (streamPosition() ??
+            scheduledSeconds() ??
+            getAudioElement().currentTime)
           : undefined;
-    },
-  },
-
-  AUDIO_PLAYBACK_VOLUME: {
-    getter: () => () => {
-      const scheduled = scheduledSeconds();
-      if (scheduled != undefined) {
-        return volumeEnvelope?.[Math.floor(scheduled / ENVELOPE_SECONDS)] ?? 0;
-      }
-      const audio = getAudioElement();
-      if (audio.paused || audio.ended || audio.muted || audio.readyState < 3)
-        return 0;
-      return (
-        (volumeEnvelope?.[Math.floor(audio.currentTime / ENVELOPE_SECONDS)] ??
-          0) * audio.volume
-      );
     },
   },
 
@@ -143,7 +177,7 @@ export const audioPlayerStore = createPartialStore<AudioPlayerStoreTypes>({
 
   SET_AUDIO_SOURCE: {
     mutation(_, { audioBlob }: { audioBlob: Blob }) {
-      playbackBlob = audioBlob;
+      playbackBlob.value = audioBlob;
       scheduledClock = undefined;
       getAudioElement().src = URL.createObjectURL(audioBlob);
       void prepareVolumeEnvelope(audioBlob);

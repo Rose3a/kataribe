@@ -62,6 +62,7 @@
     "@quasar/extras": "1.18.0",
     "@sevenc-nanashi/utaformatix-ts": "jsr:0.4.0",
     "@std/path": "jsr:1.1.4",
+    "ag-psd": "34.2.8",
     "async-lock": "1.4.1",
     "dayjs": "1.11.20",
     "electron-log": "5.4.4",

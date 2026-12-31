@@ -34,39 +34,41 @@
                 <h5 class="headline">立ち絵と口パク</h5>
                 <SelectCell
                   v-model="lipSyncModeComputed"
-                  title="口パクの精度"
-                  description="簡易は通常/口パクの2枚を開閉で切り替えます。母音は『あいうえお』の口パーツがある立ち絵向けで、セリフのモーラに合わせて口の形を切り替えます（パーツが無い場合は簡易と同じ表示に戻ります）。"
+                  title="口パク"
+                  description="声の大きさに合わせて立ち絵の口を動かします。『あいうえお』の口がある立ち絵では、セリフの母音にも合わせます。"
                   :options="lipSyncModeOptions"
                 />
                 <SelectCell
                   v-model="lipSyncSpeedComputed"
-                  title="口の切り替え速度"
-                  description="速いほど細かく反応します。遅いと口の動きが滑らかになり、速いと子音の切り替わりが見えます。"
+                  title="口の動きの速さ"
+                  description="速いほど 1 音ごとに細かく開け閉めします。"
                   :disable="lipSyncModeComputed === 'off'"
                   :options="lipSyncSpeedOptions"
                 />
                 <SelectCell
                   v-model="lipSyncBlinkComputed"
                   title="瞬き"
-                  description="立ち絵の瞬き（まばたき）の頻度です。"
+                  description="立ち絵の瞬きの頻度です。話している間も瞬きします。"
                   :options="lipSyncBlinkOptions"
                 />
                 <SelectCell
                   v-model="lipSyncTimelineComputed"
-                  title="口パクのタイムライン"
+                  title="口の形の時刻の決め方"
                   :description="
                     lipSyncTimelineDescription +
-                    '推定はセリフの文字数から発話時刻を割り振ります（ASR不要・即時）。ASRは生成した音声から実際の発話時刻を測るので、間の取り方や伸ばしまで口が追従します（エンジン側にASRモデルが必要・再生する音声を使います）。'
+                    'ASRは、生成した音声から文字ごとの発話時刻を測り、口の形や開き具合を合わせます（ASRモデルが必要です）。推定は『あいうえお』の口がある立ち絵だけで使い、セリフの文字数から時刻を割り振ります。'
                   "
-                  :disable="lipSyncModeComputed === 'off'"
+                  :disable="
+                    lipSyncModeComputed === 'off' || showPlaybackTextFollow
+                  "
                   :options="lipSyncTimelineOptions"
                 />
                 <div v-if="!timelineAvailable" class="q-px-md q-pb-sm">
                   <SwitchToPythonButton />
                 </div>
                 <BaseRowCard
-                  title="母音パーツの置き方"
-                  description="話者フォルダに『&lt;名前&gt;_mouth_a.png』〜『_mouth_o.png』と『&lt;名前&gt;_mouth_n.png』を置くと、母音モードで個別の口に切り替わります。無い場合は『&lt;名前&gt;_open.png』を使います。"
+                  title="立ち絵の用意"
+                  description="配布されている PSD の立ち絵を、メニューの「設定」→「立ち絵・アイコン」から付けられます。1 枚ずつの画像を使うときは、話者フォルダに『&lt;名前&gt;_open.png』（開いた口）や『&lt;名前&gt;_mouth_a.png』〜『_mouth_o.png』を置きます。"
                 />
               </div>
               <!-- エンジンの種類 -->
@@ -372,7 +374,7 @@
                 />
                 <ToggleCell
                   title="再生中のセリフを文字ごとに表示"
-                  description="ONの場合、再生中のセリフを発話に合わせて1文字ずつ濃くし、話している文字に印を付けます。時刻は生成した音声から測ります（エンジン側にASRモデルが必要。測れるまでは文字数から推定します）。"
+                  description="ONの場合、再生中のセリフを発話に合わせて1文字ずつ濃くし、話している文字に印を付けます。時刻は生成した音声から測ります（エンジン側にASRモデルが必要。測れるまでは文字数から推定します）。立ち絵の口パクも同じ時刻に合わせます。"
                   :modelValue="showPlaybackTextFollow"
                   @update:modelValue="changeShowPlaybackTextFollow"
                 />
@@ -575,10 +577,8 @@ import {
   switchToPython,
   switchToRust,
 } from "@/components/Dialog/EngineFlow/flows";
-import {
-  clampAutoRetakeCount,
-  irodoriBackendInfo,
-} from "@/domain/irodori";
+import { clampAutoRetakeCount, irodoriBackendInfo } from "@/domain/irodori";
+import { usesAsrLipSync } from "@/helpers/portraitLipSync";
 import { useRootMiscSetting } from "@/composables/useRootMiscSetting";
 import { isElectron, isProduction } from "@/helpers/platform";
 import { ExhaustiveError } from "@/type/utility";
@@ -846,8 +846,7 @@ const [lipSyncBlink, setLipSyncBlink] = useRootMiscSetting(
 );
 const lipSyncModeOptions = [
   { label: "なし", value: "off" },
-  { label: "簡易（開閉のみ）", value: "simple" },
-  { label: "母音（あいうえお）", value: "vowel" },
+  { label: "あり", value: "simple" },
 ];
 const lipSyncSpeedOptions = [
   { label: "ゆっくり", value: "slow" },
@@ -896,17 +895,27 @@ const lipSyncTimelineOptions = computed(() => [
 ]);
 const lipSyncTimelineDescription = computed(() =>
   timelineAvailable.value
-    ? ""
+    ? showPlaybackTextFollow.value
+      ? "「再生中のセリフを文字ごとに表示」がオンの間は、同じ時刻（ASR）に合わせます。"
+      : ""
     : "Rust 版エンジンでは ASR を利用できません（この画面の「使用エンジン」から Python 版に切り替えてください）。",
 );
 const lipSyncTimelineComputed = computed({
   // 使えないエンジンでは、保存されている値が asr でも推定として扱う
-  get: () => (timelineAvailable.value ? lipSyncTimeline.value : "mora"),
+  get: () =>
+    timelineAvailable.value &&
+    usesAsrLipSync({
+      lipSyncTimeline: lipSyncTimeline.value,
+      showPlaybackTextFollow: showPlaybackTextFollow.value,
+    })
+      ? "asr"
+      : "mora",
   set: (value: string) => setLipSyncTimeline(value as "mora" | "asr"),
 });
 const lipSyncModeComputed = computed({
-  get: () => lipSyncMode.value,
-  set: (value: string) => setLipSyncMode(value as "off" | "simple" | "vowel"),
+  // vowel は以前の設定値。今は立ち絵に合わせて自動で切り替わる
+  get: () => (lipSyncMode.value === "off" ? "off" : "simple"),
+  set: (value: string) => setLipSyncMode(value as "off" | "simple"),
 });
 const lipSyncSpeedComputed = computed({
   get: () => lipSyncSpeed.value,

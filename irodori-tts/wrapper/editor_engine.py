@@ -12,6 +12,7 @@ import re
 import secrets
 import struct
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -36,12 +37,14 @@ from speaker_catalog import (
     mouth_parts_for,
     portrait_for,
     speaker_catalog,
+    thumbnail_for,
 )
 from asr_timeline import (AsrTimeline, decode_wav, ensure_asr_model, asr_package_error,
                           MODEL_DIR as ASR_MODEL_DIR, DEFAULT_IDLE_MINUTES as ASR_DEFAULT_IDLE_MINUTES)
 from tts_cli import SpeakerCassette, mix_line_speakers, resolve_embed_dirs
 from speaker_mix import compose_speaker_mix
 from synthesis_queue import SynthesisQueue
+import tachie_store
 import voice_design
 from speaker_train_job import SpeakerTrainJob
 import warmup as warmup_mod
@@ -236,6 +239,7 @@ class EditorAdapter:
         result["triton"] = (
             result["cuda"]
             and importlib.util.find_spec("triton") is not None
+            and bool(torch.version.cuda)  # ROCm 版でも is_available は True。カーネルは NVIDIA 専用
             and torch.cuda.get_device_capability()[0] >= 8
         )
         result["trt"] = (result["cuda"] and importlib.util.find_spec("tensorrt") is not None
@@ -1359,6 +1363,7 @@ class EditorAdapter:
             ))
             fallback = _fallback_icon()
             fallback_payload = fallback[1] if fallback else TINY_PNG
+            speaker_sources = {}
             for name in [""] + names:
                 uid = uuid.uuid5(ENGINE_UUID_NAMESPACE, name or "no-speaker")
                 sid = (uid.int % (2**31 - 1)) if name else 0
@@ -1370,6 +1375,8 @@ class EditorAdapter:
                 image = catalog.get(name)
                 encoded = image[1] if image else fallback_payload
                 source = cassette.path_for(name) if name else None
+                if source:
+                    speaker_sources[str(uid)] = Path(source)
                 portrait = portrait_for(source) if source else None
                 mouth = mouth_open_thumbnail_for(source) if source else None
                 blink = blink_thumbnail_for(source) if source else None
@@ -1405,6 +1412,7 @@ class EditorAdapter:
             with self.state_lock:
                 self.id_to_name = id_to_name
                 self.speakers_json = speakers_json
+                self.speaker_sources = speaker_sources
                 self.resource_index = resource_index
                 self.resource_digests = resource_digests
                 self.speaker_index = speaker_index
@@ -1643,6 +1651,41 @@ class EditorAdapter:
         self.voices.delete(payload.get("id"))
         self.refresh()
         return {"deleted": True}
+
+    def tachie_source(self, speaker_uuid) -> Path:
+        """立ち絵を置く話者ファイル。場所は話者一覧から引くだけで、パスは受け取らない。"""
+        with self.state_lock:
+            source = self.speaker_sources.get(str(speaker_uuid))
+        if source is None:
+            raise FileNotFoundError("この話者には立ち絵を付けられません")
+        return source
+
+    def refresh_icon(self, speaker_uuid) -> None:
+        """1 人分のアイコンだけを話者一覧に反映する。全員を作り直すと、話者が 100 人で数秒かかる。"""
+        image = thumbnail_for(self.tachie_source(speaker_uuid))
+        icon = image[1] if image else TINY_PNG
+        with self.speaker_lock, self.state_lock:
+            speakers = [dict(s, icon=icon) if s["speaker_uuid"] == speaker_uuid else s for s in self.speakers_json]
+            resources = _speaker_resource_index(speakers)
+            self.speakers_json = speakers
+            self.resource_index = resources
+            self.resource_digests = {value: digest for digest, value in resources.items()}
+            self.speaker_index = _speaker_uuid_index(speakers)
+
+    def tachie_save(self, payload):
+        return tachie_store.save(self.tachie_source(payload.get("speaker")), payload)
+
+    def tachie_icon(self, payload):
+        source = self.tachie_source(payload.get("speaker"))
+        tachie_store.save_icon(source, voice_design._decode_icon(payload.get("icon")))
+        self.refresh_icon(payload.get("speaker"))
+        return tachie_store.describe(source)
+
+    def tachie_delete(self, payload):
+        source = self.tachie_source(payload.get("speaker"))
+        tachie_store.delete(source)
+        self.refresh_icon(payload.get("speaker"))  # 切り抜いたアイコンも消えるので、元のアイコンに戻す
+        return tachie_store.describe(source)
 
     def remember_stream_alias(self, wav, sent_digest):
         """ストリーミングで送った PCM でも前のセリフの latent を引けるようにする（voicevox_engine 側）。"""
@@ -2064,6 +2107,19 @@ class EditorHandler(Handler):
                 return self._send(200, icon, "image/png")
             except (ValueError, FileNotFoundError) as exc:
                 return self._json(404, {"detail": str(exc)})
+        if path in ("/irodori/tachie", "/irodori/tachie/psd"):
+            if not self._authorized():
+                return self._json(403, {"detail": "invalid local origin/session"})
+            try:
+                source = self.adapter.tachie_source(parse_qs(urlparse(self.path).query).get("speaker", [""])[0])
+                if path == "/irodori/tachie":
+                    return self._json(200, tachie_store.describe(source))
+                psd = tachie_store.find_psd(source)
+                if psd is None:
+                    return self._json(404, {"detail": "PSD の立ち絵がありません"})
+                return self._send(200, psd.read_bytes(), "image/vnd.adobe.photoshop")
+            except FileNotFoundError as exc:
+                return self._json(404, {"detail": str(exc)})
         if path in ("/irodori/speaker-train", "/irodori/speaker-train/options", "/irodori/speaker-train/record"):
             if not self._authorized():
                 return self._json(403, {"detail": "invalid local origin/session"})
@@ -2112,13 +2168,52 @@ class EditorHandler(Handler):
         else:
             super().do_GET()
 
+    def _tachie_upload(self):
+        """PSD（か PSD の入った ZIP）を、そのままの本文で受け取る。JSON にすると大きな PSD で重くなる。"""
+        query = parse_qs(urlparse(self.path).query)
+        try:
+            source = self.adapter.tachie_source(query.get("speaker", [""])[0])
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                raise ValueError("ファイルが空です")
+            if length > tachie_store.MAX_UPLOAD_BYTES:
+                return self._json(413, {"detail": "ファイルが大きすぎます（512MB まで）"})
+            handle = tempfile.NamedTemporaryFile(dir=source.parent, prefix=".tachie-", suffix=".partial", delete=False)
+            uploaded = Path(handle.name)
+            try:
+                self._body_taken = True
+                with handle:
+                    while length > 0 and (chunk := self.rfile.read(min(1 << 20, length))):
+                        handle.write(chunk)
+                        length -= len(chunk)
+                if length:
+                    raise ValueError("ファイルを最後まで受け取れませんでした")
+                result = tachie_store.install(source, uploaded, query.get("name", [""])[0],
+                                              query.get("entry", [None])[0])
+                if "choices" not in result:  # 前の絵から切り抜いたアイコンは消えている
+                    self.adapter.refresh_icon(query["speaker"][0])
+            finally:
+                uploaded.unlink(missing_ok=True)
+            return self._json(200, result)
+        except FileNotFoundError as exc:
+            return self._json(404, {"detail": str(exc)})
+        except ValueError as exc:
+            return self._json(400, {"detail": str(exc)})
+        except OSError as exc:
+            return self._json(500, {"detail": f"立ち絵を保存できませんでした: {exc}"})
+
     def do_POST(self):
         if not self._authorized():
             return self._json(403, {"detail": "invalid local origin/session"})
+        if urlparse(self.path).path == "/irodori/tachie/psd":
+            return self._tachie_upload()
         voice_actions = {"/irodori/line-mix/save": self.adapter.line_mix_save,
                          "/irodori/voices/save": self.adapter.voice_save,
                          "/irodori/voices/update": self.adapter.voice_update,
-                         "/irodori/voices/delete": self.adapter.voice_delete}
+                         "/irodori/voices/delete": self.adapter.voice_delete,
+                         "/irodori/tachie/save": self.adapter.tachie_save,
+                         "/irodori/tachie/icon": self.adapter.tachie_icon,
+                         "/irodori/tachie/delete": self.adapter.tachie_delete}
         action = voice_actions.get(urlparse(self.path).path)
         if action is not None:
             try:

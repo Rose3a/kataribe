@@ -1,3 +1,6 @@
+import type { PlaybackLevels } from "@/domain/tachie/motion";
+import { ENVELOPE_SECONDS } from "@/helpers/portraitLipSync";
+
 /**
  * 届いた PCM（16bit モノラル）を、届いた順に途切れなくつないで再生する。
  *
@@ -20,6 +23,19 @@ export class PcmStreamPlayer {
   });
   /** 再生が始まった（最初のチャンクを予約した）時刻。performance.now() 基準。 */
   startedAt: number | undefined;
+  /** 届いた音声の長さ（秒）。 */
+  get duration(): number {
+    const last = this.chunks.at(-1);
+    return last == undefined ? 0 : last.offset + last.duration;
+  }
+
+  /** 届いた音声の 20ms ごとの音量（口パク用）。 */
+  private readonly levels: number[] = [];
+  private pendingSquares = 0;
+  private pendingSamples = 0;
+  /** チャンクを鳴らし始める時刻と、音声の中での位置。間に合わずに空いた分を除いて数える。 */
+  private readonly chunks: { at: number; offset: number; duration: number }[] =
+    [];
 
   constructor(private readonly sinkId?: string) {}
 
@@ -43,11 +59,39 @@ export class PcmStreamPlayer {
     // 後続が間に合わなかったら（underrun）、いま鳴らせる時刻から続ける。
     const at = Math.max(this.nextTime, context.currentTime);
     source.start(at);
+    this.measure(channel, sampleRate);
+    const last = this.chunks.at(-1);
+    this.chunks.push({
+      at,
+      offset: last == undefined ? 0 : last.offset + last.duration,
+      duration: buffer.duration,
+    });
     this.nextTime = at + buffer.duration;
     this.lastSource = source;
     source.onended = () => {
       if (this.finished && this.lastSource === source) this.close(true);
     };
+  }
+
+  private measure(samples: Float32Array, sampleRate: number): void {
+    const size = Math.max(1, Math.round(sampleRate * ENVELOPE_SECONDS));
+    for (const sample of samples) {
+      this.pendingSquares += sample * sample;
+      if (++this.pendingSamples < size) continue;
+      this.levels.push(Math.sqrt(this.pendingSquares / size));
+      this.pendingSquares = 0;
+      this.pendingSamples = 0;
+    }
+  }
+
+  /** いま鳴っている所の音量。次のチャンクを待って途切れている間は undefined。 */
+  playbackLevels(): PlaybackLevels | undefined {
+    const now = this.context?.currentTime;
+    if (now == undefined) return undefined;
+    const chunk = this.chunks.findLast((item) => item.at <= now);
+    if (chunk == undefined || now >= chunk.at + chunk.duration)
+      return undefined;
+    return { levels: this.levels, seconds: chunk.offset + now - chunk.at };
   }
 
   /** これ以上チャンクは来ない。残りを鳴らし終えたら ended が解決する。 */

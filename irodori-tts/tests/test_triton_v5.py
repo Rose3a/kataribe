@@ -186,6 +186,28 @@ class DistilledFp16DecoderTests(unittest.TestCase):
 
 
 class EditorTritonBackendTests(unittest.TestCase):
+    def test_triton_is_not_offered_on_rocm(self):
+        # ROCm 版の torch は AMD の GPU を cuda として見せ、世代の番号（gfx942 → 9）も 8 以上になる。
+        import importlib.util
+        from unittest.mock import patch
+        import gpu_kernels
+        from editor_engine import EditorAdapter
+        adapter = EditorAdapter.__new__(EditorAdapter)
+        real = importlib.util.find_spec
+        with patch.object(torch.cuda, "is_available", return_value=True), \
+                patch.object(torch.cuda, "get_device_capability", return_value=(9, 4)), \
+                patch.object(torch.cuda, "is_bf16_supported", return_value=True), \
+                patch.object(importlib.util, "find_spec",
+                             lambda name, *a: None if name == "tensorrt" else (True if name == "triton" else real(name, *a))):
+            with patch.object(torch.version, "cuda", None):
+                available = adapter.available_backends()
+                self.assertFalse(gpu_kernels.supported())
+            with patch.object(torch.version, "cuda", "12.8"):
+                self.assertTrue(adapter.available_backends()["triton"])
+        self.assertTrue(available["cuda"])
+        self.assertFalse(available["triton"])
+        self.assertFalse(available["trt"])
+
     def test_available_backends_exposes_triton_key(self):
         import editor_engine
 

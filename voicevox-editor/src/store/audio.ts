@@ -63,6 +63,7 @@ import {
 } from "@/domain/irodori";
 import { createEngineUrl } from "@/domain/url";
 import { PcmStreamPlayer } from "@/helpers/pcmStreamPlayer";
+import { usesAsrLipSync } from "@/helpers/portraitLipSync";
 import { GaplessPlayer } from "@/helpers/gaplessPlayer";
 import {
   engineEndpoint,
@@ -71,6 +72,9 @@ import {
 import {
   endScheduledPlayback,
   setActiveAudioStream,
+  completeStreamPlayback,
+  endStreamPlayback,
+  startStreamPlayback,
   startScheduledPlayback,
 } from "./audioPlayer";
 import {
@@ -306,10 +310,7 @@ function recordPrimaryAudioTake(
 
 function scheduleBackgroundRetakes(
   audioKeys: AudioKey[],
-  runOneLine: (
-    audioKey: AudioKey,
-    isCanceled: () => boolean,
-  ) => Promise<void>,
+  runOneLine: (audioKey: AudioKey, isCanceled: () => boolean) => Promise<void>,
 ) {
   const uniqueKeys = [...new Set(audioKeys)];
   if (uniqueKeys.length === 0) return;
@@ -891,7 +892,8 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
         const allVoices = getters.GET_ALL_VOICES("talk");
         const restoredVoice = resolveLastUsedVoice(
           allVoices,
-          (v) => getters.CHARACTER_INFO(v.engineId, v.styleId)?.metas.speakerName,
+          (v) =>
+            getters.CHARACTER_INFO(v.engineId, v.styleId)?.metas.speakerName,
         );
         if (restoredVoice != undefined) {
           voice = restoredVoice;
@@ -1633,7 +1635,7 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
       }
       // 文字ごとの発話時刻（再生中のセリフを文字ごとに表示する・ASR の口パクで使う）を、
       // 音声ができた時点で先に取りに行く。結果は音声ごとにキャッシュされ、再生時はそれを待つだけになる
-      if (state.showPlaybackTextFollow || state.lipSyncTimeline === "asr") {
+      if (state.showPlaybackTextFollow || usesAsrLipSync(state)) {
         const endpoint = engineEndpoint(state, audioItem.voice.engineId);
         if (endpoint != undefined && audioItem.text !== "")
           void getAsrTimelineCached(endpoint, audioItem.text, result.blob);
@@ -2399,6 +2401,18 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
               audioKey,
             });
           }
+          startStreamPlayback(() => player.playbackLevels());
+          // 全体が揃ったら、文字ごとの表示と口パクが発話の時刻を測れるようにする
+          void result.then(
+            (value) => {
+              if (value != undefined && !abort.signal.aborted)
+                completeStreamPlayback({
+                  blob: value.blob,
+                  seconds: player.duration,
+                });
+            },
+            () => undefined,
+          );
           mutations.SET_AUDIO_NOW_PLAYING({ audioKey, nowPlaying: true });
           const completed = await player.ended;
           // 途中で失敗していたらここで例外になる（止められた場合は握りつぶす）。
@@ -2408,6 +2422,7 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
           return completed;
         } finally {
           mutations.SET_AUDIO_NOW_PLAYING({ audioKey, nowPlaying: false });
+          endStreamPlayback();
           setActiveAudioStream(undefined, handle);
           abort.abort();
         }
@@ -2618,6 +2633,22 @@ export const audioCommandStore = transformCommandStore(
         payload: { audioKey: AudioKey; irodori: AudioItem["irodori"] },
       ) {
         mutations.COMMAND_SET_IRODORI_SETTINGS(payload);
+      },
+    },
+    COMMAND_SET_TACHIE_EXPRESSION: {
+      mutation(
+        draft,
+        payload: { audioKey: AudioKey; expression: string | undefined },
+      ) {
+        const audioItem = draft.audioItems[payload.audioKey];
+        if (payload.expression == undefined) delete audioItem.tachieExpression;
+        else audioItem.tachieExpression = payload.expression;
+      },
+      action(
+        { mutations },
+        payload: { audioKey: AudioKey; expression: string | undefined },
+      ) {
+        mutations.COMMAND_SET_TACHIE_EXPRESSION(payload);
       },
     },
     COMMAND_REGISTER_AUDIO_ITEM: {
