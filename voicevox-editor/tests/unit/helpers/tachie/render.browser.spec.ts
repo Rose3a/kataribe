@@ -289,6 +289,76 @@ describe("画像の組", () => {
   });
 });
 
+describe("名前だけでは動かせない立ち絵", () => {
+  const GREEN: Rgba = [0, 200, 0, 255];
+  const scene = async (faces: Layer[]) => {
+    const doc = await load(
+      [
+        box("背景", at(0, 0, 200, 200), [20, 20, 80, 255]),
+        box("頭", at(20, 120, 40, 40), [200, 150, 100, 255]),
+        ...faces,
+      ],
+      200,
+    );
+    return new TachiePuppet(doc, initialChecked(doc.tree));
+  };
+  const mouths: Layer = {
+    name: "口",
+    children: [
+      box("*01", at(37, 150, 6, 4), RED),
+      box("*02", at(37, 150, 6, 4), GREEN, { hidden: true }),
+    ],
+  };
+  const eyes: Layer = {
+    name: "目",
+    children: [
+      box("*01", at(30, 135, 20, 5), BLUE),
+      box("*02", at(30, 135, 20, 5), GREEN, { hidden: true }),
+    ],
+  };
+
+  it.each([
+    ["口と目", [mouths, eyes]],
+    ["口だけ", [mouths]],
+    ["目だけ", [eyes]],
+  ])("背景があっても、アイコンは顔に合わせる（%s）", async (_, faces) => {
+    const puppet = await scene(faces);
+    expect([puppet.mouthStages, puppet.eyeStages]).toEqual([0, 0]);
+    const { x, y, size } = guessIconFrame(puppet);
+    expect(Math.abs(x + size / 2 - 40)).toBeLessThan(3);
+    // 顔（高さ 120〜160）が枠に収まる
+    expect(y).toBeLessThan(135);
+    expect(y + size).toBeGreaterThan(154);
+  });
+
+  it("別のフォルダの閉じた口を選んでも、口が消えない", async () => {
+    const doc = await load([
+      {
+        name: "!口",
+        children: [
+          {
+            name: "*閉じ口",
+            hidden: true,
+            children: [
+              box("*1", at(5, 5, 5, 5), BLUE),
+              box("*2", at(5, 5, 5, 5), GREEN, { hidden: true }),
+            ],
+          },
+          { name: "*開き口", children: [box("*1", at(5, 5, 5, 5), RED)] },
+        ],
+      },
+    ]);
+    const puppet = new TachiePuppet(doc, initialChecked(doc.tree), {
+      mouth: { closed: "!口/*閉じ口/*2", opens: ["!口/*開き口/*1"] },
+    });
+    const canvas = new OffscreenCanvas(20, 20);
+    puppet.draw(context2d(canvas), { type: "open", stage: 1 }, 0);
+    expectPixel(canvas, 7, 7, RED);
+    puppet.draw(context2d(canvas), { type: "open", stage: 0 }, 0);
+    expectPixel(canvas, 7, 7, GREEN);
+  });
+});
+
 describe("表示位置（ズーム・フォーカス）", () => {
   it("clampView と isDefaultView が範囲と初期値を正しく扱う", () => {
     expect(isDefaultView(undefined)).toBe(true);

@@ -9,7 +9,9 @@ import {
 import {
   detectEyes,
   detectMouth,
+  partCandidates,
   resolveParts,
+  shownPart,
   type SizeOf,
 } from "@/domain/tachie/parts";
 import {
@@ -312,6 +314,98 @@ describe("口と目の割り当て", () => {
     ]);
   });
 
+  it("「喜1・喜閉」のように閉じた口だけに印がある", () => {
+    const tree = make(
+      folder("口", layers(["*喜1", "*喜2", "*喜閉", "*哀", "*哀閉"], ["*喜2"])),
+    );
+    const mouth = foundMouth(tree, (path) => Number(path.slice(-1)) || 0);
+    expect(mouth.closed).toBe("口/*喜閉");
+    expect(mouth.opens).toEqual(["口/*喜1", "口/*喜2"]);
+  });
+
+  it("「わあー・いー・んー」のような声の形の名前", () => {
+    const names = ["*わあー", "*ほほえみ", "*お", "*いー", "*うえー", "*んー"];
+    const mouth = foundMouth(make(folder("!口", layers(names, ["*わあー"]))));
+    expect(mouth.closed).toBe("!口/*んー");
+    expect(mouth.vowels).toEqual({
+      a: "!口/*わあー",
+      i: "!口/*いー",
+      o: "!口/*お",
+    });
+    expect([...mouth.opens].sort()).toEqual(["!口/*わあー", "!口/*お"].sort());
+  });
+
+  it("今の口に合う種類が無ければ、つらい表情の口は後回しにする", () => {
+    const names = ["ちょぼ口", "への字_困", "開き楽1", "開き楽2"].concat(
+      [1, 2, 3, 4].map((n) => `開き哀${n}`),
+    );
+    const openLabels = (shown: string) =>
+      foundMouth(make(folder("口", layers(names, [shown])))).opens.map((path) =>
+        last(path)?.slice(0, 3),
+      );
+    expect(new Set(openLabels("ちょぼ口"))).toEqual(new Set(["開き楽"]));
+    expect(new Set(openLabels("への字_困"))).toEqual(new Set(["開き哀"]));
+  });
+
+  it("半目と組になっている目は、ふつうの目とみなす", () => {
+    const names = ["*こっそり", "*こっそり半", "*星", "*閉じ"];
+    const tree = make(folder("目", layers(names, ["*こっそり"])));
+    const eyes = ensureNotNullish(
+      detectEyes(tree, initialChecked(tree), (path) =>
+        path.endsWith("半") ? 20 : 40,
+      ),
+    );
+    expect(eyes.mids).toEqual(["目/*こっそり半"]);
+    expect(eyes.closed).toBe("目/*閉じ");
+    expect(eyesOf(make(folder("目", layers(names, ["*星"]))))).toBeUndefined();
+  });
+
+  const eyeSet = (shown: string, white = "*普通白目") =>
+    make(
+      folder("!目", [
+        folder("*目セット", [
+          folder("!黒目", layers(["*カメラ目線", "*ハート"], [shown])),
+          ...layers(["*普通白目", "*白丸"], [white]),
+        ]),
+        ...layers(["*目閉じ", "*><"], []),
+      ]),
+    );
+  it("黒目と白目を別々に選ぶ目は、フォルダごと閉じた目と入れ替える", () => {
+    const eyes = foundEyes(eyeSet("*カメラ目線"));
+    expect(eyes.open).toBe("!目/*目セット");
+    expect(eyes.closed).toBe("!目/*目閉じ");
+    expect(eyes.group).toContain("!目/*目セット");
+    expect(eyesOf(eyeSet("*ハート", "*白丸"))).toBeUndefined();
+  });
+
+  it("手で選ぶ候補は、同じ「口」「目」フォルダの中身", () => {
+    const pathsOf = (tree: TachieTree, kind: "mouth" | "eyes") =>
+      partCandidates(tree, initialChecked(tree), kind).map(({ path }) => path);
+    const numbered = make(
+      folder("口", layers(["*01", "*02"], ["*02"])),
+      folder("目", layers(["*01", "*02"], ["*01"])),
+    );
+    expect(pathsOf(numbered, "mouth")).toEqual(["口/*02", "口/*01"]);
+    expect(shownPart(numbered, initialChecked(numbered), "mouth")).toBe(
+      "口/*02",
+    );
+    expect(mouthOf(numbered)).toBeUndefined();
+    // 「開き口」「閉じ口」に分けてあるものは両方の中身、黒目と白目の組は 1 つ
+    const split = make(
+      folder("!くち", [
+        folder("*開き口", layers(["*1", "*2"], ["*1"])),
+        folder("*閉じ口", layers(["*1", "*2"], ["*1"]), true),
+      ]),
+    );
+    expect(pathsOf(split, "mouth")).toHaveLength(4);
+    expect(pathsOf(eyeSet("*カメラ目線"), "eyes")).toEqual([
+      "!目/*><",
+      "!目/*目閉じ",
+      "!目/*目セット",
+    ]);
+    expect(pathsOf(make(layer("体", false)), "mouth")).toEqual([]);
+  });
+
   it("記号の目と閉じた目は瞬きしない", () => {
     expect(eyesOf(typical("*口閉じ_1", "*はわわ"))).toBeUndefined();
     expect(eyesOf(typical("*口閉じ_1", "*目_目閉じ_↑"))).toBeUndefined();
@@ -336,9 +430,10 @@ describe("口と目の割り当て", () => {
     const tree = make(
       folder(
         "口",
-        layers(["閉じ", "開き小", "開き大", "母音あ", "母音い", "母音う"], [
-          "閉じ",
-        ]),
+        layers(
+          ["閉じ", "開き小", "開き大", "母音あ", "母音い", "母音う"],
+          ["閉じ"],
+        ),
       ),
     );
     const parts = resolveParts(tree, initialChecked(tree), () => undefined, {
@@ -356,7 +451,12 @@ describe("口と目の割り当て", () => {
       u: "口/母音う",
     });
     expect(parts.mouth?.group).toEqual(
-      expect.arrayContaining(["口/閉じ", "口/母音あ", "口/母音い", "口/母音う"]),
+      expect.arrayContaining([
+        "口/閉じ",
+        "口/母音あ",
+        "口/母音い",
+        "口/母音う",
+      ]),
     );
   });
 
@@ -365,9 +465,9 @@ describe("口と目の割り当て", () => {
       folder("口", layers(["閉じ", "あ", "い", "う", "え", "お"], ["閉じ"])),
     );
     const size = (path: string) =>
-      ({ "口/あ": 300, "口/お": 200, "口/え": 100 } as Record<string, number>)[
-        path
-      ];
+      (
+        ({ "口/あ": 300, "口/お": 200, "口/え": 100 }) as Record<string, number>
+      )[path];
     const parts = resolveParts(tree, initialChecked(tree), size, {
       mouth: {
         closed: "口/閉じ",

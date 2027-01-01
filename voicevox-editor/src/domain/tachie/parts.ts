@@ -54,10 +54,13 @@ const isEye = (label: string) => EYE_WORD.test(label) && !NOT_EYE.test(label);
 
 const CLOSED_WORD = /閉|とじ|つぶ|つむ|瞑|close|shut/i;
 const OPEN_WORD = /開|ひらき|あけ|open/i;
-const HALF_WORD = /半目|半開|細目|薄目|half/i;
+const HALF_WORD = /半目|半開|細目|薄目|half|半\d*$/i;
 /** 瞬きしてよい、ふつうに開いた目。＞＜ や はわわ のような記号の目は瞬かせない。 */
 const NORMAL_EYE =
-  /通常|普通|ふつう|基本|標準|デフォ|normal|default|ジト|じと|三白|半目|細目|開/i;
+  /通常|普通|ふつう|基本|標準|デフォ|normal|default|ジト|じと|三白|半目|細目|開|きら|キラ/i;
+/** 見ている向きだけが違う、ふつうに開いた目。 */
+const GAZE_EYE =
+  /正面|目線|こっち|そらし|逸らし|よそ見|横目|流し目|上目|見上げ|見下ろし/;
 /** 閉じた目でも、瞬きには向かない笑った目など。 */
 const SMILING_EYE = /笑|にこ|ニコ|\^|∩|↑|smile/i;
 const VOWELS: Record<string, Vowel> = {
@@ -78,6 +81,14 @@ const VOWELS: Record<string, Vowel> = {
   オ: "o",
   o: "o",
 };
+
+/** 「お」「いー」「わあー」「んー」のような、声の形で書いた口。 */
+const VOICED_MOUTH = /^わ?([あいうえおんアイウエオン])[ー〜~]*$/;
+const HAPPY = /喜|楽|嬉|笑|にこ|ニコ|smile|happy/i;
+const UNHAPPY = /怒|哀|悲|困|泣|苦|嫌|焦|angry|sad/i;
+/** 楽しい口は 1、つらい口は -1。 */
+const moodOf = (variant: string) =>
+  UNHAPPY.test(variant) ? -1 : HAPPY.test(variant) ? 1 : 0;
 
 const SEPARATOR = /[\s_\-・.,:()（）【】[\]「」]+/;
 
@@ -106,12 +117,13 @@ export function parseMouthName(label: string): ParsedName {
   const rest: string[] = [];
   let number = 0;
   for (const token of tokens) {
-    if (kind === "other" && token.toLowerCase() in VOWELS) {
+    const voice = VOICED_MOUTH.exec(token)?.[1] ?? token.toLowerCase();
+    if (kind === "other" && voice in VOWELS) {
       kind = "vowel";
-      vowel = VOWELS[token.toLowerCase()];
+      vowel = VOWELS[voice];
       continue;
     }
-    if (kind === "other" && (token === "ん" || token === "ン")) {
+    if (kind === "other" && (voice === "ん" || voice === "ン")) {
       kind = "closed";
       continue;
     }
@@ -133,12 +145,12 @@ export function parseEyeName(label: string): ParsedName {
     ? "closed"
     : HALF_WORD.test(text)
       ? "half"
-      : NORMAL_EYE.test(text)
+      : NORMAL_EYE.test(text) || GAZE_EYE.test(text)
         ? "open"
         : "other";
   const variant = text
     .replace(
-      /半目|半開き?|細目|薄目|ジト目?|じと目?|三白眼?|通常|普通|ふつう|基本|標準|デフォ(?:ルト)?|開[きけ]?|目|眼|normal|default|half|open|eyes?/gi,
+      /半目|半開き?|細目|薄目|ジト目?|じと目?|三白眼?|通常|普通|ふつう|基本|標準|デフォ(?:ルト)?|開[きけ]?|半(?=\d*$)|目|眼|normal|default|half|open|eyes?/gi,
       "",
     )
     .replace(/\d+/g, "")
@@ -205,16 +217,42 @@ function sortByOpening(
     .map(({ node }) => node.path);
 }
 
+/** 口の名前を読む。「喜1・喜2・喜閉」のように閉じた口だけに印があるときは、残りを開いた口とみなす。 */
+function parseMouthGroup(group: readonly TachieNode[]) {
+  const items = group.map((node) => ({ node, ...parseMouthName(node.label) }));
+  return items.map((item) => {
+    if (item.kind !== "other") return item;
+    const kinds = new Set(
+      items
+        .filter(({ variant }) => variant === item.variant)
+        .map(({ kind }) => kind),
+    );
+    return kinds.has("closed") && !kinds.has("open") && !kinds.has("vowel")
+      ? { ...item, kind: "open" as const }
+      : item;
+  });
+}
+
+/** 目の名前を読む。「こっち見・こっち見半」のように半目と組になっている目は、ふつうに開いた目とみなす。 */
+function parseEyeGroup(group: readonly TachieNode[]) {
+  const items = group.map((node) => ({ node, ...parseEyeName(node.label) }));
+  const halves = new Set(
+    items.filter(({ kind }) => kind === "half").map(({ variant }) => variant),
+  );
+  return items.map((item) =>
+    item.kind === "other" && item.variant !== "" && halves.has(item.variant)
+      ? { ...item, kind: "open" as const }
+      : item,
+  );
+}
+
 export function detectMouth(
   tree: TachieTree,
   checked: Checked,
   sizeOf: SizeOf = () => undefined,
 ): MouthParts | undefined {
   for (const group of byShownFirst(findGroups(tree, isMouth, isEye), checked)) {
-    const items = group.map((node) => ({
-      node,
-      ...parseMouthName(node.label),
-    }));
+    const items = parseMouthGroup(group);
     const current = items.find(({ node }) => isShown(node, checked));
     const variants = [...new Set(items.map((item) => item.variant))].map(
       (variant) => {
@@ -240,11 +278,18 @@ export function detectMouth(
             current.kind !== "open" &&
             current.kind !== "vowel")),
     );
-    // 今の口と同じ種類（笑顔など）を使う。無ければ飾りの付かない基本の口、それも無ければ段階の多いもの
+    // 今の口と同じ種類（笑顔など）を使う。無ければ飾りの付かない基本の口、それも無ければ、
+    // 今の口がつらい表情でない限り楽しい口を先にして、段階の多いもの
+    const mood = moodOf(current?.variant ?? "") < 0 ? -1 : 1;
+    const moodGap = (variant: string) => Math.abs(moodOf(variant) - mood);
     const chosen =
       usable.find(({ variant }) => variant === current?.variant) ??
       usable.find(({ variant }) => variant === "") ??
-      [...usable].sort((a, b) => b.opens.length - a.opens.length)[0];
+      [...usable].sort(
+        (a, b) =>
+          moodGap(a.variant) - moodGap(b.variant) ||
+          b.opens.length - a.opens.length,
+      )[0];
     if (chosen == undefined) continue;
     const sameVariant = current?.variant === chosen.variant;
     const closed =
@@ -274,14 +319,41 @@ export function detectMouth(
   return undefined;
 }
 
+/**
+ * 黒目と白目を別々に選ぶ「目セット」のフォルダが、閉じた目と並んでいる形。
+ * 今その中を表示していて、ふつうに開いた目なら、フォルダごと 1 つの目として扱う。
+ */
+function shownEyeSet(
+  tree: TachieTree,
+  sibling: TachieNode,
+  checked: Checked,
+): ({ node: TachieNode } & ParsedName) | undefined {
+  const node = (sibling.parent?.children ?? tree.roots).find(
+    (other) =>
+      other.kind === "radio" &&
+      sibling.kind === "radio" &&
+      other.isFolder &&
+      isShown(other, checked),
+  );
+  if (node == undefined) return undefined;
+  const isNormal = (item: TachieNode): boolean =>
+    isShown(item, checked) &&
+    (parseEyeName(item.label).kind === "open" || item.children.some(isNormal));
+  return isNormal(node)
+    ? { node, kind: "open", number: 0, variant: "" }
+    : undefined;
+}
+
 export function detectEyes(
   tree: TachieTree,
   checked: Checked,
   sizeOf: SizeOf = () => undefined,
 ): EyeParts | undefined {
   for (const group of byShownFirst(findGroups(tree, isEye, isMouth), checked)) {
-    const items = group.map((node) => ({ node, ...parseEyeName(node.label) }));
-    const current = items.find(({ node }) => isShown(node, checked));
+    const items = parseEyeGroup(group);
+    const current =
+      items.find(({ node }) => isShown(node, checked)) ??
+      shownEyeSet(tree, group[0], checked);
     if (current == undefined) continue;
     const closed = items
       .filter((item) => item.kind === "closed")
@@ -308,13 +380,58 @@ export function detectEyes(
       )
       .map(({ node }) => node.path);
     return {
-      group: group.map((node) => node.path),
+      group: [
+        ...new Set([...group.map((node) => node.path), current.node.path]),
+      ],
       open: current.node.path,
       mids: mids.slice(0, 2),
       closed: closed.node.path,
     };
   }
   return undefined;
+}
+
+export type PartKind = "mouth" | "eyes";
+
+/**
+ * 手で選ぶときに見本を並べる、口か目の候補。今表示している口（目）と同じ「口」フォルダの中身。
+ * 「開き口」「閉じ口」のように分けてあるフォルダは中身を並べ、黒目と白目の組などは 1 つとして扱う。
+ */
+export function partCandidates(
+  tree: TachieTree,
+  checked: Checked,
+  kind: PartKind,
+): TachieNode[] {
+  const [isPart, isOther] =
+    kind === "mouth" ? [isMouth, isEye] : [isEye, isMouth];
+  const parse = kind === "mouth" ? parseMouthName : parseEyeName;
+  const group = byShownFirst(findGroups(tree, isPart, isOther), checked)[0];
+  if (group == undefined) return [];
+  let top: TachieNode | undefined;
+  for (let p = group[0].parent; p != undefined; p = p.parent)
+    if (isPart(p.label) && !isOther(p.label)) top = p;
+  if (top == undefined) return group;
+  const isList = ({ children }: TachieNode) =>
+    !children.some((child) => child.kind === "force") &&
+    (children.filter((child) => child.kind === "radio").length > 1 ||
+      children.filter((child) => parse(child.label).kind !== "other").length >
+        1);
+  const collect = (nodes: readonly TachieNode[]): TachieNode[] =>
+    nodes
+      .filter((node) => !node.isFlipVariant)
+      .flatMap((node) => (isList(node) ? collect(node.children) : [node]));
+  return collect(top.children);
+}
+
+/** 今表示している口（目）。動かせるかどうかに関わらず、顔の場所を知るのに使う。 */
+export function shownPart(
+  tree: TachieTree,
+  checked: Checked,
+  kind: PartKind,
+): string | undefined {
+  return partCandidates(tree, checked, kind).find((node) =>
+    isShown(node, checked),
+  )?.path;
 }
 
 /** path と同じ階層で、いま表示されているもの。手で選んだ割り当てで、入れ替える相手を決めるのに使う。 */

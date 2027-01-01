@@ -13,7 +13,7 @@ import {
   type Rect,
   type TachieDocument,
 } from "./renderer";
-import { resolveParts } from "@/domain/tachie/parts";
+import { resolveParts, shownPart } from "@/domain/tachie/parts";
 import type {
   EyeParts,
   MouthParts,
@@ -100,6 +100,24 @@ export class TachiePuppet {
     return this.eyes.mids[pose - 1] ?? this.eyes.closed;
   }
 
+  /** 顔の場所の手がかりになる口と目。動かせるものが見つからなくても、今表示しているものを返す。 */
+  get facePaths(): { mouth: string[]; eyes: string[] } {
+    const shown = (kind: "mouth" | "eyes") => {
+      const path = shownPart(this.document.tree, this.checked, kind);
+      return path == undefined ? [] : [path];
+    };
+    return {
+      mouth:
+        this.mouth == undefined
+          ? shown("mouth")
+          : [this.mouth.closed, ...this.mouth.opens],
+      eyes:
+        this.eyes == undefined
+          ? shown("eyes")
+          : [this.eyes.open, this.eyes.closed],
+    };
+  }
+
   private render(
     mouth: string | undefined,
     eye: string | undefined,
@@ -107,13 +125,25 @@ export class TachiePuppet {
   ): OffscreenCanvas {
     const hidden = new Set<string>();
     const shown = new Set<string>();
+    const show = (path: string) => {
+      shown.add(path);
+      // 別のフォルダ（「閉じ口」など）の中から選んだときは、そのフォルダに切り替える
+      const { byPath, roots } = this.document.tree;
+      for (let p = byPath.get(path)?.parent; p != undefined; p = p.parent) {
+        if (this.checked.has(p.path)) continue;
+        shown.add(p.path);
+        if (p.kind !== "radio") continue;
+        for (const other of p.parent?.children ?? roots)
+          if (other !== p && other.kind === "radio") hidden.add(other.path);
+      }
+    };
     if (mouth != undefined) {
       for (const path of this.mouth?.group ?? []) hidden.add(path);
-      shown.add(mouth);
+      show(mouth);
     }
     if (eye != undefined) {
       for (const path of this.eyes?.group ?? []) hidden.add(path);
-      shown.add(eye);
+      show(eye);
     }
     return renderTachie(
       this.document,

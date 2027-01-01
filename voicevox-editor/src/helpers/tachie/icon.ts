@@ -18,10 +18,7 @@ export const MAX_TACHIE_ZOOM = 4;
 export const DEFAULT_TACHIE_VIEW: TachieView = { zoom: 1, x: 0.5, y: 0.5 };
 
 export function clampView(view: TachieView): TachieView {
-  const zoom = Math.min(
-    MAX_TACHIE_ZOOM,
-    Math.max(MIN_TACHIE_ZOOM, view.zoom),
-  );
+  const zoom = Math.min(MAX_TACHIE_ZOOM, Math.max(MIN_TACHIE_ZOOM, view.zoom));
   return {
     zoom: Math.round(zoom * 100) / 100,
     x: Math.round(Math.min(1, Math.max(0, view.x)) * 1000) / 1000,
@@ -114,10 +111,9 @@ export function guessIconFrame(puppet: TachiePuppet): IconFrame {
         return layer && boundsOf(layer);
       }),
     );
-  const eyes =
-    puppet.eyes && partBounds([puppet.eyes.open, puppet.eyes.closed]);
-  const mouth =
-    puppet.mouth && partBounds([puppet.mouth.closed, ...puppet.mouth.opens]);
+  const paths = puppet.facePaths;
+  const eyes = partBounds(paths.eyes);
+  const mouth = partBounds(paths.mouth);
   const drawn = drawnBounds(puppet.still) ?? {
     x: 0,
     y: 0,
@@ -135,6 +131,20 @@ export function guessIconFrame(puppet: TachiePuppet): IconFrame {
     });
   }
   const size = Math.min(drawn.width, drawn.height * 0.4);
+  if (eyes != undefined) {
+    const wide = Math.min(eyes.width * 2.4, document.width);
+    return clampFrame(document, {
+      x: eyes.x + eyes.width / 2 - wide / 2,
+      y: eyes.y + eyes.height / 2 - wide * 0.48,
+      size: wide,
+    });
+  }
+  if (mouth != undefined)
+    return clampFrame(document, {
+      x: mouth.x + mouth.width / 2 - size / 2,
+      y: mouth.y + mouth.height / 2 - size * 0.68,
+      size,
+    });
   return clampFrame(document, {
     x: drawn.x + drawn.width / 2 - size / 2,
     y: drawn.y,
