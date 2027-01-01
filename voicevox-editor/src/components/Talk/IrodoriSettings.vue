@@ -1880,6 +1880,20 @@ const speedTargetCount = computed(() => selectedAudioKeys.value.length);
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
+/* 幅が狭い欄なので、余白を詰めて上下ボタンを出さず、「0.58」が全部見えるようにする */
+.strength-row :deep(.q-field__control),
+.additional-speaker-row :deep(.q-field__control) {
+  padding: 0 6px;
+}
+.strength-row :deep(input[type="number"]),
+.additional-speaker-row :deep(input[type="number"]) {
+  appearance: textfield;
+}
+.strength-row :deep(input[type="number"]::-webkit-inner-spin-button),
+.additional-speaker-row :deep(input[type="number"]::-webkit-inner-spin-button) {
+  appearance: none;
+  margin: 0;
+}
 .primary-strength-row,
 .speed-row {
   grid-template-columns: minmax(112px, 1fr) minmax(88px, 1.3fr) 74px;

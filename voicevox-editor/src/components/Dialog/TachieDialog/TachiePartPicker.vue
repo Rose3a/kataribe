@@ -226,16 +226,11 @@ onBeforeUnmount(() => window.clearTimeout(timer));
   flex-direction: column;
   gap: 8px;
 }
-/* 候補が多くても、どの欄を選んでいるかが見えるように上に残す */
 .head {
-  position: sticky;
-  top: 0;
-  z-index: 1;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 2px 2px 8px;
-  background: colors-v2.$background;
+  padding: 2px 2px 0;
 }
 .slots {
   display: flex;
@@ -292,7 +287,12 @@ button {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(88px, 1fr));
   gap: 8px;
-  padding: 2px;
+  /* 候補が多くても、どの欄を選んでいるかが見えるように、候補だけをこの枠の中で送る */
+  max-height: clamp(240px, 45vh, 460px);
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid colors-v2.$border;
+  border-radius: 6px;
 }
 .choice {
   position: relative;
