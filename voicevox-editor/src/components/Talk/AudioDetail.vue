@@ -94,6 +94,7 @@ import type { EngineManifest } from "@/openapi/models";
 import { useShiftKey, useAltKey } from "@/composables/useModifierKey";
 import { useHotkeyManager } from "@/plugins/hotkeyPlugin";
 import { handlePossiblyNotMorphableError } from "@/store/audioGenerate";
+import { describeEngineError } from "@/helpers/irodoriError";
 
 const props = defineProps<{
   activeAudioKey: AudioKey;
@@ -254,7 +255,7 @@ const play = async () => {
     const msg = handlePossiblyNotMorphableError(e);
     void store.actions.SHOW_ALERT_DIALOG({
       title: "再生に失敗しました",
-      message: msg ?? "エンジンの再起動をお試しください。",
+      message: msg ?? (await describeEngineError(e)),
     });
   }
 };

@@ -2491,6 +2491,7 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
           state.audioItems,
         );
         const generatedAudioKeys: AudioKey[] = [];
+        const failures: { audioKey: AudioKey; error: unknown }[] = [];
         // 行どうしを WebAudio の時刻予約で隙間なくつなぐ（audio 要素の鳴らし直しだと
         // 切り替えごとに約 60ms 途切れる）。表示の切り替えは実際に鳴り始めたときに行う。
         const output = new GaplessPlayer(state.savingSetting.audioOutputDevice);
@@ -2569,6 +2570,7 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
             audioKey: e.audioKey,
             nowGenerating: false,
           });
+          failures.push({ audioKey: e.audioKey, error: e.error });
           window.backend.logError(
             e.error,
             `Failed to generate audio for ${e.audioKey}.`,
@@ -2612,6 +2614,7 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
             });
           });
         }
+        return failures;
       },
     ),
   },

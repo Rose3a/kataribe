@@ -575,7 +575,8 @@ export type AudioStoreTypes = {
   };
 
   PLAY_CONTINUOUSLY_AUDIO: {
-    action(): void;
+    /** 生成できずに飛ばした行を返す。 */
+    action(): Promise<{ audioKey: AudioKey; error: unknown }[]>;
   };
 };
 

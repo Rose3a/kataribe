@@ -805,9 +805,6 @@
       <div v-if="error" role="alert" class="text-negative text-caption">
         {{ error }}
       </div>
-      <div v-if="lineError" role="alert" class="text-negative text-caption">
-        {{ lineError }}
-      </div>
       <div v-if="!canPlayActiveLine" class="text-caption">
         セリフを入力すると、この行を生成できます
       </div>
@@ -815,6 +812,11 @@
         この行を生成中。停止は上のボタンから
       </div>
       <div class="settings-action" data-tutorial-target="play-active-line">
+        <!-- 欄の下の方に出すとスクロールしないと見えないので、ボタンのすぐ上に出す -->
+        <div v-if="lineError" role="alert" class="line-error">
+          <QIcon name="error_outline" size="18px" />
+          <span>{{ lineError }}</span>
+        </div>
         <QBtn
           color="primary"
           icon="play_arrow"
@@ -840,6 +842,7 @@ import {
   irodoriRequest,
   refreshIrodoriSpeakers,
 } from "@/helpers/irodoriEngine";
+import { describeEngineError } from "@/helpers/irodoriError";
 import {
   clearAudioCache,
   handlePossiblyNotMorphableError,
@@ -1628,64 +1631,34 @@ function adjustSeed(delta: number) {
   );
   saveSeed();
 }
-// エンジンが返した理由を、その場で読める日本語にまとめる。
-// ワーカー落ちはスタックトレースが返るので、原因だけを短く伝える。
-function summarizeEngineError(cause: unknown, detail: string): string {
-  if (/worker|NoneType|stdin|UnicodeDecodeError|pipe/i.test(detail)) {
-    return "エンジンの生成ワーカーが停止しました。セリフを短く分けて試すか、エンジンを再起動してください";
-  }
-  const head =
-    detail
-      .split("\n")
-      .map((line) => line.trim())
-      .find((line) => line !== "" && !/^Traceback/.test(line)) ?? "";
-  if (head) return head;
-  return cause instanceof Error
-    ? cause.message
-    : "再生に失敗しました。エンジンの再起動をお試しください。";
-}
-// 失敗時にエンジンが返したJSONの detail を取り出す。
-// 422 は VOICEVOX と同じく [{ loc, msg }] の配列で返る。
-async function engineErrorDetail(cause: unknown): Promise<string> {
-  const response = (cause as { response?: Response } | undefined)?.response;
-  if (response == undefined || typeof response.clone !== "function") return "";
-  try {
-    const body = await response.clone().text();
-    const detail = (JSON.parse(body) as { detail?: unknown }).detail;
-    if (Array.isArray(detail)) {
-      return detail
-        .map((item: { loc?: unknown[]; msg?: string }) =>
-          `${item.loc?.at(-1) ?? ""}: ${item.msg ?? ""}`.trim(),
-        )
-        .join(" / ");
-    }
-    return typeof detail === "string" ? detail : "";
-  } catch {
-    return "";
-  }
-}
 // セリフ1行だけの音声生成と再生。連続再生と違い、対象は選択中の行のみ。
 // 停止はツールバーの既存ボタンに任せる。
 const linePlaying = ref(false);
-const lineError = ref("");
+const lineFailure = ref<{ audioKey: AudioKey; message: string }>();
+// 失敗した行を選んでいるときだけ出す。ほかの行に移ったら、その行の失敗に見えないよう隠す
+const lineError = computed(() =>
+  lineFailure.value?.audioKey === props.activeAudioKey
+    ? lineFailure.value.message
+    : "",
+);
 const canPlayActiveLine = computed(
   () => (audioItem.value?.text.trim().length ?? 0) > 0,
 );
 async function playActiveLine() {
   if (linePlaying.value || locked.value) return;
   if (!canPlayActiveLine.value) {
-    lineError.value = "セリフが空欄のため生成できません";
     return;
   }
+  const audioKey = props.activeAudioKey;
   linePlaying.value = true;
-  lineError.value = "";
+  lineFailure.value = undefined;
   try {
-    await store.actions.PLAY_AUDIO({ audioKey: props.activeAudioKey });
+    await store.actions.PLAY_AUDIO({ audioKey });
   } catch (cause) {
-    const detail = await engineErrorDetail(cause);
-    const message = handlePossiblyNotMorphableError(cause);
-    lineError.value =
-      message == undefined ? summarizeEngineError(cause, detail) : message;
+    const message =
+      handlePossiblyNotMorphableError(cause) ??
+      (await describeEngineError(cause));
+    lineFailure.value = { audioKey, message };
   } finally {
     linePlaying.value = false;
   }
@@ -1934,11 +1907,22 @@ const speedTargetCount = computed(() => selectedAudioKeys.value.length);
   color: var(--color-display);
 }
 .settings-action {
+  /* パネルの余白の分も覆い、下の欄の文字がボタンのまわりに見えないようにする */
   position: sticky;
-  bottom: 0;
+  bottom: -16px;
   z-index: 2;
-  padding: 8px 0;
+  margin: 0 -16px -16px;
+  padding: 10px 16px 14px;
+  border-top: 1px solid rgba(var(--color-display-rgb), 0.16);
   background: var(--color-background);
+}
+.line-error {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--q-negative, #c10015);
+  font-size: 0.8rem;
+  line-height: 1.5;
 }
 .settings-action :deep(.q-btn) {
   min-height: 44px;

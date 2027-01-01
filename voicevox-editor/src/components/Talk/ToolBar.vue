@@ -22,10 +22,11 @@
 <script setup lang="ts">
 import { computed, type ComputedRef } from "vue";
 import { useStore } from "@/store";
-import type { ToolbarButtonTagType } from "@/type/preload";
+import type { AudioKey, ToolbarButtonTagType } from "@/type/preload";
 import { getToolbarButtonName } from "@/store/utility";
 import { useHotkeyManager } from "@/plugins/hotkeyPlugin";
 import { handlePossiblyNotMorphableError } from "@/store/audioGenerate";
+import { describeEngineError } from "@/helpers/irodoriError";
 
 type ButtonContent = {
   text: string;
@@ -89,14 +90,38 @@ const undo = () => {
 const redo = () => {
   void store.actions.REDO({ editor });
 };
+/** 連続再生で飛ばした行を、行番号と理由つきで知らせる。同じ理由の行はまとめる。 */
+const showContinuousFailures = async (
+  failures: { audioKey: AudioKey; error: unknown }[],
+) => {
+  const linesByReason = new Map<string, number[]>();
+  for (const { audioKey, error } of failures) {
+    const reason =
+      handlePossiblyNotMorphableError(error) ??
+      (await describeEngineError(error));
+    const line = store.state.audioKeys.indexOf(audioKey) + 1;
+    linesByReason.set(reason, [...(linesByReason.get(reason) ?? []), line]);
+  }
+  void store.actions.SHOW_ALERT_DIALOG({
+    title: `${failures.length}行を生成できませんでした`,
+    message: [...linesByReason]
+      .map(([reason, lines]) => {
+        const shown = lines.slice(0, 10).join("・");
+        const rest = lines.length > 10 ? ` ほか${lines.length - 10}行` : "";
+        return `${shown}行目${rest}：${reason}`;
+      })
+      .join("\n"),
+  });
+};
 const playContinuously = async () => {
   try {
-    await store.actions.PLAY_CONTINUOUSLY_AUDIO();
+    const failures = await store.actions.PLAY_CONTINUOUSLY_AUDIO();
+    if (failures.length > 0) await showContinuousFailures(failures);
   } catch (e) {
     const msg = handlePossiblyNotMorphableError(e);
     void store.actions.SHOW_ALERT_DIALOG({
       title: "再生に失敗しました",
-      message: msg ?? "エンジンの再起動をお試しください。",
+      message: msg ?? (await describeEngineError(e)),
     });
   }
 };

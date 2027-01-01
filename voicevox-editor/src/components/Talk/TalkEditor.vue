@@ -175,6 +175,7 @@ import {
 import { isElectron } from "@/helpers/platform";
 import { dragAndDropReorder } from "@/helpers/reorderHelper";
 import { handlePossiblyNotMorphableError } from "@/store/audioGenerate";
+import { describeEngineError } from "@/helpers/irodoriError";
 import { resolveLastUsedVoice } from "@/domain/irodori";
 
 const props = defineProps<{
@@ -369,7 +370,7 @@ const generateAndPlayActiveAudio = async () => {
     const msg = handlePossiblyNotMorphableError(e);
     void store.actions.SHOW_ALERT_DIALOG({
       title: "再生に失敗しました",
-      message: msg ?? "エンジンの再起動をお試しください。",
+      message: msg ?? (await describeEngineError(e)),
     });
   }
 };
