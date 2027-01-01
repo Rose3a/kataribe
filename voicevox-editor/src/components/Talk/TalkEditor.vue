@@ -75,6 +75,7 @@
                         ghostClass="ghost"
                         filter="input"
                         :preventOnFilter="false"
+                        :disabled="picking"
                         @start="onReorderStart"
                         @end="onReorderEnd"
                         @click.self="onAudioCellPaneClick"
@@ -92,16 +93,71 @@
                                 reorderingState.holdingAudioKey !== audioKey,
                             }"
                             :audioKey
+                            :picking
+                            :picked="pickedKeys.has(audioKey)"
                             @focusCell="focusCell"
+                            @pick="pickLine"
                           />
                         </template>
                       </Draggable>
+                      <!-- 一覧に重ねると行の削除ボタンが隠れるので、下に帯を分けて置く -->
                       <div
-                        v-if="showAddAudioItemButton"
-                        class="add-button-wrapper"
+                        v-if="picking"
+                        class="line-actions"
+                        role="group"
+                        aria-label="まとめて削除"
+                      >
+                        <span class="picked-count" aria-live="polite">{{
+                          pickedCount === 0
+                            ? "消す行を押してください（Shift で範囲）"
+                            : `${pickedCount}行を選択中`
+                        }}</span>
+                        <QSpace />
+                        <QBtn
+                          flat
+                          dense
+                          :label="
+                            pickedCount === audioKeys.length
+                              ? 'すべて外す'
+                              : 'すべて選ぶ'
+                          "
+                          :disable="uiLocked"
+                          @click="pickAllLines"
+                        />
+                        <QBtn flat dense label="やめる" @click="stopPicking" />
+                        <QBtn
+                          unelevated
+                          dense
+                          color="warning"
+                          textColor="white"
+                          icon="delete_outline"
+                          class="q-px-sm"
+                          :label="`${pickedCount}行を削除`"
+                          :disable="uiLocked || pickedCount === 0"
+                          @click="removePickedLines"
+                        />
+                      </div>
+                      <div
+                        v-else-if="
+                          showAddAudioItemButton || audioKeys.length > 1
+                        "
+                        class="line-actions"
                       >
                         <QBtn
-                          fab
+                          v-if="audioKeys.length > 1"
+                          flat
+                          dense
+                          icon="checklist"
+                          label="まとめて削除"
+                          class="q-px-sm"
+                          :disable="uiLocked"
+                          @click="startPicking"
+                        />
+                        <QSpace />
+                        <QBtn
+                          v-if="showAddAudioItemButton"
+                          round
+                          unelevated
                           icon="add"
                           color="primary"
                           textColor="display-on-primary"
@@ -149,7 +205,7 @@ import {
   watch,
 } from "vue";
 import Draggable from "vuedraggable";
-import { QResizeObserver } from "quasar";
+import { Notify, QResizeObserver } from "quasar";
 import AudioCell from "./AudioCell.vue";
 import AudioDetail from "./AudioDetail.vue";
 import AudioInfo from "./AudioInfo.vue";
@@ -159,12 +215,13 @@ import { useStore } from "@/store";
 import ProgressView from "@/components/ProgressView.vue";
 import EngineStartupOverlay from "@/components/EngineStartupOverlay.vue";
 import type { AudioItem } from "@/store/type";
-import type {
+import {
   AudioKey,
-  PresetKey,
-  SplitterPositionType,
-  Voice,
+  type PresetKey,
+  type SplitterPositionType,
+  type Voice,
 } from "@/type/preload";
+import { uuid4 } from "@/helpers/random";
 import { useHotkeyManager } from "@/plugins/hotkeyPlugin";
 import onetimeWatch from "@/helpers/onetimeWatch";
 import path from "@/helpers/path";
@@ -537,6 +594,121 @@ const duplicateAudioItem = async () => {
   audioCellRefs[newAudioKey].focusCell({ focusTarget: "textField" });
 };
 
+// まとめて削除する行選び
+const picking = ref(false);
+const picked = ref<AudioKey[]>([]);
+let lastPicked: AudioKey | undefined;
+/** 選んだあとに元に戻すなどで無くなった行は数えない。 */
+const pickedKeys = computed(
+  () => new Set(audioKeys.value.filter((key) => picked.value.includes(key))),
+);
+const pickedCount = computed(() => pickedKeys.value.size);
+const startPicking = () => {
+  // 複数選択で選んである行があれば、それを選んだ状態から始める
+  picked.value =
+    isMultiSelectEnabled.value && selectedAudioKeys.value.length > 1
+      ? [...selectedAudioKeys.value]
+      : [];
+  lastPicked = undefined;
+  picking.value = true;
+};
+const stopPicking = () => {
+  picking.value = false;
+  picked.value = [];
+};
+const pickLine = (audioKey: AudioKey, range: boolean) => {
+  const next = new Set(pickedKeys.value);
+  const on = !next.has(audioKey);
+  const from =
+    lastPicked == undefined ? -1 : audioKeys.value.indexOf(lastPicked);
+  const to = audioKeys.value.indexOf(audioKey);
+  if (range && from >= 0) {
+    // 範囲は、いつも選ぶ方にそろえる
+    for (const key of audioKeys.value.slice(
+      Math.min(from, to),
+      Math.max(from, to) + 1,
+    ))
+      next.add(key);
+  } else if (on) next.add(audioKey);
+  else next.delete(audioKey);
+  lastPicked = audioKey;
+  picked.value = [...next];
+};
+const pickAllLines = () => {
+  picked.value =
+    pickedCount.value === audioKeys.value.length ? [] : [...audioKeys.value];
+};
+const removePickedLines = async () => {
+  const removing = pickedKeys.value;
+  const keys = [...removing];
+  if (uiLocked.value || keys.length === 0) return;
+  const active = activeAudioKey.value;
+  // 残る行のうち、いまの行に近いもの（上を先に）へ移る
+  const index = active == undefined ? 0 : audioKeys.value.indexOf(active);
+  let next =
+    active != undefined && !removing.has(active)
+      ? active
+      : (audioKeys.value.slice(0, index).findLast((k) => !removing.has(k)) ??
+        audioKeys.value.slice(index).find((k) => !removing.has(k)));
+  let replacement: { audioKey: AudioKey; audioItem: AudioItem } | undefined;
+  if (next == undefined) {
+    // 全部消すときは、同じ話者の空の行を 1 つ残す
+    const baseAudioItem = store.state.audioItems[active ?? keys[0]];
+    next = AudioKey(uuid4());
+    replacement = {
+      audioKey: next,
+      audioItem: await store.actions.GENERATE_AUDIO_ITEM({
+        voice: baseAudioItem.voice,
+        presetKey: baseAudioItem.presetKey,
+        baseAudioItem,
+      }),
+    };
+  }
+  stopPicking();
+  if (replacement == undefined) {
+    await store.actions.SET_ACTIVE_AUDIO_KEY({ audioKey: next });
+    await store.actions.SET_SELECTED_AUDIO_KEYS({ audioKeys: [next] });
+  }
+  void store.actions.COMMAND_MULTI_REMOVE_AUDIO_ITEM({
+    audioKeys: keys,
+    replacement,
+  });
+  const commandId = store.getters.LAST_COMMAND_IDS.talk;
+  Notify.create({
+    message: `${keys.length}行を削除しました`,
+    color: "toast",
+    textColor: "toast-display",
+    timeout: 7000,
+    actions: [
+      {
+        label: "元に戻す",
+        textColor: "toast-button-display",
+        handler: () => {
+          // このあとに別の操作をしていたら、そちらを戻してしまうので何もしない
+          if (
+            !uiLocked.value &&
+            store.getters.LAST_COMMAND_IDS.talk === commandId
+          )
+            void store.actions.UNDO({ editor: "talk" });
+        },
+      },
+    ],
+  });
+};
+// 全部消したときと、それを元に戻したときは、いまの行が無くなるので先頭へ移る。
+// 行の表示ができてから移らないと、自動スクロールが行を見つけられない
+watch(
+  activeAudioKey,
+  (audioKey) => {
+    const first = audioKeys.value[0];
+    if (audioKey == undefined && first != undefined) {
+      void store.actions.SET_ACTIVE_AUDIO_KEY({ audioKey: first });
+      void store.actions.SET_SELECTED_AUDIO_KEYS({ audioKeys: [first] });
+    }
+  },
+  { flush: "post" },
+);
+
 // Pane
 const shouldShowPanes = computed<boolean>(
   () => store.getters.SHOULD_SHOW_PANES,
@@ -609,7 +781,10 @@ const audioItems = computed(() => store.state.audioItems);
 // 並び替え後、テキスト欄が１つで空欄なら話者を更新
 // 経緯 https://github.com/VOICEVOX/voicevox/issues/1229
 watch(userOrderedCharacterInfos, (userOrderedCharacterInfos) => {
-  if (!isCompletedInitialStartup.value || userOrderedCharacterInfos.length < 1) {
+  if (
+    !isCompletedInitialStartup.value ||
+    userOrderedCharacterInfos.length < 1
+  ) {
     return;
   }
 
@@ -839,7 +1014,8 @@ const onAudioCellPaneClick = () => {
   flex-shrink: 1;
   flex-basis: 0;
 
-  position: relative;
+  display: flex;
+  flex-direction: column;
   height: 100%;
 
   &.is-dragging {
@@ -850,26 +1026,28 @@ const onAudioCellPaneClick = () => {
     overflow-x: hidden;
     overflow-y: scroll;
 
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: 0;
-    right: 0;
-
-    padding-bottom: 70px;
+    flex: 1 1 0;
+    min-height: 0;
   }
 
   .draggable-cursor {
     cursor: grab;
   }
 
-  .add-button-wrapper {
-    position: absolute;
-    right: 0px;
-    bottom: 0px;
+  .line-actions {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    min-height: 56px;
+    padding: 6px 26px 6px 12px;
+    border-top: 1px solid rgba(colors.$display-rgb, 0.15);
+    background: colors.$background;
+  }
 
-    margin-right: 26px;
-    margin-bottom: 10px;
+  .picked-count {
+    font-size: 0.85rem;
   }
 }
 

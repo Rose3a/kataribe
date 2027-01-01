@@ -5,6 +5,7 @@
     tabindex="-1"
     :class="{
       active: isActiveAudioCell,
+      picked: picking && picked,
       // selectedクラスはテストで使われているので残す。
       // TODO: テストをこのクラスに依存しないようにして、このクラスを消す。
       selected: isSelectedAudioCell && isMultiSelectEnabled,
@@ -17,10 +18,28 @@
     @keydown.prevent.down="moveDownCell"
     @click.self="onRootClick"
   >
+    <!-- まとめて削除する行を選ぶ間は、行のどこを押しても印が付く -->
+    <template v-if="picking">
+      <QIcon
+        :name="picked ? 'check_box' : 'check_box_outline_blank'"
+        :color="picked ? 'warning' : 'display'"
+        size="sm"
+        class="pick-mark"
+      />
+      <button
+        type="button"
+        class="click-hitbox pick-hitbox"
+        role="checkbox"
+        :aria-checked="picked"
+        :aria-label="`${textLineNumberIndex}行目を選ぶ`"
+        :disabled="uiLocked"
+        @click="emit('pick', audioKey, $event.shiftKey)"
+      />
+    </template>
     <!-- 複数選択用のヒットボックス -->
     <!-- テキスト欄の範囲選択との競合を防ぐため、activeの時はCtrlでしか出現しないようにする。 -->
     <div
-      v-if="
+      v-else-if="
         isMultiSelectEnabled && isActiveAudioCell
           ? isCtrlOrCommandKeyDown
           : isCtrlOrCommandKeyDown || isShiftKeyDown
@@ -105,7 +124,7 @@
             {{ audioDuration.toFixed(2) }}s
           </div>
           <QBtn
-            v-if="enableDeleteButton"
+            v-if="enableDeleteButton && !picking"
             round
             flat
             icon="delete_outline"
@@ -286,6 +305,9 @@ import {
 
 const props = defineProps<{
   audioKey: AudioKey;
+  /** まとめて削除する行を選んでいる間か。 */
+  picking?: boolean;
+  picked?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -296,6 +318,7 @@ const emit = defineEmits<{
     e: "focusCell",
     payload: { audioKey: AudioKey; focusTarget?: "textField" | "root" },
   ): void;
+  (e: "pick", audioKey: AudioKey, range: boolean): void;
 }>();
 
 defineExpose({
@@ -1164,6 +1187,10 @@ const appendTake = () => {
     background-color: colors.$active-point-focus;
   }
 
+  &.picked {
+    background-color: rgba(colors.$warning-rgb, 0.12);
+  }
+
   &:first-child {
     margin-top: 0.6rem;
   }
@@ -1397,6 +1424,21 @@ const appendTake = () => {
   background: none;
   z-index: 1;
   cursor: default;
+}
+
+.pick-mark {
+  height: 2rem;
+  margin-right: -0.5rem;
+}
+
+.pick-hitbox {
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid colors.$primary;
+  }
 }
 
 .audio-length {

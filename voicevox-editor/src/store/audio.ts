@@ -2686,12 +2686,18 @@ export const audioCommandStore = transformCommandStore(
     },
 
     COMMAND_MULTI_REMOVE_AUDIO_ITEM: {
-      mutation(draft, { audioKeys }: { audioKeys: AudioKey[] }) {
+      mutation(draft, { audioKeys, replacement }) {
+        if (replacement != undefined) {
+          audioStore.mutations.INSERT_AUDIO_ITEM(draft, {
+            ...replacement,
+            prevAudioKey: undefined,
+          });
+        }
         for (const audioKey of audioKeys) {
           audioStore.mutations.REMOVE_AUDIO_ITEM(draft, { audioKey });
         }
       },
-      action({ mutations }, payload: { audioKeys: AudioKey[] }) {
+      action({ mutations }, payload) {
         mutations.COMMAND_MULTI_REMOVE_AUDIO_ITEM(payload);
       },
     },

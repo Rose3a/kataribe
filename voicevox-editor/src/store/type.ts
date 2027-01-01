@@ -617,8 +617,15 @@ export type AudioCommandStoreTypes = {
   };
 
   COMMAND_MULTI_REMOVE_AUDIO_ITEM: {
-    mutation: { audioKeys: AudioKey[] };
-    action(payload: { audioKeys: AudioKey[] }): void;
+    mutation: {
+      audioKeys: AudioKey[];
+      /** 全部消すときに、代わりに置く行。 */
+      replacement?: { audioKey: AudioKey; audioItem: AudioItem };
+    };
+    action(payload: {
+      audioKeys: AudioKey[];
+      replacement?: { audioKey: AudioKey; audioItem: AudioItem };
+    }): void;
   };
 
   COMMAND_SET_AUDIO_KEYS: {
