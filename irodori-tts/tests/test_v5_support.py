@@ -1052,8 +1052,16 @@ class V5TensorRTTests(unittest.TestCase):
             self.assertTrue(req_cont.continuation_retry_on_cutoff)
             self.assertAlmostEqual(req_cont.continuation_tail_seconds, 0.12)
             self.assertAlmostEqual(req_cont.continuation_gap_max, tts_cli.V5_CONT_GAP_MAX)
+            self.assertEqual(req_cont.continuation_lead_frames, tts_cli.V5_CONT_LEAD_FRAMES)
+            self.assertEqual(req_cont.continuation_max_retries, tts_cli.V5_CONT_MAX_RETRIES)
+            self.assertAlmostEqual(req_cont.continuation_tail_max, tts_cli.V5_CONT_TAIL_MAX)
+            # 続きでない行には効かせない
+            tts.synthesize(text="単独です。", speaker="tsukuyomi", out_wav=Mock())
+            req_single = backend.synthesize.call_args.args[0]
+            self.assertEqual(req_single.continuation_lead_frames, 0)
+            self.assertIsNone(req_single.continuation_tail_max)
 
-        # Verify _finish_request triggers at most 1 retry ONLY when frame ceiling is hit with active tail
+        # Verify _finish_request retries (once by default) ONLY when frame ceiling is hit with active tail
         hop = 1920
         rt = object.__new__(InferenceRuntime)
         rt.model_device = torch.device("cpu")
@@ -1062,13 +1070,14 @@ class V5TensorRTTests(unittest.TestCase):
         rt.defaults = SimpleNamespace(max_clip_frames=1500)
         rt._kept_samples = lambda plan, latent: plan.target_samples
 
-        def _make_plan(*, retry_enabled: bool = True, target_frames: int = 40):
+        def _make_plan(*, retry_enabled: bool = True, target_frames: int = 40, manual=None, **cont):
             req = SamplingRequest(
                 text="続き",
                 original_text="前",
                 continuation_latent=torch.zeros((25, 32)),
                 continuation_retry_on_cutoff=retry_enabled,
                 watermark=False,
+                **cont,
             )
             return RequestPlan(
                 req=req,
@@ -1087,7 +1096,7 @@ class V5TensorRTTests(unittest.TestCase):
                 rf_options={},
                 min_seconds=0.5,
                 max_seconds=59.0,
-                manual_seconds=None,
+                manual_seconds=manual,
                 duration_scale=1.0,
                 target_frames=target_frames,
                 target_samples=target_frames * hop,
@@ -1131,6 +1140,38 @@ class V5TensorRTTests(unittest.TestCase):
             plan3, torch.ones((1, 40, 32)), started=0.0, tag_scale=None, log_fn=lambda _: None
         )
         self.assertEqual(calls, [])
+
+        # Case 4: 途切れている間だけ長くし、読み終わったら止める
+        rt._kept_samples = lambda plan, latent: plan.target_samples
+        finish = lambda plan: rt._finish_request(
+            plan, torch.ones((1, plan.target_frames, 32)), started=0.0, tag_scale=None,
+            log_fn=lambda _: None)
+        rt._decode = lambda plan, lat: (torch.ones((1, 1, lat.shape[1] * hop)) * 0.5
+                                        if lat.shape[1] < 70 else decode_with_tail(plan, lat))
+        finish(_make_plan(continuation_max_retries=3))
+        self.assertEqual(calls, [55, 70])
+        # Case 5: 読み終わらなくても 3 回まで。上限の長さに達したらそこで止める
+        rt._decode = lambda plan, lat: torch.ones((1, 1, lat.shape[1] * hop)) * 0.5
+        calls.clear()
+        finish(_make_plan(continuation_max_retries=3))
+        self.assertEqual(calls, [55, 70, 85])
+        calls.clear()
+        finish(_make_plan(target_frames=1400, continuation_max_retries=3))
+        self.assertEqual(calls, [1475])  # 59 秒
+        calls.clear()
+        finish(_make_plan(manual=1.6, continuation_max_retries=3))
+        self.assertEqual(calls, [])
+        # Case 6: 余った末尾の無音は切り、latent の長さも音に合わせる。秒数を指定した行は切らない
+        def decode_long_tail(plan, lat):
+            out = torch.ones((1, 1, lat.shape[1] * hop)) * 0.5
+            out[:, :, -sr:] = 0.0
+            return out
+        rt._decode = decode_long_tail
+        res = finish(_make_plan(target_frames=100, continuation_tail_max=0.3))
+        self.assertEqual(res.audio.shape[-1], (100 - 17) * hop)
+        self.assertEqual(len(res.latents[0]), 100 - 17)
+        res = finish(_make_plan(target_frames=100, manual=4.0, continuation_tail_max=0.3))
+        self.assertEqual(res.audio.shape[-1], 100 * hop)
 
     def test_v5_cfg_zero_star_solvers_caption_cache_and_cuda_graphs(self):
         import cuda_graphs

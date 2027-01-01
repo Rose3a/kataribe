@@ -52,8 +52,13 @@ BLOCKWISE_EDGE_CAP_FRAMES = 12.0
 BLOCKWISE_LEAD_AFTER_STOP = 20
 BLOCKWISE_LEAD_CONTINUING = 2
 BLOCKWISE_STOP_CHARS = "。！？!?…」』）)"
-# v5 continuation: 1回目の時間予測は本家と同一にし、フレーム上限でぶつ切りになった行だけ
-# 自動で1回長めにリトライする。生成後の先頭の余剰無音は前の行の末尾無音と合わせて V5_CONT_GAP_MAX 秒までに整える。
+# v5 continuation: 時間予測は新しい文の分だけで、続きの行の頭に入る間（0.7〜1.0 秒）を数えない。
+# その分を足して作り、まだ途中で切れた行だけ、読み終わるまで約 1.2 倍ずつ長くして作り直す
+# （work/v5_cont_cutoff で遅めの 4 話者 504 行の途切れが 117 → 10 行）。
+V5_CONT_LEAD_FRAMES = 20  # 0.8 秒
+V5_CONT_MAX_RETRIES = 3
+V5_CONT_TAIL_MAX = 0.3  # 余った末尾の無音はこの秒数まで
+# 生成後の先頭の余剰無音は前の行の末尾無音と合わせて V5_CONT_GAP_MAX 秒までに整える。
 V5_CONT_GAP_MAX = 0.35
 _TRAILING_TAGS_RE = re.compile(r"(?:\s*(?:</?[a-zA-Z0-9_-]+>|\[[^\[\]]*\]))+\s*$")
 
@@ -1948,7 +1953,10 @@ class IrodoriTTS:
                     request.original_text = orig_text
                     request.continuation_tail_seconds = float(prefix_tail_seconds)
                     request.continuation_gap_max = V5_CONT_GAP_MAX
+                    request.continuation_lead_frames = V5_CONT_LEAD_FRAMES
+                    request.continuation_tail_max = V5_CONT_TAIL_MAX
                     request.continuation_retry_on_cutoff = True
+                    request.continuation_max_retries = V5_CONT_MAX_RETRIES
                 else:
                     print("[irodori] v5 continuation requires original_text (prefix_prev_text); "
                           "generating it on its own", file=sys.stderr, flush=True)

@@ -906,6 +906,10 @@ class InferenceRuntime:
                 f"{self._frames_to_seconds(max_frames):.1f}s"
             )
         target_frames = max(min_frames, min(max_frames, target_frames))
+        lead_frames = 0
+        if plan.history_latent is not None and len(plan.history_latent) > 0:
+            lead_frames = max(0, int(plan.req.continuation_lead_frames))
+            target_frames = min(max_frames, target_frames + lead_frames)
         target_samples = int(target_frames * hop_length)
         # The minimum and maximum can fall inside the same codec frame.
         if max_samples is not None:
@@ -914,7 +918,7 @@ class InferenceRuntime:
         plan.stage_timings.append(("predict_duration", seconds))
         msg = (
             f"info: predicted duration frames={predicted_frames:.1f}, "
-            f"scale={plan.duration_scale:.3f}, using_frames={target_frames} "
+            f"scale={plan.duration_scale:.3f}, lead={lead_frames}, using_frames={target_frames} "
             f"({target_samples / float(self.codec.sample_rate):.3f}s)."
         )
         plan.messages.append(msg)
@@ -1010,39 +1014,44 @@ class InferenceRuntime:
             detail=f" ({plan.decode_mode})",
         )
 
+        retries = 0
         if (
-            hit_cutoff
-            and bool(plan.req.continuation_retry_on_cutoff)
+            bool(plan.req.continuation_retry_on_cutoff)
             and plan.manual_seconds is None
             and plan.num_candidates == 1
             and plan.history_latent is not None
             and len(plan.history_latent) > 0
         ):
+            retries = max(0, int(plan.req.continuation_max_retries))
+        for attempt in range(1, retries + 1):
+            if not hit_cutoff:
+                break
             retry_frames, retry_samples = self._cutoff_retry_target_length(plan)
-            if retry_frames > plan.target_frames:
-                sr = float(self.codec.sample_rate)
-                msg = (
-                    f"info: continuation hit frame ceiling (tail_sil={tail_sil:.2f}s); "
-                    f"retrying once with {retry_frames} frames ({retry_samples / sr:.3f}s)."
-                )
-                plan.messages.append(msg)
-                log_fn(msg)
-                plan.target_frames = retry_frames
-                plan.target_samples = retry_samples
-                retry_latents = self._generate(
-                    [plan], tag_scale=tag_scale, step_callback=None, log_fn=log_fn
-                )
-                retry_decode_start = start_timer(self.model_device, self.codec_device)
-                audios, kept_latents, _, _ = self._decode_candidates(
-                    plan, retry_latents[:, : plan.target_frames]
-                )
-                _record_stage(
-                    [plan],
-                    "decode_latent_retry",
-                    elapsed_seconds(retry_decode_start, self.model_device, self.codec_device),
-                    log_fn,
-                    detail=f" ({plan.decode_mode})",
-                )
+            if retry_frames <= plan.target_frames:
+                break  # already at the longest clip
+            sr = float(self.codec.sample_rate)
+            msg = (
+                f"info: continuation hit frame ceiling (tail_sil={tail_sil:.2f}s); "
+                f"retry {attempt}/{retries} with {retry_frames} frames ({retry_samples / sr:.3f}s)."
+            )
+            plan.messages.append(msg)
+            log_fn(msg)
+            plan.target_frames = retry_frames
+            plan.target_samples = retry_samples
+            retry_latents = self._generate(
+                [plan], tag_scale=tag_scale, step_callback=None, log_fn=log_fn
+            )
+            retry_decode_start = start_timer(self.model_device, self.codec_device)
+            audios, kept_latents, hit_cutoff, tail_sil = self._decode_candidates(
+                plan, retry_latents[:, : plan.target_frames]
+            )
+            _record_stage(
+                [plan],
+                "decode_latent_retry",
+                elapsed_seconds(retry_decode_start, self.model_device, self.codec_device),
+                log_fn,
+                detail=f" ({plan.decode_mode})",
+            )
 
         if bool(plan.req.watermark):
             watermarker = self._ensure_watermarker()
@@ -1077,7 +1086,7 @@ class InferenceRuntime:
         )
 
     def _cutoff_retry_target_length(self, plan: RequestPlan) -> tuple[int, int]:
-        """Expanded ``(target_frames, target_samples)`` for a single cutoff retry, clamped
+        """Expanded ``(target_frames, target_samples)`` for the next cutoff retry, clamped
         to the plan's maximum allowed clip length."""
         hop = self._hop_length
         sr = int(self.codec.sample_rate)
@@ -1114,11 +1123,10 @@ class InferenceRuntime:
         audios: list[torch.Tensor] = []
         kept_latents: list[torch.Tensor] = []
         gap_max = plan.req.continuation_gap_max
-        trim_cont_lead = (
-            gap_max is not None
-            and plan.history_latent is not None
-            and len(plan.history_latent) > 0
-        )
+        tail_max = plan.req.continuation_tail_max
+        continues = plan.history_latent is not None and len(plan.history_latent) > 0
+        trim_cont_lead = gap_max is not None and continues
+        trim_cont_tail = tail_max is not None and continues and plan.manual_seconds is None
         sr = int(self.codec.sample_rate)
         hop = self._hop_length
         fps = sr / float(hop)
@@ -1143,6 +1151,12 @@ class InferenceRuntime:
                     cut_samples = min(head_cut_frames * hop, max(0, audio.shape[-1] - hop))
                     audio = audio[:, cut_samples:]
                     kept_lat = kept_lat[head_cut_frames:]
+            if trim_cont_tail and len(kept_lat) > 1:
+                tail = trailing_silence_seconds(audio, sr, floor_db=-40.0)
+                tail_cut_frames = min(int((tail - float(tail_max)) * fps), len(kept_lat) - 1)
+                if tail_cut_frames > 0:
+                    audio = audio[:, : max(hop, audio.shape[-1] - tail_cut_frames * hop)]
+                    kept_lat = kept_lat[: len(kept_lat) - tail_cut_frames]
             audios.append(audio)
             kept_latents.append(kept_lat)
         return audios, kept_latents, hit_cutoff, first_tail_sil

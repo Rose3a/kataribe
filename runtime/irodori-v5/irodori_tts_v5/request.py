@@ -66,13 +66,19 @@ class SamplingRequest:
     original_text: str | None = None
     continuation_wav: str | None = None
     continuation_latent: str | torch.Tensor | None = None
-    # Leading-silence cap (seconds) and automatic single-retry safeguard for continuations.
-    # Pass 1 always uses the upstream Duration Predictor estimate directly; if the audio hits
-    # the frame ceiling without flattening and still has active speech in the final window,
-    # an optional single retry expands target_frames so the utterance finishes cleanly.
+    # Leading-silence cap (seconds) and automatic retry safeguard for continuations.
+    # The Duration Predictor only counts the new text, but a continuation opens with a pause
+    # of about 0.7-1.0 s: continuation_lead_frames adds room for it (the surplus silence is
+    # cut afterwards, see continuation_gap_max and continuation_tail_max). If the audio still
+    # hits the frame ceiling without flattening and has active speech in the final window,
+    # target_frames is expanded up to continuation_max_retries times until it finishes.
     continuation_tail_seconds: float = 0.0
     continuation_gap_max: float | None = None
+    continuation_lead_frames: int = 0
+    # Trailing-silence cap (seconds); None keeps all of it.
+    continuation_tail_max: float | None = None
     continuation_retry_on_cutoff: bool = False
+    continuation_max_retries: int = 1
     continuation_retry_tail_threshold: float = 0.06
     continuation_retry_scale: float = 1.22
     continuation_retry_min_extra_frames: int = 15
