@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import mimetypes
+import os
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -75,25 +76,90 @@ _DIM_TAG = re.compile(r"\.\d{2,5}$")
 _VARIANT_TAG = re.compile(r"(?:\.v5)?(?:\.\d{2,5})?$")
 
 
+_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def _existing(candidates, max_bytes: int):
+    """(フォルダ, ファイル名) の候補のうち、実際にある画像を順に返す。
+
+    候補は 1 人あたり 200 個以上あり、1 つずつ有無を聞くと話者 100 人で数秒かかる。
+    フォルダの一覧を 1 回だけ読み、名前があるものだけを確かめる。
+    """
+    fold = str.lower if os.name == "nt" else str  # Windows は大文字と小文字を区別しない
+    listed: dict[Path, set[str]] = {}
+    for folder, name in candidates:
+        names = listed.get(folder)
+        if names is None:
+            try:
+                names = set(fold("/".join(os.listdir(folder))).split("/"))
+            except OSError:
+                names = set()
+            listed[folder] = names
+        if fold(name) in names:
+            image = folder / name
+            if image.is_file() and image.stat().st_size <= max_bytes:
+                yield image
+
+
+def _sidecars(path: Path, suffixes):
+    """話者名に ``suffixes`` を付けた画像の候補。``thumbnails`` フォルダを先に見る。"""
+    stem = speaker_stem(path)
+    return [(folder, stem + suffix + ext)
+            for folder in (path.parent / "thumbnails", path.parent)
+            for suffix in suffixes for ext in _IMAGE_EXTENSIONS]
+
+
+def _encoded(image: Path) -> tuple[str, str]:
+    mime = mimetypes.guess_type(image.name)[0] or "image/png"
+    return mime, base64.b64encode(image.read_bytes()).decode("ascii")
+
+
 def icon_file_for(path: Path) -> Path | None:
     """話者のアイコンにする画像。無ければ None（同梱の絵を使う）。"""
-    stem = speaker_stem(path)
-    # 画面で切り抜いたアイコン（tachie_store.py）は、もう一度切り抜かずにそのまま使う
-    chosen = path.with_name(stem + ".icon.png")
-    if chosen.is_file() and chosen.stat().st_size <= 2_000_000:
-        return chosen
-    extensions = (".png", ".jpg", ".jpeg", ".webp")
+    stem, here = speaker_stem(path), path.parent
     # A speaker may provide its UI icon in an ``icon`` directory.  Prefer it
     # over legacy sidecars so custom icons are used when both are present.
-    icon_dirs = (path.parent / "icon", path.parent / stem / "icon")
-    # The common layout keeps ``icon.png`` beside the speaker embedding.
-    candidates = [path.with_name("icon" + ext) for ext in extensions]
-    candidates += [directory / (stem + ext) for directory in icon_dirs for ext in extensions]
-    candidates += [directory / ("icon" + ext) for directory in icon_dirs for ext in extensions]
-    candidates += [path.with_name(stem + ext) for ext in extensions]
-    candidates = [path.parent / "thumbnails" / (stem + ext) for ext in extensions] + candidates
-    candidates += [path.with_suffix(ext) for ext in extensions]
-    return next((i for i in candidates if i.is_file() and i.stat().st_size <= 2_000_000), None)
+    icon_dirs = (here / "icon", here / stem / "icon")
+    places = [(here / "thumbnails", stem),
+              (here, "icon"),  # The common layout keeps ``icon.png`` beside the speaker embedding.
+              *((directory, stem) for directory in icon_dirs),
+              *((directory, "icon") for directory in icon_dirs),
+              (here, stem),
+              (here, path.stem)]
+    # 画面で切り抜いたアイコン（tachie_store.py）があれば、それを使う
+    candidates = [(here, stem + ".icon.png")]
+    candidates += [(folder, name + ext) for folder, name in places for ext in _IMAGE_EXTENSIONS]
+    return next(_existing(candidates, 2_000_000), None)
+
+
+@lru_cache(maxsize=256)
+def _square_icon(image: str, _mtime_ns: int, _size: int) -> str:
+    """アイコン用に切り抜いた PNG（base64）。画像が変わらない限り、作ったものを使い回す。"""
+    raw = Path(image).read_bytes()
+    try:
+        from PIL import Image
+        source = Image.open(io.BytesIO(raw)).convert("RGBA")
+        alpha = source.getchannel("A")
+        bbox = alpha.getbbox()
+        if bbox:
+            left, top, right, bottom = bbox
+            width, height = right - left, bottom - top
+            # Prefer the face/upper body for the square UI thumbnail.
+            side = max(width, int(height * 0.72))
+            center_x = (left + right) // 2
+            center_y = top + int(height * 0.36)
+            crop_left = max(0, min(source.width - side, center_x - side // 2))
+            crop_top = max(0, min(source.height - side, center_y - side // 2))
+            source = source.crop((crop_left, crop_top, crop_left + side, crop_top + side))
+        source.thumbnail((512, 512), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        canvas.alpha_composite(source, ((512 - source.width) // 2, (512 - source.height) // 2))
+        output = io.BytesIO()
+        canvas.save(output, format="PNG", optimize=True)
+        raw = output.getvalue()
+    except Exception:
+        pass
+    return base64.b64encode(raw).decode("ascii")
 
 
 def thumbnail_for(path: Path) -> tuple[str, str] | None:
@@ -102,33 +168,8 @@ def thumbnail_for(path: Path) -> tuple[str, str] | None:
     if image is not None:
         if image.name == speaker_stem(path) + ".icon.png":
             return "image/png", base64.b64encode(image.read_bytes()).decode("ascii")
-        mime = "image/png"
-        raw = image.read_bytes()
-        try:
-            from PIL import Image
-            source = Image.open(io.BytesIO(raw)).convert("RGBA")
-            alpha = source.getchannel("A")
-            bbox = alpha.getbbox()
-            if bbox:
-                left, top, right, bottom = bbox
-                width, height = right - left, bottom - top
-                # Prefer the face/upper body for the square UI thumbnail.
-                side = max(width, int(height * 0.72))
-                center_x = (left + right) // 2
-                center_y = top + int(height * 0.36)
-                crop_left = max(0, min(source.width - side, center_x - side // 2))
-                crop_top = max(0, min(source.height - side, center_y - side // 2))
-                source = source.crop((crop_left, crop_top, crop_left + side, crop_top + side))
-            source.thumbnail((512, 512), Image.Resampling.LANCZOS)
-            canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
-            canvas.alpha_composite(source, ((512 - source.width) // 2, (512 - source.height) // 2))
-            output = io.BytesIO()
-            canvas.save(output, format="PNG", optimize=True)
-            raw = output.getvalue()
-        except Exception:
-            pass
-        encoded = base64.b64encode(raw).decode("ascii")
-        return mime, encoded
+        stat = image.stat()
+        return "image/png", _square_icon(str(image), stat.st_mtime_ns, stat.st_size)
     return _fallback_icon()
 
 
@@ -142,60 +183,36 @@ def mouth_parts_for(path: Path) -> dict[str, str] | None:
     Returns a shape -> base64 payload map, or None when nothing matches, so the
     editor can fall back to the single open-mouth image.
     """
-    stem = speaker_stem(path)
-    extensions = (".png", ".jpg", ".jpeg", ".webp")
+    wanted = {shape: _sidecars(path, (f"_mouth_{shape}", f".mouth-{shape}", f"_mouth{shape}"))
+              for shape in MOUTH_SHAPES}
+    found = set(_existing([c for candidates in wanted.values() for c in candidates], 2_000_000))
+    if not found:
+        return None
     parts: dict[str, str] = {}
-    for shape in MOUTH_SHAPES:
-        suffixes = (f"_mouth_{shape}", f".mouth-{shape}", f"_mouth{shape}")
-        candidates = [path.parent / "thumbnails" / f"{stem}{suffix}{ext}"
-                      for suffix in suffixes for ext in extensions]
-        candidates += [path.with_name(f"{stem}{suffix}{ext}")
-                       for suffix in suffixes for ext in extensions]
-        for image in candidates:
-            if image.is_file() and image.stat().st_size <= 2_000_000:
-                mime = mimetypes.guess_type(image.name)[0] or "image/png"
-                parts[shape] = base64.b64encode(image.read_bytes()).decode("ascii")
-                break
-    return parts or None
+    for shape, candidates in wanted.items():
+        image = next((folder / name for folder, name in candidates if folder / name in found), None)
+        if image is not None:
+            parts[shape] = _encoded(image)[1]
+    return parts
 
 
 def mouth_open_thumbnail_for(path: Path) -> tuple[str, str] | None:
     """Find an optional open-mouth sidecar using simple, portable names."""
-    stem = speaker_stem(path)
-    suffixes = ("_open", ".open", ".mouth-open", "_mouth")
-    extensions = (".png", ".jpg", ".jpeg", ".webp")
-    candidates = [path.parent / "thumbnails" / f"{stem}{suffix}{ext}"
-                  for suffix in suffixes for ext in extensions]
-    candidates += [path.with_name(f"{stem}{suffix}{ext}")
-                   for suffix in suffixes for ext in extensions]
-    for image in candidates:
-        if image.is_file() and image.stat().st_size <= 2_000_000:
-            mime = mimetypes.guess_type(image.name)[0] or "image/png"
-            return mime, base64.b64encode(image.read_bytes()).decode("ascii")
-    return None
+    image = next(_existing(_sidecars(path, ("_open", ".open", ".mouth-open", "_mouth")), 2_000_000), None)
+    return _encoded(image) if image is not None else None
 
 
 def blink_thumbnail_for(path: Path) -> tuple[str, str] | None:
     """Find an optional blink/eyes-closed sidecar."""
-    stem = speaker_stem(path)
     suffixes = ("_blink", ".blink", "_eyes-closed", ".eyes-closed", "_eye-close", ".eye-close", "_close", "_me")
-    extensions = (".png", ".jpg", ".jpeg", ".webp")
-    candidates = [path.parent / "thumbnails" / f"{stem}{suffix}{ext}"
-                  for suffix in suffixes for ext in extensions]
-    candidates += [path.with_name(f"{stem}{suffix}{ext}")
-                   for suffix in suffixes for ext in extensions]
-    for image in candidates:
-        if image.is_file() and image.stat().st_size <= 2_000_000:
-            raw = image.read_bytes()
-            mime = mimetypes.guess_type(image.name)[0] or "image/png"
-            return mime, base64.b64encode(raw).decode("ascii")
-    return None
+    image = next(_existing(_sidecars(path, suffixes), 2_000_000), None)
+    return _encoded(image) if image is not None else None
 
 
 def portrait_file_for(path: Path) -> Path | None:
     """話者の立ち絵にする画像。無ければ None（同梱の絵を使う）。"""
-    images = [path.with_name(speaker_stem(path) + ext) for ext in (".png", ".jpg", ".jpeg", ".webp")]
-    return next((i for i in images if i.is_file() and i.stat().st_size <= 8_000_000), None)
+    stem = speaker_stem(path)
+    return next(_existing([(path.parent, stem + ext) for ext in _IMAGE_EXTENSIONS], 8_000_000), None)
 
 
 def portrait_for(path: Path) -> tuple[str, str] | None:

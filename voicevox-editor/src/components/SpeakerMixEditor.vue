@@ -415,10 +415,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import {
-  irodoriRequest,
-  refreshIrodoriSpeakers,
-} from "@/helpers/irodoriEngine";
+import { irodoriRequest } from "@/helpers/irodoriEngine";
 import { useStore } from "@/store";
 import type { EngineId } from "@/type/preload";
 
@@ -749,7 +746,7 @@ async function save() {
     if (!response.ok) throw new Error(await responseError(response));
     status.value = `話者「${name}」を保存しました`;
     try {
-      await refreshIrodoriSpeakers(props.endpoint);
+      // 話者一覧はエンジンが保存のときに作り直しているので、ここでは読み込むだけでよい
       await store.actions.LOAD_CHARACTER({ engineId: props.engineId });
       const speakerResponse = await irodoriRequest(
         props.endpoint,

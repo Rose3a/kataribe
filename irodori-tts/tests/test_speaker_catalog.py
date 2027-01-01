@@ -39,6 +39,19 @@ class SpeakerCatalogTests(unittest.TestCase):
             self.assertEqual(id_to_name[2], "wakamo")
             self.assertEqual(len(speakers), 2)
 
+    def test_icon_is_rebuilt_after_the_picture_changes(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as temp:
+            speaker = Path(temp) / "wakamo.speaker.safetensors"
+            picture = Path(temp) / "wakamo.png"
+            Image.new("RGB", (64, 64), "red").save(picture)
+            red = thumbnail_for(speaker)
+            self.assertEqual(thumbnail_for(speaker), red)
+            Image.new("RGB", (80, 64), "blue").save(picture)
+            self.assertNotEqual(thumbnail_for(speaker), red)
+            picture.unlink()
+            self.assertNotEqual(thumbnail_for(speaker), red)
+
     def test_speaker_info_returns_loopback_resource_urls(self):
         image_bytes = b"\x89PNG\r\n\x1a\nresource"
         image = base64.b64encode(image_bytes).decode("ascii")

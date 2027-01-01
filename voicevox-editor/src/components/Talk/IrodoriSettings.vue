@@ -295,7 +295,8 @@
               v-if="hasActiveSpeakerSource && voiceCaptionText.trim()"
               class="settings-hint text-warning"
             >
-              現在、話者・音声参照と声質キャプションが両方指定されています（v5 では併用不可）。話者を「話者なし」にするか、声質キャプションを空欄にしてください。
+              現在、話者・音声参照と声質キャプションが両方指定されています（v5
+              では併用不可）。話者を「話者なし」にするか、声質キャプションを空欄にしてください。
             </p>
             <div
               v-if="
@@ -357,7 +358,9 @@
                     :label="`<${tag.name}> ${tag.label}`"
                     :title="tag.description"
                     :disable="locked"
-                    @click="wrapLineWithScopedTag(`<${tag.name}>`, `</${tag.name}>`)"
+                    @click="
+                      wrapLineWithScopedTag(`<${tag.name}>`, `</${tag.name}>`)
+                    "
                   />
                 </div>
                 <div class="v5-tag-group-title q-mt-xs">
@@ -843,7 +846,6 @@ import { createEngineUrl } from "@/domain/url";
 import {
   fetchIrodoriStatusQuietly,
   irodoriRequest,
-  refreshIrodoriSpeakers,
 } from "@/helpers/irodoriEngine";
 import { describeEngineError } from "@/helpers/irodoriError";
 import {
@@ -1494,7 +1496,7 @@ async function saveLineMix() {
     }
     const result = (await response.json()) as { speakerUuid?: string };
     mixSaveName.value = "";
-    await refreshIrodoriSpeakers(endpoint);
+    // 話者一覧はエンジンが保存のときに作り直しているので、ここでは読み込むだけでよい
     await store.actions.LOAD_CHARACTER({ engineId: props.engineId });
     const character = (store.state.characterInfos[props.engineId] ?? []).find(
       (info) => info.metas.speakerUuid === result.speakerUuid,
