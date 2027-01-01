@@ -161,6 +161,22 @@ async function post(
   );
 }
 
+/** エンジンが受け取る大きさの上限（tachie_store.py の MAX_UPLOAD_BYTES と同じ）。 */
+const MAX_UPLOAD_MB = 512;
+
+/** 大きすぎるファイルなら、その説明。送り始めると、エンジンの断りが届く前に接続が切れて理由を出せない。 */
+export function tachieFileProblem({
+  name,
+  size,
+}: Pick<File, "name" | "size">): string | undefined {
+  const megabytes = size / 1024 / 1024;
+  if (megabytes <= MAX_UPLOAD_MB) return undefined;
+  const advice = /\.zip$/i.test(name)
+    ? "ZIP を展開して、中の PSD を 1 つ選んでください。"
+    : "使わないレイヤーを減らすか、小さくした PSD を選んでください。";
+  return `ファイルが大きすぎます（${Math.ceil(megabytes)}MB）。読み込めるのは ${MAX_UPLOAD_MB}MB までです。${advice}`;
+}
+
 /** PSD か ZIP を話者に付ける。ZIP に PSD が複数あれば、選択肢を返して何もしない。 */
 export async function uploadTachie(
   endpoint: string,

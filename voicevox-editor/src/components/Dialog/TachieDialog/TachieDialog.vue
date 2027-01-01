@@ -529,6 +529,7 @@ import {
   loadTachieInfo,
   saveTachie,
   saveTachieIcon,
+  tachieFileProblem,
   tachieInfo,
   uploadTachie,
   type TachieChoice,
@@ -1108,6 +1109,12 @@ async function upload(file: File, entry?: string) {
   const url = endpoint.value;
   const speaker = speakerUuid.value;
   if (url == undefined || speaker == undefined) return;
+  const problem = tachieFileProblem(file);
+  if (problem != undefined) {
+    message.value = "";
+    error.value = problem;
+    return;
+  }
   if (info.value?.psd != undefined && choices.value == undefined) {
     const result = await showConfirmDialog({
       title: "立ち絵を替えます",
