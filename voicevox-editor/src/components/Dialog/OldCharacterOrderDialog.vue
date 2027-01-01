@@ -12,7 +12,7 @@
           <div class="column">
             <QToolbarTitle class="text-display">{{
               hasNewCharacter
-                ? "追加キャラクターの紹介"
+                ? "追加された話者"
                 : "設定 / キャラクター並び替え・試聴"
             }}</QToolbarTitle>
           </div>
@@ -50,7 +50,12 @@
       <QPageContainer>
         <QPage class="main">
           <div class="character-items-container">
-            <span class="text-h6 q-py-md">サンプルボイス一覧</span>
+            <span class="text-h6 q-pt-md">{{
+              hasSamples ? "サンプルボイス一覧" : "使える話者"
+            }}</span>
+            <p v-if="!hasSamples" class="q-mb-md">
+              声は、「完了」を押したあとの画面でセリフを入れて再生すると確かめられます。
+            </p>
             <div>
               <CharacterTryListenCard
                 v-for="characterInfo of characterInfos"
@@ -134,6 +139,11 @@ const characterInfosMap = computed(() => {
   });
   return map;
 });
+const hasSamples = computed(() =>
+  props.characterInfos.some((info) =>
+    info.metas.styles.some((style) => style.voiceSamplePaths.length > 0),
+  ),
+);
 const selectedCharacterInfo = computed(
   () => characterInfosMap.value[selectedCharacter.value],
 );
@@ -303,7 +313,10 @@ const updatePortrait = (portraitPath: string) => {
     white-space: pre-line;
     overflow-wrap: anywhere;
     text-align: center;
+    // 長い利用条件で立ち絵が押し出されないように、欄の中でスクロールさせる
     flex: none;
+    max-height: 40%;
+    overflow-y: auto;
   }
 }
 

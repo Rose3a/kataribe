@@ -208,7 +208,7 @@ export const IRODORI_SPOTLIGHT_STEPS: readonly IrodoriSpotlightStep[] = [
     target: "audio-cell-input",
     title: "1. セリフを入力",
     description:
-      "ここをクリックして読ませたいセリフを入力します。Enter や右下の「＋」ボタンで行を追加できます。",
+      "ここをクリックして読ませたいセリフを入力します。Shift+Enter や右下の「＋」ボタンで行を追加できます。",
     interactionHint:
       "実際に文字を入力してみましょう（スキップして「次へ」も可）",
     completedHint: "セリフを入力できました！",

@@ -1,7 +1,7 @@
 <template>
   <Teleport to="body">
     <div
-      v-if="isIrodoriSpotlightActive"
+      v-if="isShown"
       class="spotlight-root"
       role="dialog"
       aria-modal="false"
@@ -234,6 +234,14 @@ const SETTLE_MS = 480;
 
 const store = useStore();
 
+// 話者の一覧などの画面が前に出ている間は、閉じるまで始めるのを待つ（裏で始まると気付けない）
+const isShown = computed(
+  () =>
+    isIrodoriSpotlightActive.value &&
+    !store.state.isOldCharacterOrderDialogOpen &&
+    !store.state.isOldDefaultStyleSelectDialogOpen,
+);
+
 const stepIndex = computed({
   get: () => irodoriSpotlightStepIndex.value,
   set: (val: number) => {
@@ -363,7 +371,7 @@ function stopAnimLoop() {
 function runTrackLoop() {
   stopAnimLoop();
   const tick = () => {
-    if (!isIrodoriSpotlightActive.value) return;
+    if (!isShown.value) return;
     const el = findTargetElement();
     if (el !== currentTargetEl) {
       rebindTargetListeners(el);
@@ -446,12 +454,12 @@ function rebindTargetListeners(el: HTMLElement | null) {
 }
 
 function onWindowResizeOrScroll() {
-  if (!isIrodoriSpotlightActive.value) return;
+  if (!isShown.value) return;
   schedulePositionUpdate(false);
 }
 
 function onWindowKeydown(event: KeyboardEvent) {
-  if (!isIrodoriSpotlightActive.value) return;
+  if (!isShown.value) return;
   if (event.key === "Escape") {
     // Allow Quasar dropdowns / menus to handle Escape first
     if (document.querySelector(".q-menu")) return;
@@ -610,7 +618,18 @@ function goToSetupWizard() {
   });
 }
 
+/** 光らせる入力欄と話者欄は、行を選んでいないと画面に無い。 */
+function ensureActiveLine() {
+  const audioKey = store.state.audioKeys[0];
+  if (store.getters.ACTIVE_AUDIO_KEY != undefined || audioKey == undefined) {
+    return;
+  }
+  void store.actions.SET_ACTIVE_AUDIO_KEY({ audioKey });
+  void store.actions.SET_SELECTED_AUDIO_KEYS({ audioKeys: [audioKey] });
+}
+
 async function activateCurrentStep(animateTransition: boolean) {
+  ensureActiveLine();
   await nextTick();
   baselineText = activeAudioItem.value?.text ?? "";
   baselineVoiceKey = currentVoiceKey.value;
@@ -627,7 +646,7 @@ async function activateCurrentStep(animateTransition: boolean) {
 }
 
 watch(
-  isIrodoriSpotlightActive,
+  isShown,
   (active) => {
     if (active) {
       completedSteps.value = new Set();
@@ -649,7 +668,7 @@ watch(
 );
 
 watch(stepIndex, () => {
-  if (isIrodoriSpotlightActive.value) {
+  if (isShown.value) {
     void activateCurrentStep(true);
   }
 });
@@ -658,7 +677,7 @@ watch(
   () => activeAudioItem.value?.text ?? "",
   (text) => {
     if (
-      isIrodoriSpotlightActive.value &&
+      isShown.value &&
       currentStep.value.id === "input_text" &&
       text.trim().length > 0 &&
       text !== baselineText
@@ -670,7 +689,7 @@ watch(
 
 watch(currentVoiceKey, (voiceKey) => {
   if (
-    isIrodoriSpotlightActive.value &&
+    isShown.value &&
     currentStep.value.id === "select_speaker" &&
     voiceKey !== "" &&
     voiceKey !== baselineVoiceKey
@@ -682,11 +701,7 @@ watch(currentVoiceKey, (voiceKey) => {
 watch(
   () => store.getters.NOW_PLAYING,
   (playing) => {
-    if (
-      isIrodoriSpotlightActive.value &&
-      currentStep.value.id === "play_line" &&
-      playing
-    ) {
+    if (isShown.value && currentStep.value.id === "play_line" && playing) {
       markStepCompleted("play_line");
     }
   },

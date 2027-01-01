@@ -43,8 +43,21 @@
       :max-height="maxMenuHeight"
       @beforeShow="onMenuBeforeShow"
     >
+      <div v-if="characterInfos.length > 8" class="speaker-search">
+        <QInput
+          v-model="speakerSearch"
+          dense
+          outlined
+          clearable
+          autofocus
+          placeholder="話者名・フォルダ名で探す"
+          aria-label="話者を探す"
+        >
+          <template #prepend><QIcon name="search" size="18px" /></template>
+        </QInput>
+      </div>
       <QTabs
-        v-if="folderTabs.length > 0"
+        v-if="folderTabs.length > 0 && searchWord === ''"
         :model-value="activeFolder"
         dense
         align="left"
@@ -97,6 +110,9 @@
           >
             <span>選択解除</span>
           </QBtn>
+        </QItem>
+        <QItem v-if="searchWord !== '' && visibleCharacterInfos.length === 0">
+          「{{ speakerSearch }}」に合う話者はいません
         </QItem>
         <QVirtualScroll
           :items="visibleCharacterInfos"
@@ -152,6 +168,13 @@
                 </QAvatar>
                 <div class="speaker-name">
                   {{ characterInfo.metas.speakerName }}
+                  <small
+                    v-if="
+                      searchWord !== '' && characterInfo.metas.irodoriFolder
+                    "
+                    class="speaker-folder-name"
+                    >{{ characterInfo.metas.irodoriFolder }}</small
+                  >
                 </div>
                 <span
                   v-if="speakerTokenBadge(characterInfo)"
@@ -426,8 +449,13 @@ const tabbedFolders = computed(() => new Set(folderTabs.value));
 const folderIsTabbed = (folder: string | undefined) =>
   folder != undefined && tabbedFolders.value.has(folder);
 
+const speakerSearch = ref<string | null>("");
+const searchWord = computed(() =>
+  (speakerSearch.value ?? "").trim().normalize("NFKC").toLocaleLowerCase(),
+);
+
 const folderTabLabel = (folder: string) => {
-  const maxLength = 12;
+  const maxLength = 18;
   if (folder.length <= maxLength) return folder;
 
   // Keep a suffix so similarly named folders such as EMBEDDINGS_0921 and
@@ -443,14 +471,22 @@ const hasUngroupedCharacters = computed(() =>
 );
 
 const visibleCharacterInfos = computed(() =>
-  activeFolder.value === ROOT_FOLDER_TAB
-    ? props.characterInfos.filter(
-        (characterInfo) => !folderIsTabbed(characterInfo.metas.irodoriFolder),
+  // 探しているあいだは、フォルダをまたいで全員から選ぶ
+  searchWord.value !== ""
+    ? props.characterInfos.filter(({ metas }) =>
+        `${metas.speakerName} ${metas.irodoriFolder ?? ""}`
+          .normalize("NFKC")
+          .toLocaleLowerCase()
+          .includes(searchWord.value),
       )
-    : props.characterInfos.filter(
-        (characterInfo) =>
-          characterInfo.metas.irodoriFolder === activeFolder.value,
-      ),
+    : activeFolder.value === ROOT_FOLDER_TAB
+      ? props.characterInfos.filter(
+          (characterInfo) => !folderIsTabbed(characterInfo.metas.irodoriFolder),
+        )
+      : props.characterInfos.filter(
+          (characterInfo) =>
+            characterInfo.metas.irodoriFolder === activeFolder.value,
+        ),
 );
 
 const characterInfoBySpeaker = computed(() => {
@@ -527,6 +563,7 @@ const updateMenuHeight = () => {
 // Opening the menu again returns to the selected speaker's folder instead of
 // the top of one long list.  This is also useful after changing a line's voice.
 const onMenuBeforeShow = () => {
+  speakerSearch.value = "";
   const selectedFolder = selectedCharacter.value?.metas.irodoriFolder;
   const defaultFolder = hasUngroupedCharacters.value
     ? ROOT_FOLDER_TAB
@@ -614,8 +651,8 @@ const onMenuBeforeShow = () => {
     border-bottom: 1px solid rgba(colors.$primary-rgb, 0.2);
 
     .speaker-folder-tab {
-      flex: 0 0 6rem;
-      max-width: 6rem;
+      flex: 0 0 auto;
+      max-width: 14rem;
       min-width: 0;
       overflow: hidden;
     }
@@ -721,14 +758,23 @@ const onMenuBeforeShow = () => {
   width: min(90vw, 27rem);
   min-width: min(90vw, 20rem);
 
+  .speaker-search {
+    padding: 8px 10px 4px;
+  }
+
+  .speaker-folder-name {
+    margin-left: 0.5rem;
+    opacity: 0.6;
+  }
+
   .speaker-folder-tabs {
     min-width: 0;
     max-width: 100%;
   }
 
   .speaker-folder-tab {
-    flex: 0 0 6rem;
-    max-width: 6rem;
+    flex: 0 0 auto;
+    max-width: 14rem;
     min-width: 0;
     overflow: hidden;
   }

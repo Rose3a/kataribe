@@ -106,7 +106,7 @@ class EditorScheduleProgressTests(unittest.TestCase):
     def test_progress_view_keeps_stage_without_console(self):
         self.assertNotIn("コンソール", PROGRESS_VIEW)
         self.assertNotIn("backendProgress.logs", PROGRESS_VIEW)
-        self.assertIn("backendProgress.stage", PROGRESS_VIEW)
+        self.assertIn("{{ stageLabel }}", PROGRESS_VIEW)
 
     def test_editor_adapter_has_synthesis_queue(self):
         init = EDITOR_ENGINE[EDITOR_ENGINE.index("def __init__(self):") :]

@@ -848,14 +848,14 @@ const codecDecoderOptions: {
     label: "通常版 48kHz フル（既定・1536ch・元 DACVAE）",
     value: "full",
     description: "Aratako/Semantic-DACVAE-Japanese-32dim（65.3M / 48kHz）",
-    note: "オリジナルのフルサイズ 48kHz DACVAE ボコーダです。高い声・喘ぎ・吐息まで元の音のまま出ます。デコードは蒸留版の約3倍かかります（1行あたり数十ms）。「設定を適用」で反映されます。",
+    note: "オリジナルのフルサイズ 48kHz DACVAE ボコーダです。高い声や息づかいまで元の音のまま出ます。デコードは蒸留版の約3倍かかります（1行あたり数十ms）。「設定を適用」で反映されます。",
   },
   {
     label: "蒸留 48kHz 768ch（高速）",
     value: "w768-48k",
     description:
       "dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder（19.1M / 48kHz / MIT）",
-    note: "元ボコーダのチャネル数を1/2にした48kHz蒸留版です。デコードが約3倍速くVRAMも減りますが、高い声・喘ぎなどで高域（16kHz以上）が痩せて聞こえることがあります。「設定を適用」で反映されます。",
+    note: "元ボコーダのチャネル数を1/2にした48kHz蒸留版です。デコードが約3倍速くVRAMも減りますが、高い声や息の音で高域（16kHz以上）が痩せて聞こえることがあります。「設定を適用」で反映されます。",
     url: "https://huggingface.co/dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder",
   },
   {

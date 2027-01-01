@@ -1,6 +1,14 @@
 <template>
   <div v-if="isShowProgress" class="progress">
-    <div>
+    <div v-if="loadingModel" class="loading-model" role="status">
+      <div class="loading-title">{{ stageLabel }}</div>
+      <QLinearProgress indeterminate rounded size="8px" color="primary" />
+      <div class="loading-note">
+        最初の1回だけ、1分ほどかかることがあります。<br />2回目からはすぐに始まります。
+      </div>
+      <div class="loading-elapsed">{{ elapsedSeconds }} 秒経過</div>
+    </div>
+    <div v-else>
       <QCircularProgress
         v-if="isDeterminate || backendProgress?.active"
         showValue
@@ -16,7 +24,7 @@
         {{ formattedProgress }}%
       </QCircularProgress>
       <div v-if="backendProgress?.stage" class="q-mt-md">
-        {{ backendProgress.stage }}
+        {{ stageLabel }}
       </div>
       <QCircularProgress
         v-if="!isDeterminate && !backendProgress?.active"
@@ -61,6 +69,27 @@ const backendProgress = ref<{
   percent: number;
   stage: string;
 }>();
+/** エンジンの段階の名前を、画面に出す言葉に直す。 */
+const STAGE_LABELS: [RegExp, string][] = [
+  [/download/i, "モデルをダウンロードしています"],
+  [/^(pre)?load|initializ/i, "音声モデルを読み込んでいます"],
+  [/speaker table/i, "話者を読み込んでいます"],
+  [/generat|synthesis|sample/i, "音声を作っています"],
+];
+const stageLabel = computed(() => {
+  const stage = backendProgress.value?.stage ?? "";
+  if (/[ぁ-んァ-ヶ一-龠]/.test(stage)) return stage;
+  return (
+    STAGE_LABELS.find(([pattern]) => pattern.test(stage))?.[1] ??
+    "準備しています"
+  );
+});
+// 読み込みは途中の割合が分からないので、止まって見える % の代わりに、動く棒と経過秒数を出す
+const loadingModel = computed(() =>
+  /^preload|initializ/i.test(backendProgress.value?.stage ?? ""),
+);
+const startedAt = ref(0);
+const elapsedSeconds = ref(0);
 const isShowProgress = ref<boolean>(false);
 const isDeterminate = ref<boolean>(false);
 
@@ -95,8 +124,13 @@ const pollBackendProgress = async () => {
 
 const startBackendPolling = () => {
   if (backendPollTimer != undefined) return;
+  startedAt.value = Date.now();
+  elapsedSeconds.value = 0;
   void pollBackendProgress();
-  backendPollTimer = setInterval(() => void pollBackendProgress(), 500);
+  backendPollTimer = setInterval(() => {
+    elapsedSeconds.value = Math.floor((Date.now() - startedAt.value) / 1000);
+    void pollBackendProgress();
+  }, 500);
 };
 
 const stopBackendPolling = () => {
@@ -165,5 +199,26 @@ const displayProgress = computed(() =>
     border-radius: 6px;
     padding: 14px 48px;
   }
+
+  > .loading-model {
+    width: 380px;
+    padding: 22px 28px;
+  }
+}
+
+.loading-title {
+  margin-bottom: 14px;
+  font-weight: 700;
+}
+.loading-note {
+  margin-top: 14px;
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
+.loading-elapsed {
+  margin-top: 6px;
+  font-size: 0.8rem;
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
 }
 </style>

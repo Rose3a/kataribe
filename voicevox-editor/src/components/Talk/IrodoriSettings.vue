@@ -286,7 +286,9 @@
               :hint="voiceCaptionHint"
               :maxlength="2000"
               counter
-              :disable="locked || meanflow || hasActiveSpeakerSource"
+              :disable="
+                locked || !voiceCaptionSupported || hasActiveSpeakerSource
+              "
               @update:model-value="saveVoiceCaption"
             />
             <p
@@ -915,6 +917,8 @@ const selectedAudioKeys = computed(() =>
 const defaultSteps = computed(() => irodoriDefaultSteps.value);
 // MeanFlow モデルでは Schedule と CFG がエンジン側で無効化される。
 const meanflow = computed(() => irodoriMeanflow.value);
+// PDD も Schedule と CFG は使わないが、声質キャプションは使える。使えないのは MeanFlow だけ。
+const voiceCaptionSupported = ref(true);
 const isV5 = computed(() => irodoriV5.value);
 watch(
   defaultSteps,
@@ -959,6 +963,7 @@ watch(
     if (modelInfo == undefined) return;
     irodoriDefaultSteps.value = modelInfo.defaultSteps;
     irodoriMeanflow.value = modelInfo.meanflow || modelInfo.pdd === true;
+    voiceCaptionSupported.value = !modelInfo.meanflow;
     irodoriV5.value = modelInfo.v5 === true;
     irodoriMaxTextChars.value =
       modelInfo.maxTextChars ?? (modelInfo.v5 ? 1024 : 256);
@@ -1795,8 +1800,8 @@ const hasActiveSpeakerSource = computed(
       speakerStrengthValue.value > 0),
 );
 const voiceCaptionHint = computed(() => {
-  if (meanflow.value) {
-    return "v5 MeanFlow モデルでは声質キャプションは使えません";
+  if (!voiceCaptionSupported.value) {
+    return "いまのモデル（MeanFlow）では使えません。PDD か通常の v5 モデルで使えます";
   }
   if (hasActiveSpeakerSource.value) {
     return "話者・音声参照と声質キャプションは併用できません。使うときは話者を「話者なし」にしてください";

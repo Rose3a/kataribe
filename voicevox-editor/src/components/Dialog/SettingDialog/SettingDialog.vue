@@ -28,47 +28,30 @@
         </QHeader>
         <QPage>
           <div class="container">
-            <BaseScrollArea>
-              <!-- 立ち絵と口パク -->
+            <nav class="section-nav" aria-label="設定の項目">
+              <button
+                v-for="name in SECTIONS"
+                :key="name"
+                type="button"
+                @click="scrollToSection(name)"
+              >
+                {{ name }}
+              </button>
+            </nav>
+            <BaseScrollArea class="section-body">
+              <!-- Irodori runtime card -->
               <div class="setting-card">
-                <h5 class="headline">立ち絵と口パク</h5>
-                <SelectCell
-                  v-model="lipSyncModeComputed"
-                  title="口パク"
-                  description="「開閉のみ（標準）」は声の大きさに合わせて口閉じ・口開けだけで動かします。「母音（あいうえお）」を選ぶと、『あいうえお』の口がある立ち絵でセリフの母音にも合わせます。"
-                  :options="lipSyncModeOptions"
+                <h5 class="headline">モデルと生成</h5>
+                <ButtonToggleCell
+                  v-model="irodoriAutoRetakeCountComputed"
+                  title="自動リテイク回数"
+                  description="セリフを生成したあと、シードをずらした別テイクを裏で自動生成してセリフの下に並べます。1 でオフ（既定）、最大 5 テイクまで。連続再生中は次の行の先読みを優先し、再生後に順番に生成します。"
+                  :options="irodoriAutoRetakeCountOptions"
                 />
-                <SelectCell
-                  v-model="lipSyncSpeedComputed"
-                  title="口の動きの速さ"
-                  description="速いほど 1 音ごとに細かく開け閉めします。"
-                  :disable="lipSyncModeComputed === 'off'"
-                  :options="lipSyncSpeedOptions"
-                />
-                <SelectCell
-                  v-model="lipSyncBlinkComputed"
-                  title="瞬き"
-                  description="立ち絵の瞬きの頻度です。話している間も瞬きします。"
-                  :options="lipSyncBlinkOptions"
-                />
-                <SelectCell
-                  v-model="lipSyncTimelineComputed"
-                  title="口の形の時刻の決め方"
-                  :description="
-                    lipSyncTimelineDescription +
-                    'ASRは、生成した音声から文字ごとの発話時刻を測り、口の形や開き具合を合わせます（ASRモデルが必要です）。推定は「母音（あいうえお）」のときだけ使い、セリフの文字数から時刻を割り振ります。'
-                  "
-                  :disable="
-                    lipSyncModeComputed === 'off' || showPlaybackTextFollow
-                  "
-                  :options="lipSyncTimelineOptions"
-                />
-                <div v-if="!timelineAvailable" class="q-px-md q-pb-sm">
-                  <SwitchToPythonButton />
-                </div>
-                <BaseRowCard
-                  title="立ち絵の用意"
-                  description="配布されている PSD の立ち絵を、メニューの「設定」→「立ち絵・アイコン」から付けられます。1 枚ずつの画像を使うときは、話者フォルダに『&lt;名前&gt;_open.png』（開いた口）や『&lt;名前&gt;_mouth_a.png』〜『_mouth_o.png』を置きます。"
+                <IrodoriGlobalSettings
+                  v-for="engineId in store.state.engineIds"
+                  :key="engineId"
+                  :engineId
                 />
               </div>
               <!-- エンジンの種類 -->
@@ -88,21 +71,6 @@
                   :modelValue="debugConsole"
                   :disable="engineBackendBusy"
                   @update:modelValue="changeDebugConsole"
-                />
-              </div>
-              <!-- Irodori runtime card -->
-              <div class="setting-card">
-                <h5 class="headline">kataribe の動作設定</h5>
-                <ButtonToggleCell
-                  v-model="irodoriAutoRetakeCountComputed"
-                  title="自動リテイク回数"
-                  description="セリフを生成したあと、シードをずらした別テイクを裏で自動生成してセリフの下に並べます。1 でオフ（既定）、最大 5 テイクまで。連続再生中は次の行の先読みを優先し、再生後に順番に生成します。"
-                  :options="irodoriAutoRetakeCountOptions"
-                />
-                <IrodoriGlobalSettings
-                  v-for="engineId in store.state.engineIds"
-                  :key="engineId"
-                  :engineId
                 />
               </div>
               <!-- Preservation Setting -->
@@ -386,6 +354,48 @@
                 />
               </div>
 
+              <!-- 立ち絵と口パク -->
+              <div class="setting-card">
+                <h5 class="headline">立ち絵と口パク</h5>
+                <SelectCell
+                  v-model="lipSyncModeComputed"
+                  title="口パク"
+                  description="「開閉のみ（標準）」は声の大きさに合わせて口閉じ・口開けだけで動かします。「母音（あいうえお）」を選ぶと、『あいうえお』の口がある立ち絵でセリフの母音にも合わせます。"
+                  :options="lipSyncModeOptions"
+                />
+                <SelectCell
+                  v-model="lipSyncSpeedComputed"
+                  title="口の動きの速さ"
+                  description="速いほど 1 音ごとに細かく開け閉めします。"
+                  :disable="lipSyncModeComputed === 'off'"
+                  :options="lipSyncSpeedOptions"
+                />
+                <SelectCell
+                  v-model="lipSyncBlinkComputed"
+                  title="瞬き"
+                  description="立ち絵の瞬きの頻度です。話している間も瞬きします。"
+                  :options="lipSyncBlinkOptions"
+                />
+                <SelectCell
+                  v-model="lipSyncTimelineComputed"
+                  title="口の形の時刻の決め方"
+                  :description="
+                    lipSyncTimelineDescription +
+                    'ASRは、生成した音声から文字ごとの発話時刻を測り、口の形や開き具合を合わせます（ASRモデルが必要です）。推定は「母音（あいうえお）」のときだけ使い、セリフの文字数から時刻を割り振ります。'
+                  "
+                  :disable="
+                    lipSyncModeComputed === 'off' || showPlaybackTextFollow
+                  "
+                  :options="lipSyncTimelineOptions"
+                />
+                <div v-if="!timelineAvailable" class="q-px-md q-pb-sm">
+                  <SwitchToPythonButton />
+                </div>
+                <BaseRowCard
+                  title="立ち絵の用意"
+                  description="配布されている PSD の立ち絵を、メニューの「設定」→「立ち絵・アイコン」から付けられます。1 枚ずつの画像を使うときは、話者フォルダに『&lt;名前&gt;_open.png』（開いた口）や『&lt;名前&gt;_mouth_a.png』〜『_mouth_o.png』を置きます。"
+                />
+              </div>
               <!-- Irodori compatibility notice -->
               <div class="setting-card">
                 <h5 class="headline">互換機能</h5>
@@ -834,6 +844,26 @@ const [defaultLyricMode, setDefaultLyricMode] = useRootMiscSetting(
   "defaultLyricMode",
 );
 
+// 左の目次。見出しと同じ順番で並べる
+const SECTIONS = [
+  "モデルと生成",
+  "使用エンジン",
+  "操作",
+  "保存",
+  "外観",
+  "立ち絵と口パク",
+  "互換機能",
+  "高度な設定",
+  "実験的機能",
+  "データ収集",
+] as const;
+function scrollToSection(name: string) {
+  const heading = [
+    ...document.querySelectorAll(".setting-dialog .headline"),
+  ].find((element) => element.textContent?.startsWith(name));
+  heading?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
 // 立ち絵の口パク設定
 const [lipSyncMode, setLipSyncMode] = useRootMiscSetting(store, "lipSyncMode");
 const [lipSyncSpeed, setLipSyncSpeed] = useRootMiscSetting(
@@ -1090,6 +1120,32 @@ const showSongTrackAudioFilePatternEditDialog = ref(false);
   right: 0;
   height: 100%;
   background-color: colors-v2.$background;
+  display: grid;
+  grid-template-columns: 190px minmax(0, 1fr);
+}
+.section-body {
+  min-height: 0;
+}
+.section-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: vars.$padding-2 8px;
+  border-right: 1px solid colors-v2.$border;
+
+  button {
+    padding: 8px 12px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  button:hover {
+    background: rgba(colors.$primary-rgb, 0.16);
+  }
 }
 
 .headline {

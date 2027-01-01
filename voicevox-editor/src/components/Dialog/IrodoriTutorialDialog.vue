@@ -87,7 +87,7 @@
                 </div>
                 <div class="text-body2">
                   中央のテキスト欄に読ませたいセリフを入力します。右下の「＋」ボタンや
-                  <code>Enter</code> で行を追加できます。
+                  <code>Shift+Enter</code> で行を追加できます。
                 </div>
               </QCard>
               <QCard flat bordered class="q-pa-md info-card">
