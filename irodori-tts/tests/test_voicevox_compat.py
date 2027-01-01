@@ -105,13 +105,16 @@ class VoicevoxCompatTests(unittest.TestCase):
         status, wav, _ = self.synth(query)
         self.assertEqual((status, wav), (200, b"RIFFtest"))
 
-    def test_browser_requests_still_need_allowed_origin_and_token(self):
+    def test_browser_requests_still_need_allowed_origin_or_token(self):
         foreign = {"Origin": "https://attacker.example"}
         self.assertEqual(self.post("/audio_query?text=a&speaker=0", headers=foreign)[0], 403)
         self.assertEqual(self.post("/audio_query?text=a&speaker=0", headers={
             **foreign, "X-Irodori-Session": engine.SESSION_TOKEN})[0], 403)
+        # この PC のページは、本家と同じく互換の入口ならトークン無しで使える（古いトークンは断る）
         self.assertEqual(self.post("/audio_query?text=a&speaker=0",
-                                   headers={"Origin": EDITOR_ORIGIN})[0], 403)
+                                   headers={"Origin": EDITOR_ORIGIN})[0], 200)
+        self.assertEqual(self.post("/audio_query?text=a&speaker=0", headers={
+            "Origin": EDITOR_ORIGIN, "X-Irodori-Session": "old"})[0], 403)
         self.assertEqual(self.post("/audio_query?text=a&speaker=0", headers={
             "Origin": EDITOR_ORIGIN, "X-Irodori-Session": engine.SESSION_TOKEN})[0], 200)
 

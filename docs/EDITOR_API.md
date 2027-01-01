@@ -12,12 +12,16 @@ Editor 経由では、`http://127.0.0.1:50125` の API を使います。
 
 | 用途 | メソッド | パス | 備考 |
 |---|---:|---|---|
-| バージョン | GET | `/version`, `/core_versions` | |
+| バージョン | GET | `/version`, `/core_versions` | `/version` は合わせている VOICEVOX ENGINE の版（`0.27.0`）。kataribe の版は `/engine_manifest` の `irodori_engine_version` |
 | API 仕様（OpenAPI 3） | GET | `/openapi.json` | Irodori 拡張フィールドの型・範囲・既定値を含む |
 | 話者一覧 | GET | `/speakers` | |
 | 話者情報 | GET | `/speaker_info?speaker_uuid=...` | |
 | 音声クエリ作成 | POST | `/audio_query?text=...&speaker=...` | `text` と `speaker` は必須（VOICEVOX と同じ） |
 | 音声合成 | POST | `/synthesis?speaker=...` | `speaker` は必須 |
+| まとめて合成 | POST | `/multi_synthesis?speaker=...` | 音声クエリの配列を送ると、`001.wav`… の ZIP が返る |
+| 作りながら受け取る | POST | `/streaming_synthesis?speaker=...` | 出来た所から WAV で送る。全体の長さは分からないので、ヘッダーの長さは仮の値で、終わりは接続が閉じて分かる。`start_offset` か 48000 以外の周波数を指定したときは、作り終えてから普通の WAV で返す。`segment_length` は使わない |
+| 途中でやめられる合成 | POST | `/cancellable_synthesis?speaker=...` | 接続を切ると、順番待ちか音声に直す段で止まる |
+| プリセット | GET/POST | `/presets`, `/add_preset`, `/update_preset`, `/delete_preset`, `/audio_query_from_preset` | VOICEVOX 互換。`irodori_*` も入れられる（下の「ほかのソフトから Irodori の設定を使う」） |
 | ユーザー辞書 | GET/POST/PUT/DELETE | `/user_dict`, `/user_dict_word...` | VOICEVOX 互換 |
 | トークンの分け方 | POST | `/irodori/tokenize` | `{"texts": [...]}`。読み込み中のモデルのトークナイザで分ける。結果の `original` は語彙分割なし、`tokens` は合成と同じ境目で語彙分割したとき（`docs/TOKEN_SPLIT.md`） |
 | 辞書一括取込 | POST | `/import_user_dict?override=...` | |
@@ -32,9 +36,13 @@ VOICEVOX エンジンと同じ考え方です。
 
 - **ブラウザ以外のローカルクライアント**（PowerShell、Python、各種 VOICEVOX クライアント）は、
   `Origin` ヘッダーを付けなければトークン不要でそのまま使えます。
-- **ブラウザ**から呼ぶ場合は、許可された `Origin`（Editor の画面）と、`GET /irodori/session`
-  で得たトークンを `X-Irodori-Session` ヘッダーに付ける必要があります。許可外のサイトからの
-  要求は 403 になります。
+- **この PC で開いているページ**（`http://localhost:3000` など）と**ブラウザの拡張機能**は、VOICEVOX
+  互換の入口（`/irodori/` で始まらないもの。`/refresh` は除く）をトークン不要で使えます。
+- **ほかのサイトのページ**から使うときは、`/irodori/settings` へ
+  `{"allow_origins": ["https://example.com"]}` を送って足します（画面には設定がありません）。
+- `/irodori/` で始まる独自の入口をブラウザから呼ぶときは、Editor の画面の `Origin` と、
+  `GET /irodori/session` で得たトークン（`X-Irodori-Session` ヘッダー）が要ります。
+  それ以外のサイトからの要求は 403 になります。
 
 `tools/verify_api_auth.py` で、この入口の動作を実物のエンジンに対して確かめられます。
 
@@ -138,8 +146,35 @@ JSON のキーは snake_case で指定します。`irodoriSteps` のような ca
   `speedScale` を 1 より小さくしても（ゆっくりにしても）音声はほぼ通常の長さになります。
   モデルはもともと長さを伸ばしてもゆっくり話さず、余った時間に台本に無い発話をしていました。
   速くする側（`speedScale` > 1）は変わりません。
-- `pitchScale` や `accent_phrases` などの VOICEVOX の韻律フィールドは、互換のため受け付けますが
-  使いません（Irodori は文章から直接合成します）。
+- `pitchScale`・`intonationScale`・`pauseLength`・`pauseLengthScale`・`accent_phrases` は、互換のため
+  受け付けますが使いません（Irodori は文章から直接合成します）。
+
+出来上がった音声にかける VOICEVOX の項目は使えます。既定値のままなら音声は変わりません。
+
+| キー | 範囲・既定 | 説明 |
+|---|---|---|
+| `volumeScale` | 0〜100、既定 1 | 音量（倍率） |
+| `prePhonemeLength` / `postPhonemeLength` | 0〜60 秒、既定 0.1 | 前後の無音。0.1 はモデルの作った間のままで、それより長くした分だけ無音を足す。短くしても削らない |
+| `outputSamplingRate` | 8000〜192000、既定 48000 | 出力の周波数 |
+| `outputStereo` | 既定 false | true なら左右に同じ音を入れたステレオ |
+
+`/irodori/synthesis_stream` には、この 4 種類はかかりません。
+
+## ほかのソフトから Irodori の設定を使う
+
+送る JSON を変えられないソフトでも、次の 2 つの方法で `irodori_*` を渡せます。どれも任意で、
+付けなければこれまでと同じ音です。同じ項目は **JSON → URL → スタイル** の順に優先します。
+
+1. **URL に付ける**: `/synthesis?speaker=...&irodori_steps=16&irodori_caption=...`。`/audio_query` に付けると、
+   返る JSON に入ります。`null` は `irodori_seed=null` のように書き、配列は JSON の文字列で書きます。
+   名前や範囲の間違いは 422 です。
+2. **話者のスタイルとして選ぶ**: セリフの設定の「ほかのソフト用のスタイル」で、いまの設定に名前を付けると、
+   `/speakers` のその話者に `ノーマル` と並んで出ます（kataribe の画面には出ません）。ソフトでは
+   話者を読み込み直して、そのスタイルを選ぶだけです。スタイルの番号は、名前や中身を変えても変わりません。
+
+API からスタイルを作るときは、`POST /add_preset` に VOICEVOX のプリセットの項目と `irodori_*`、
+`"irodori_as_style": true` を送ります。文章・音声参照・音声長などセリフごとの項目は入れられません（422）。
+プリセットは `irodori-tts/presets.json` に保存します。
 
 ## ユーザー辞書
 

@@ -37,6 +37,7 @@ NVIDIA の RTX 30 シリーズ以降では、TensorRT を使うと合成が速�
   音声モデル        models\
   話者データ        speakers\
   エンジン設定      irodori-tts\editor-settings.json
+  プリセット        irodori-tts\presets.json
   実行環境          .local\（Python・uv）
   TensorRT の変換結果 .cache\ と irodori-tts\bf16-fallback\
 

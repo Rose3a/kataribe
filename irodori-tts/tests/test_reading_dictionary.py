@@ -162,10 +162,10 @@ class DictionaryApiTests(DictionaryTests):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-        def request(method, path, body=None, authorized=True):
+        def request(method, path, body=None, origin="http://localhost:5173"):
             conn = HTTPConnection("127.0.0.1", server.server_port)
-            headers = {"Origin": "http://localhost:5173", "Content-Type": "application/json"}
-            if authorized:
+            headers = {"Origin": origin, "Content-Type": "application/json"}
+            if origin == "http://localhost:5173":
                 headers["X-Irodori-Session"] = engine.SESSION_TOKEN
             conn.request(method, path, body, headers)
             response = conn.getresponse()
@@ -175,7 +175,7 @@ class DictionaryApiTests(DictionaryTests):
 
         with patch.object(engine, "READING_DICTIONARY", self.dictionary):
             params = urlencode(dict(surface="BOX", pronunciation="ハコ", accent_type=0))
-            self.assertEqual(request("POST", "/user_dict_word?" + params, authorized=False)[0], 403)
+            self.assertEqual(request("POST", "/user_dict_word?" + params, origin="https://example.com")[0], 403)
             status, key = request("POST", "/user_dict_word?" + params)
             self.assertEqual(status, 200)
             self.assertIn(key, request("GET", "/user_dict")[1])

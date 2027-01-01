@@ -94,6 +94,7 @@ user_dictionary.json
 voicevox-editor/.env
 voicevox-editor/irodori-engine-path.txt
 irodori-tts/editor-settings.json
+irodori-tts/presets.json
 # 特定の開発環境の絶対パスを NODE_HOME に埋め込んだ起動スクリプト。
 # 書かれた環境でしか動かず、リポジトリ内からも参照されていない。
 voicevox-editor/run_irodori_editor.bat

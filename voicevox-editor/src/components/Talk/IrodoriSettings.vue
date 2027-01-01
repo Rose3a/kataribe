@@ -438,6 +438,8 @@
           <QSeparator spaced />
           <IrodoriVoiceDesign :engineId :activeAudioKey />
           <QSeparator spaced />
+          <IrodoriExternalStyle :engineId :activeAudioKey />
+          <QSeparator spaced />
           <div class="settings-label">読み方</div>
           <QSelect
             v-model="englishReadingValue"
@@ -835,6 +837,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useStore } from "@/store";
 import CharacterButton from "@/components/CharacterButton.vue";
+import IrodoriExternalStyle from "@/components/Talk/IrodoriExternalStyle.vue";
 import IrodoriVoiceDesign from "@/components/Talk/IrodoriVoiceDesign.vue";
 import { createEngineUrl } from "@/domain/url";
 import {

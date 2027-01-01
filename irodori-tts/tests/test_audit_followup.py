@@ -66,8 +66,9 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 403)
 
     def test_post_requires_token_and_legitimate_generated_requests_work(self):
+        # VOICEVOX 互換の入口は localhost のページからトークン無しで使えるが、独自の入口は要る
         with self.assertRaises(HTTPError) as error:
-            self.request("/audio_query?text=hello", method="POST")
+            self.request("/irodori/tokenize", method="POST", body={"texts": ["hello"]})
         self.assertEqual(error.exception.code, 403)
         response = self.request("/irodori/session")
         self.assertEqual(response.status, 200)

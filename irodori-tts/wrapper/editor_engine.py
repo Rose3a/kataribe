@@ -44,6 +44,7 @@ from asr_timeline import (AsrTimeline, decode_wav, ensure_asr_model, asr_package
                           MODEL_DIR as ASR_MODEL_DIR, DEFAULT_IDLE_MINUTES as ASR_DEFAULT_IDLE_MINUTES)
 from tts_cli import SpeakerCassette, mix_line_speakers, resolve_embed_dirs, save_speaker_file
 from speaker_mix import compose_speaker_mix
+from presets import PresetStore
 from synthesis_queue import SynthesisQueue
 import tachie_store
 import voice_design
@@ -114,7 +115,7 @@ CODEC_BACKEND_CHOICES = ("auto", "pytorch", "trt")
 
 
 # 変えてもモデルを読み込み直さない設定。生成中でもすぐ保存できる
-LIGHT_SETTINGS = frozenset({"audio_cache_mb", "auto_warmup", "asr_threads", "asr_idle_minutes"})
+LIGHT_SETTINGS = frozenset({"audio_cache_mb", "auto_warmup", "asr_threads", "asr_idle_minutes", "allow_origins"})
 
 
 class EditorAdapter:
@@ -178,6 +179,7 @@ class EditorAdapter:
         # モデルごとの flow_parameterization / 既定ステップ数の判定結果。
         self._model_info_cache = {}
         self.config_path = ROOT / "editor-settings.json"
+        self.presets = PresetStore(ROOT / "presets.json")
         self.settings = dict(self.DEFAULT_SETTINGS)
         try:
             saved = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -232,6 +234,11 @@ class EditorAdapter:
             value["codec_backend"] = "auto"
             console_ui.notice("editor", "TensorRT が使えないため、ボコーダの実行方式を auto にします")
         return value
+
+    @property
+    def allow_origins(self):
+        """VOICEVOX 互換の入口を使わせる Origin（この PC のページのほかに足したもの）。"""
+        return self.settings.get("allow_origins") or ()
 
     def available_backends(self):
         result = {"cpu": True, "cuda": False, "triton": False, "trt": False, "radeon": False}
@@ -601,6 +608,11 @@ class EditorAdapter:
         idle = value.get("asr_idle_minutes", ASR_DEFAULT_IDLE_MINUTES)
         if isinstance(idle, bool) or not isinstance(idle, int) or not 0 <= idle <= 1440:
             raise ValueError("asr_idle_minutes は0〜1440の整数で指定してください（0 は手放さない）")
+        origins = value.get("allow_origins", [])
+        if not isinstance(origins, list) or len(origins) > 50 or not all(
+                isinstance(origin, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9+\-.]*://[^/\s*]+", origin)
+                for origin in origins):
+            raise ValueError("allow_origins は https://example.com の形の配列で指定してください")
         cache_mb = value.get("audio_cache_mb", DEFAULT_AUDIO_CACHE_MB)
         if isinstance(cache_mb, bool) or not isinstance(cache_mb, int) or not 0 <= cache_mb <= 1024:
             raise ValueError("audio_cache_mb は0〜1024の整数で指定してください")
@@ -1149,7 +1161,7 @@ class EditorAdapter:
         sent = set(value)
         with self.state_lock:
             current = dict(self.settings)
-        if any(key not in ("auto_warmup", "asr_threads", "asr_idle_minutes", "keep_vram") and current.get(key) != item
+        if any(key not in ("auto_warmup", "asr_threads", "asr_idle_minutes", "keep_vram", "allow_origins") and current.get(key) != item
                for key, item in value.items()):
             self._cancel_warmup()
         value = {**self.DEFAULT_SETTINGS, **current, **value}

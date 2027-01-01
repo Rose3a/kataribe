@@ -33,6 +33,7 @@ import base64
 import binascii
 import secrets
 import time
+import zipfile
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,6 +52,9 @@ from token_split import (DEFAULT_TOKEN_SPLIT_THRESHOLD, TOKEN_SPLITS, active_thr
                          describe_tokens, encode_notation, threshold_value, token_split_applies,
                          v5_list_applies)
 from text_cleanup import clean_pasted_text
+from output_format import DEFAULT_RATE, OUTPUT_QUERY_FIELDS, OutputFormat, wav_header
+import presets as preset_store
+from presets import PresetNotFound, PresetStore
 import console_ui  # noqa: E402
 from context_latents import (ContextLatentStore, context_latent, decode_data_url, new_pcm_hasher, pcm_digest,  # noqa: E402
                              trailing_silence_seconds)
@@ -59,6 +63,9 @@ from speaker_catalog import blink_thumbnail_for, credit_for, display_name_for, p
 
 
 ENGINE_VERSION = "0.2.1"
+# /version で返す版。ほかのソフトはこれで「使える VOICEVOX か」を判断する（0.20.0 以上を求めるものがある）ので、
+# 合わせている VOICEVOX ENGINE の版を返す。kataribe の版は /engine_manifest の irodori_engine_version。
+VOICEVOX_COMPAT_VERSION = "0.27.0"
 ENGINE_UUID_NAMESPACE = uuid.UUID("1d9f9d29-5a2a-4a4d-81e9-bb5f78a89d4b")
 DEFAULT_SPEAKER_NAME = "tsukuyomi"
 MAX_BODY_BYTES = 64 * 1024 * 1024  # 続き生成では前のセリフの音声（最大 40MB の WAV を base64 で）が付く
@@ -105,6 +112,10 @@ ALLOWED_ORIGINS = frozenset({
     "app://.",
     "file://",
 })
+# VOICEVOX ENGINE の既定（localapps）と同じ範囲。VOICEVOX 互換の入口だけを、トークンなしで使わせる。
+LOCAL_ORIGIN = re.compile(r"[a-zA-Z+\-.]+://(([^/]+\.)?localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?")
+EXTENSION_ORIGINS = ("chrome-extension://", "moz-extension://", "ms-browser-extension://",
+                     "safari-extension://", "safari-web-extension://")
 # A valid 1x1 PNG keeps the official editor's character cards lightweight.
 TINY_PNG = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAF"
@@ -394,6 +405,9 @@ def _check_value(value, schema: dict, loc: list) -> list[dict]:
         if (isinstance(value, bool) or not isinstance(value, (int, float))
                 or not math.isfinite(value)):
             return [_field_error(loc, "数値を指定してください", "float_type", value)]
+    elif kind == "boolean":
+        if not isinstance(value, bool):
+            return [_field_error(loc, "true か false を指定してください", "bool_type", value)]
     elif kind == "string":
         if not isinstance(value, str):
             return [_field_error(loc, "文字列を指定してください", "string_type", value)]
@@ -455,8 +469,87 @@ def _validate_query(query: dict) -> None:
         query.get("speedScale", 1.0),
         {"type": "number", "minimum": SPEED_SCALE_MIN, "maximum": SPEED_SCALE_MAX},
         ["body", "speedScale"])
+    for key, schema in OUTPUT_QUERY_FIELDS.items():
+        if key in query:
+            errors += _check_value(query[key], schema, ["body", key])
     if errors:
         raise RequestValidationError(errors)
+
+
+def _url_irodori_fields(params: dict) -> dict:
+    """URL に付けた irodori_* を、JSON の項目と同じ型に直して検査する。
+
+    送る JSON を変えられないソフトのための渡し方。配列とオブジェクトは JSON の文字列で受ける。
+    """
+    fields, errors = {}, []
+    for key, values in params.items():
+        if not key.lower().startswith("irodori"):
+            continue
+        schema = IRODORI_QUERY_FIELDS.get(key)
+        if schema is None:
+            suggestion = _snake_case(key)
+            hint = f"。{suggestion} のことですか？" if suggestion in IRODORI_QUERY_FIELDS else ""
+            errors.append(_field_error(["query", key], f"未知のフィールドです{hint}", "extra_forbidden", values[-1]))
+            continue
+        value = values[-1]
+        kind = schema.get("type")
+        if schema.get("nullable") and value in ("", "null"):
+            value = None
+        elif kind != "string":
+            try:
+                value = {"integer": int, "number": float}.get(kind, json.loads)(value)
+            except ValueError:
+                pass  # 型の違いは、下の検査が場所付きで知らせる
+        errors += _check_value(value, schema, ["query", key])
+        fields[key] = value
+    if errors:
+        raise RequestValidationError(errors)
+    return fields
+
+
+def _check_preset(preset: dict) -> dict:
+    """プリセットを検査し、知っている項目だけにして返す。"""
+    errors = [_field_error(["body", key], "必須です", "missing")
+              for key in preset_store.REQUIRED_FIELDS if key not in preset]
+    cleaned = {}
+    for key, value in preset.items():
+        if key == preset_store.STYLE_ID:
+            continue  # 番号はエンジンが決める
+        if key == preset_store.STYLE_FLAG:
+            schema = {"type": "boolean"}
+        elif key in preset_store.LINE_ONLY_FIELDS:
+            errors.append(_field_error(["body", key], "セリフごとの項目なので、プリセットには入れられません",
+                                       "extra_forbidden"))
+            continue
+        elif key.lower().startswith("irodori") and key not in IRODORI_QUERY_FIELDS:
+            errors.append(_field_error(["body", key], "未知のフィールドです", "extra_forbidden", value))
+            continue
+        else:
+            schema = preset_store.PRESET_FIELDS.get(key) or IRODORI_QUERY_FIELDS.get(key)
+        if schema is None:
+            continue
+        errors += _check_value(value, schema, ["body", key])
+        cleaned[key] = value
+    if preset.get(preset_store.STYLE_FLAG) and not str(preset.get("name") or "").strip():
+        errors.append(_field_error(["body", "name"], "名前を入力してください", "string_too_short", preset.get("name")))
+    if errors:
+        raise RequestValidationError(errors)
+    return cleaned
+
+
+def _float_query_param(params: dict, name: str, default: float, *, above_zero: bool) -> float:
+    raw = (params.get(name) or [None])[0]
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0 or (above_zero and value == 0):
+        raise RequestValidationError([_field_error(
+            ["query", name], "0 より大きい数を指定してください" if above_zero else "0 以上の数を指定してください",
+            "float_parsing", raw)])
+    return value
 
 
 def _int_query_param(params: dict, name: str) -> int:
@@ -723,15 +816,21 @@ def _openapi_document() -> dict:
     invalid = {"description": "入力エラー（VOICEVOX と同じ FastAPI 形式）",
                "content": {"application/json": {
                    "schema": {"$ref": "#/components/schemas/HTTPValidationError"}}}}
+    query_body = {"required": True, "content": {"application/json": {
+        "schema": {"$ref": "#/components/schemas/AudioQuery"}}}}
+    preset_body = {"required": True, "content": {"application/json": {
+        "schema": {"$ref": "#/components/schemas/Preset"}}}}
+    wav = {"description": "WAV", "content": {"audio/wav": {}}}
     return {
         "openapi": "3.0.3",
         "info": {
             "title": "Irodori-TTS VOICEVOX compatible engine",
             "version": ENGINE_VERSION,
             "description": (
-                "VOICEVOX エンジン互換の API。ブラウザ以外のローカルクライアント（Origin ヘッダーなし）は"
-                "トークン不要で使える。ブラウザからは許可された Origin と /irodori/session の"
-                "トークン（X-Irodori-Session）が必要。"
+                f"VOICEVOX ENGINE {VOICEVOX_COMPAT_VERSION} 互換の API。互換の入口は、この PC のプログラムと"
+                "localhost のページからトークン不要で使える。/irodori/ で始まる入口をブラウザから使うには、"
+                "許可された Origin と /irodori/session のトークン（X-Irodori-Session）が必要。"
+                "/audio_query と /synthesis では、irodori_* を URL に付けても渡せる（同じ項目は JSON が優先）。"
             ),
         },
         "paths": {
@@ -765,6 +864,31 @@ def _openapi_document() -> dict:
                     "422": invalid,
                     "429": {"description": "合成の待ち行列が一杯。Retry-After 秒後に再試行"},
                 }}},
+            "/cancellable_synthesis": {"post": {
+                "parameters": [speaker], "requestBody": query_body,
+                "responses": {"200": wav, "422": invalid}}},
+            "/streaming_synthesis": {"post": {
+                "parameters": [speaker, {"name": "start_offset", "in": "query", "schema": {"type": "number", "default": 0}},
+                               {"name": "segment_length", "in": "query", "schema": {"type": "number", "default": 0.3},
+                                "description": "使わない"}],
+                "requestBody": query_body, "responses": {"200": wav, "422": invalid}}},
+            "/multi_synthesis": {"post": {
+                "parameters": [speaker],
+                "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                    "type": "array", "items": {"$ref": "#/components/schemas/AudioQuery"}}}}},
+                "responses": {"200": {"description": "001.wav… の ZIP", "content": {"application/zip": {}}},
+                              "422": invalid}}},
+            "/audio_query_from_preset": {"post": {
+                "parameters": [{"name": "text", "in": "query", "required": True, "schema": {"type": "string"}},
+                               {"name": "preset_id", "in": "query", "required": True, "schema": {"type": "integer"}}],
+                "responses": {"200": {"description": "OK", "content": {"application/json": {
+                    "schema": {"$ref": "#/components/schemas/AudioQuery"}}}}, "422": invalid}}},
+            "/presets": {"get": {"responses": {"200": json_ok}}},
+            "/add_preset": {"post": {"requestBody": preset_body, "responses": {"200": json_ok, "422": invalid}}},
+            "/update_preset": {"post": {"requestBody": preset_body, "responses": {"200": json_ok, "422": invalid}}},
+            "/delete_preset": {"post": {
+                "parameters": [{"name": "id", "in": "query", "required": True, "schema": {"type": "integer"}}],
+                "responses": {"204": {"description": "OK"}, "422": invalid}}},
         },
         "components": {"schemas": {
             "AudioQuery": {
@@ -775,15 +899,24 @@ def _openapi_document() -> dict:
                     "accent_phrases": {"type": "array", "items": {"type": "object"}},
                     "speedScale": {"type": "number", "minimum": SPEED_SCALE_MIN,
                                    "maximum": SPEED_SCALE_MAX, "default": 1.0},
-                    "pitchScale": {"type": "number"},
-                    "intonationScale": {"type": "number"},
-                    "volumeScale": {"type": "number"},
-                    "prePhonemeLength": {"type": "number"},
-                    "postPhonemeLength": {"type": "number"},
-                    "outputSamplingRate": {"type": "integer"},
-                    "outputStereo": {"type": "boolean"},
+                    "pitchScale": {"type": "number", "description": "使わない"},
+                    "intonationScale": {"type": "number", "description": "使わない"},
+                    "pauseLength": {"type": "number", "nullable": True, "description": "使わない"},
+                    "pauseLengthScale": {"type": "number", "description": "使わない"},
+                    **OUTPUT_QUERY_FIELDS,
                     "kana": {"type": "string"},
                     **IRODORI_QUERY_FIELDS,
+                },
+            },
+            "Preset": {
+                "type": "object", "required": list(preset_store.REQUIRED_FIELDS),
+                "properties": {
+                    **preset_store.PRESET_FIELDS,
+                    preset_store.STYLE_FLAG: {
+                        "type": "boolean", "default": False,
+                        "description": "true なら、この設定を話者のスタイルとして /speakers に並べる"},
+                    **{key: value for key, value in IRODORI_QUERY_FIELDS.items()
+                       if key not in preset_store.LINE_ONLY_FIELDS},
                 },
             },
             "HTTPValidationError": {"type": "object", "properties": {"detail": {
@@ -988,6 +1121,7 @@ class VoicevoxAdapter:
         self.max_text_chars = MAX_TEXT_CHARS_V5 if self.model_generation == "v5" else MAX_TEXT_CHARS
         # 前のセリフから続けて生成（blockwise / v5 continuation）するための、返した音声の latent（context_latents.py）
         self.context_latents = ContextLatentStore()
+        self.presets = PresetStore(ROOT / "presets.json")
 
     @property
     def supports_prefix(self) -> bool:
@@ -1281,9 +1415,14 @@ class Handler(BaseHTTPRequestHandler):
         # Origin の無い要求（<img>）への返事にも付ける。付けないと、ブラウザがそのキャッシュを
         # Origin 付きの要求（立ち絵の canvas）に使い回し、CORS で読めなくなる。
         self.send_header("Vary", "Origin")
-        if origin in ALLOWED_ORIGINS:
+        allow_headers = "Content-Type, X-Irodori-Session"
+        if origin in ALLOWED_ORIGINS or self._compat_origin():
             self.send_header("Access-Control-Allow-Origin", origin)
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Irodori-Session")
+            if origin not in ALLOWED_ORIGINS:  # VOICEVOX と同じく、どのヘッダーでも許す
+                allow_headers = self.headers.get("Access-Control-Request-Headers") or allow_headers
+            if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Access-Control-Allow-Headers", allow_headers)
         self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -1391,8 +1530,27 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return self.client_address[0] in ("127.0.0.1", "::1") and self._loopback_host()
 
+    def _compat_origin(self) -> bool:
+        """VOICEVOX 互換の入口を、トークンなしで使ってよい Origin か。
+
+        VOICEVOX ENGINE の既定と同じく、この PC で開いているページ（localhost）・VOICEVOX のエディタ・
+        ブラウザの拡張機能と、設定の allow_origins に足したものを許す。kataribe 独自の入口（/irodori/…）は
+        設定やファイルに触れるので、これまでどおりトークンが要る（話者の画像だけは別）。
+        """
+        origin = self.headers.get("Origin")
+        path = urlparse(self.path).path
+        if not origin or not self._loopback_host() or path == "/refresh" or (
+                path.startswith("/irodori/") and not path.startswith("/irodori/resource/")):
+            return False
+        return (origin in ALLOWED_ORIGINS or LOCAL_ORIGIN.fullmatch(origin) is not None
+                or origin.startswith(EXTENSION_ORIGINS)
+                or origin in getattr(getattr(self, "adapter", None), "allow_origins", ()))
+
     def _authorized(self) -> bool:
         if self._native_client():
+            return True
+        # 古いトークンを付けた要求は通さない（kataribe の画面は 403 を見て取り直す）
+        if "X-Irodori-Session" not in self.headers and self._compat_origin():
             return True
         return self._bootstrap_allowed() and self.headers.get("X-Irodori-Session") == SESSION_TOKEN
 
@@ -1462,6 +1620,54 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, data, self._image_mime(data),
                    "private, max-age=31536000, immutable")
 
+    def _presets(self) -> PresetStore:
+        store = getattr(self.adapter, "presets", None)
+        return store if isinstance(store, PresetStore) else PresetStore(None)
+
+    def _with_preset_styles(self, speakers: list[dict]) -> list[dict]:
+        """スタイルとして並べるプリセットを、その話者のスタイルの後ろに足す。
+
+        kataribe の画面には足さない（セリフごとの設定を画面が持っていて、二重になる）。
+        """
+        if self.headers.get("X-Irodori-Session") == SESSION_TOKEN:
+            return speakers
+        extra: dict[int, list[dict]] = {}
+        for item in self._presets().styles():
+            extra.setdefault(item.get("style_id"), []).append(
+                {"name": item["name"], "id": item[preset_store.STYLE_ID], "type": "talk"})
+        if not extra:
+            return speakers
+        return [{**speaker, "styles": [*speaker.get("styles", []),
+                                       *(style for base in speaker.get("styles", []) for style in extra.get(base["id"], []))]}
+                for speaker in speakers]
+
+    def _line(self, params: dict, query: dict) -> tuple[dict, int, OutputFormat]:
+        """合成に渡す (query, 話者, 出力の形)。同じ項目は JSON、URL、スタイルの順に優先する。"""
+        speaker = _int_query_param(params, "speaker")
+        _validate_query(query)
+        fields = _url_irodori_fields(params)
+        style = self._presets().style(speaker)
+        if style is not None:
+            speaker = style["style_id"]
+            fields = {**{key: value for key, value in style.items() if key in IRODORI_QUERY_FIELDS}, **fields}
+        if fields:
+            query = {**fields, **query}
+        return query, speaker, OutputFormat.from_query(query)
+
+    def _speech(self, query: dict, speaker: int, output: OutputFormat) -> bytes:
+        wav = self.adapter.synthesize(query, speaker)
+        return self._finish_wav(wav, output)
+
+    def _finish_wav(self, wav: bytes, output: OutputFormat) -> bytes:
+        if output.unchanged:
+            return wav
+        data = output.apply(wav)
+        alias = getattr(self.adapter, "remember_stream_alias", None)
+        digest = pcm_digest(data) if alias is not None and not output.stereo else None
+        if digest is not None:  # 音量などを変えた音声を渡しても、前のセリフの続きとして作れるように
+            alias(wav, digest)
+        return data
+
     def _speaker_info_payload(self, speaker: dict, use_resource_url: bool) -> dict:
         def resource(value):
             if not isinstance(value, str):
@@ -1491,7 +1697,7 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def do_OPTIONS(self):
-        if not self._bootstrap_allowed():
+        if not (self._bootstrap_allowed() or self._compat_origin()):
             self._send(403, b"forbidden")
             return
         self._send(204, b"")
@@ -1511,13 +1717,18 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path.startswith("/irodori/resource/"):
             self._send_resource(parsed.path.removeprefix("/irodori/resource/"))
         elif parsed.path == "/version":
-            self._json(200, ENGINE_VERSION)
+            self._json(200, VOICEVOX_COMPAT_VERSION)
         elif parsed.path == "/core_versions":
             self._json(200, [ENGINE_VERSION])
         elif parsed.path == "/openapi.json":
             self._json(200, _openapi_document())
         elif parsed.path == "/speakers":
-            self._json(200, _speaker_list_payload(self.adapter.speakers_json))
+            self._json(200, _speaker_list_payload(self._with_preset_styles(self.adapter.speakers_json)))
+        elif parsed.path == "/presets":
+            try:
+                self._json(200, self._presets().all())
+            except (OSError, ValueError) as exc:
+                self._json(500, {"detail": str(exc)})
         elif parsed.path == "/irodori/speaker_bundle":
             if not self._authorized():
                 self._json(403, {"detail": "invalid local origin/session"})
@@ -1535,6 +1746,7 @@ class Handler(BaseHTTPRequestHandler):
                 "manifest_version": "0.13.1",
                 "name": f"Irodori ({self.adapter.backend_name})",
                 "brand_name": "Irodori-TTS",
+                "irodori_engine_version": ENGINE_VERSION,
                 "irodori_checkpoint": os.environ.get("IRODORI_CHECKPOINT", ""),
                 "uuid": str(uuid.uuid5(ENGINE_UUID_NAMESPACE, self.adapter.backend_name)),
                 "url": "https://github.com/Rose3a/kataribe",
@@ -1550,13 +1762,14 @@ class Handler(BaseHTTPRequestHandler):
                     "adjust_speed_scale": True,
                     "adjust_pitch_scale": False,
                     "adjust_intonation_scale": False,
-                    "adjust_volume_scale": False,
+                    "adjust_volume_scale": True,
                     "adjust_pause_length": False,
                     "interrogative_upspeak": False,
                     "synthesis_morphing": False,
                     "sing": False,
                     "manage_library": False,
                     "return_resource_url": True,
+                    "streaming_synthesis": True,
                     "apply_katakana_english": False,
                 },
             }
@@ -1589,6 +1802,7 @@ class Handler(BaseHTTPRequestHandler):
                 (parse_qs(parsed.query).get("resource_format") or [""])[0]
                 == "url"
             )
+            speaker = self._with_preset_styles([speaker])[0]
             self._json(200, self._speaker_info_payload(speaker, use_resource_url))
         elif parsed.path == "/is_initialized_speaker":
             self._json(200, True)
@@ -1628,18 +1842,65 @@ class Handler(BaseHTTPRequestHandler):
                         [_field_error(["query", "text"], "必須です", "missing")])
                 _int_query_param(params, "speaker")
                 is_v5 = getattr(getattr(self, "adapter", None), "model_generation", "v4") == "v5"
-                self._json(200, _query(params["text"][0], is_v5=is_v5))
+                query = {**_query(params["text"][0], is_v5=is_v5), **_url_irodori_fields(params)}
+                query["irodori_text"] = params["text"][0]
+                style = self._presets().style(_int_query_param(params, "speaker"))
+                if style is not None:
+                    # irodori_* は合成のときに話者（スタイル）から当てる。ここでは VOICEVOX にもある項目だけ写す
+                    query.update({key: style[key] for key in preset_store.QUERY_FIELDS if key in style})
+                self._json(200, query)
                 return
-            if parsed.path == "/synthesis":
+            if parsed.path == "/audio_query_from_preset":
+                params = parse_qs(parsed.query, keep_blank_values=True)
+                if "text" not in params:
+                    raise RequestValidationError(
+                        [_field_error(["query", "text"], "必須です", "missing")])
+                preset = self._presets().get(_int_query_param(params, "preset_id"))
+                if preset is None:
+                    self._json(422, {"detail": "該当するプリセットIDが見つかりません"})
+                    return
+                is_v5 = getattr(getattr(self, "adapter", None), "model_generation", "v4") == "v5"
+                self._json(200, {
+                    **_query(params["text"][0], is_v5=is_v5), "pauseLength": None, "pauseLengthScale": 1,
+                    **{key: value for key, value in preset.items()
+                       if key in preset_store.QUERY_FIELDS or key in IRODORI_QUERY_FIELDS},
+                    **_url_irodori_fields(params), "irodori_text": params["text"][0]})
+                return
+            if parsed.path in ("/add_preset", "/update_preset"):
+                preset = _check_preset(self._body_json())
+                store = self._presets()
+                used = [style["id"] for speaker in self.adapter.speakers_json for style in speaker.get("styles", [])]
+                change = store.add if parsed.path == "/add_preset" else store.update
+                self._json(200, change(preset, used))
+                return
+            if parsed.path == "/delete_preset":
+                self._presets().delete(_int_query_param(parse_qs(parsed.query), "id"))
+                self._drain_body()
+                self._send(204, b"")
+                return
+            if parsed.path in ("/synthesis", "/cancellable_synthesis"):
                 params = parse_qs(parsed.query)
-                speaker = _int_query_param(params, "speaker")
-                query = self._body_json()
-                _validate_query(query)
+                query, speaker, output = self._line(params, self._body_json())
                 with self._synthesis_turn() as ok:
                     if ok:
-                        data = self.adapter.synthesize(query, speaker)
+                        with (self._cancel_when_gone() if parsed.path == "/cancellable_synthesis"
+                              else contextlib.nullcontext()):
+                            data = self._speech(query, speaker, output)
                 if ok:
                     self._send(200, data, "audio/wav")
+                return
+            if parsed.path == "/multi_synthesis":
+                self._multi_synthesis(parse_qs(parsed.query), self._body_json(allow_list=True))
+                return
+            if parsed.path == "/streaming_synthesis":
+                params = parse_qs(parsed.query)
+                query, speaker, output = self._line(params, self._body_json())
+                offset = _float_query_param(params, "start_offset", 0.0, above_zero=False)
+                # 区切りの長さはエンジンが決める。形だけ確かめる
+                _float_query_param(params, "segment_length", 0.3, above_zero=True)
+                with self._synthesis_turn() as ok:
+                    if ok:
+                        self._stream_wav(query, speaker, output, offset)
                 return
             if parsed.path == "/connect_waves":
                 # VOICEVOX 互換: base64 の WAV の配列を、1本の WAV につなげて返す。
@@ -1705,6 +1966,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, payload)
                 return
             self._json(404, {"detail": "Not Found"})
+        except ClientGone:
+            self.log_message("client went away; synthesis cancelled")
+            self.close_connection = True
+        except PresetNotFound as exc:
+            self._json(422, {"detail": str(exc)})
         except RequestBodyError as exc:
             self.log_message("request rejected (%s): %s", exc.status, exc)
             self._json(exc.status, {"detail": str(exc)})
@@ -1727,11 +1993,7 @@ class Handler(BaseHTTPRequestHandler):
         instead (synthesis failed after the header went out).  The body is delimited by the
         connection closing (HTTP/1.0), so no Content-Length is sent.
         """
-        import numpy as np
-        import soundfile as sf
-        from stream_decode import stream_to
-
-        state = {"started": False, "samples": 0}
+        started = False
         # 送った PCM。エディタはこれで WAV を組み直すので、前のセリフの latent を引くときの鍵になる。
         sent = new_pcm_hasher()
 
@@ -1739,40 +2001,20 @@ class Handler(BaseHTTPRequestHandler):
             return struct.pack("<I", len(payload) | flag) + payload
 
         def start(rate: int) -> None:
-            if state["started"]:
-                return
-            state["started"] = True
-            self.send_response(200)
-            origin = self.headers.get("Origin")
-            if origin in ALLOWED_ORIGINS:
-                self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Vary", "Origin")
-            self.send_header("Content-Type", "application/x-irodori-pcm-stream")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
-            self.end_headers()
+            nonlocal started
+            started = True
+            self._start_stream("application/x-irodori-pcm-stream")
             header = {"sampleRate": rate, "channels": 1, "format": "s16le"}
             self.wfile.write(frame(json.dumps(header).encode("utf-8")))
 
-        def sink(data: bytes, rate: int) -> None:
-            start(rate)
+        def send(data: bytes) -> None:
             self.wfile.write(frame(data))
             self.wfile.flush()
             sent.update(data)
-            state["samples"] += len(data) // 2
 
         self.close_connection = True
         try:
-            with stream_to(sink):
-                wav = self.adapter.synthesize(query, speaker)
-            # The WAV is the authoritative result (tail trimmed, watermarked, ...).  Send
-            # whatever the streamed windows did not already cover.
-            audio, rate = sf.read(io.BytesIO(wav), dtype="int16", always_2d=True)
-            start(rate)
-            rest = np.ascontiguousarray(audio[:, 0][state["samples"]:])
-            if rest.size:
-                self.wfile.write(frame(rest.tobytes()))
-                sent.update(rest.tobytes())
+            wav = self._synthesize_in_pieces(query, speaker, start, send)
             self.wfile.write(frame(b""))
             self.wfile.flush()
             alias = getattr(self.adapter, "remember_stream_alias", None)
@@ -1781,7 +2023,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.log_message("stream client went away; synthesis cancelled")
         except Exception as exc:
-            if not state["started"]:
+            if not started:
                 raise
             self.log_message("stream failed after the header was sent: %s", exc)
             try:
@@ -1789,6 +2031,117 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except OSError:
                 pass
+
+    def _start_stream(self, content_type: str) -> None:
+        """長さを決めずに送り始める（終わりは接続を閉じて知らせる）。"""
+        self.send_response(200)
+        origin = self.headers.get("Origin")
+        self.send_header("Vary", "Origin")
+        if origin in ALLOWED_ORIGINS or self._compat_origin():
+            self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def _synthesize_in_pieces(self, query: dict, speaker: int, start, send) -> bytes:
+        """合成しながら、出来た所から 1ch の int16 を send へ渡す。start は最初の音の前に 1 回だけ呼ぶ。"""
+        import numpy as np
+        import soundfile as sf
+        from stream_decode import stream_to
+
+        samples = None
+
+        def sink(data: bytes, rate: int) -> None:
+            nonlocal samples
+            if samples is None:
+                start(rate)
+                samples = 0
+            send(data)
+            samples += len(data) // 2
+
+        with stream_to(sink):
+            wav = self.adapter.synthesize(query, speaker)
+        # The WAV is the authoritative result (tail trimmed, watermarked, ...).  Send
+        # whatever the streamed windows did not already cover.
+        audio, rate = sf.read(io.BytesIO(wav), dtype="int16", always_2d=True)
+        if samples is None:
+            start(rate)
+        rest = np.ascontiguousarray(audio[:, 0][samples or 0:])
+        if rest.size:
+            send(rest.tobytes())
+        return wav
+
+    def _stream_wav(self, query: dict, speaker: int, output: OutputFormat, offset: float) -> None:
+        """POST /streaming_synthesis: 出来た所から送る WAV。
+
+        全体の長さは作り終わるまで決まらないので、ヘッダーには大きな長さを書き、接続を閉じて終わりを知らせる。
+        周波数の変換と途中からの再生は全体が要るので、作り終えてから普通の WAV で返す。
+        """
+        if output.resamples or offset > 0:
+            data = self._speech(query, speaker, output)
+            # 44 バイトのヘッダーは _speech の WAV のもの（手を加えない WAV も同じ形）
+            rate = struct.unpack_from("<I", data, 24)[0]
+            skip = min(int(offset * rate) * output.channels * 2, len(data) - 44)
+            self._send(200, wav_header(rate, output.channels, len(data) - 44 - skip) + data[44 + skip:], "audio/wav")
+            return
+        out_rate = DEFAULT_RATE
+        started = False
+
+        def start(rate: int) -> None:
+            nonlocal started, out_rate
+            started, out_rate = True, rate
+            self._start_stream("audio/wav")
+            self.wfile.write(wav_header(rate, output.channels, 0x7FFFFFFC - 36) + output.silence(output.pre, rate))
+
+        def send(data: bytes) -> None:
+            self.wfile.write(output.chunk(data))
+            self.wfile.flush()
+
+        self.close_connection = True
+        try:
+            self._synthesize_in_pieces(query, speaker, start, send)
+            self.wfile.write(output.silence(output.post, out_rate))
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.log_message("stream client went away; synthesis cancelled")
+        except Exception as exc:
+            if not started:
+                raise
+            self.log_message("stream failed after the header was sent: %s", exc)
+
+    @contextlib.contextmanager
+    def _cancel_when_gone(self):
+        """合成中に接続が切れたら、音声に直している途中でも止める（/cancellable_synthesis）。"""
+        from stream_decode import stream_to
+
+        def sink(_data: bytes, _rate: int) -> None:
+            if connection_closed(self.connection):
+                raise ClientGone()
+
+        with stream_to(sink):
+            yield
+
+    def _multi_synthesis(self, params: dict, queries) -> None:
+        """POST /multi_synthesis: 複数の query をまとめて合成し、001.wav… の ZIP で返す。"""
+        if not isinstance(queries, list) or not queries:
+            raise RequestValidationError([_field_error(["body"], "音声クエリの配列を指定してください", "list_type")])
+        lines = []
+        for query in queries:
+            if not isinstance(query, dict):
+                raise RequestValidationError([_field_error(["body"], "音声クエリの配列を指定してください", "dict_type")])
+            lines.append(self._line(params, query))
+        if len({output.rate for _, _, output in lines}) > 1:
+            self._json(422, {"detail": "サンプリングレートが異なるクエリがあります"})
+            return
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as files:
+            for number, (query, speaker, output) in enumerate(lines, start=1):
+                with self._synthesis_turn() as ok:  # 1 行ごとに順番を譲る
+                    if not ok:
+                        return
+                    files.writestr(f"{number:03d}.wav", self._speech(query, speaker, output))
+        self._send(200, archive.getvalue(), "application/zip")
 
     def _change_dictionary(self, delete=False):
         if not self._authorized():
