@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from collections import deque
 from pathlib import Path
@@ -41,7 +42,7 @@ from speaker_catalog import (
 )
 from asr_timeline import (AsrTimeline, decode_wav, ensure_asr_model, asr_package_error,
                           MODEL_DIR as ASR_MODEL_DIR, DEFAULT_IDLE_MINUTES as ASR_DEFAULT_IDLE_MINUTES)
-from tts_cli import SpeakerCassette, mix_line_speakers, resolve_embed_dirs
+from tts_cli import SpeakerCassette, mix_line_speakers, resolve_embed_dirs, save_speaker_file
 from speaker_mix import compose_speaker_mix
 from synthesis_queue import SynthesisQueue
 import tachie_store
@@ -110,6 +111,10 @@ DEFAULT_AUDIO_CACHE_MB = 25
 
 
 CODEC_BACKEND_CHOICES = ("auto", "pytorch", "trt")
+
+
+# 変えてもモデルを読み込み直さない設定。生成中でもすぐ保存できる
+LIGHT_SETTINGS = frozenset({"audio_cache_mb", "auto_warmup", "asr_threads", "asr_idle_minutes"})
 
 
 class EditorAdapter:
@@ -1119,11 +1124,29 @@ class EditorAdapter:
                     availableBackends=available, progress=progress, logs=logs,
                     modelFolder=str(MODEL_DIR), speakerFolder=str(SPEAKER_DIR))
 
+    def _write_settings(self, value):
+        tmp = self.config_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.config_path)
+
+    def _save_light_settings(self, value):
+        """モデルに触らない項目だけが変わったなら、生成や読み込みの終わりを待たずに保存する。"""
+        with self.state_lock:
+            now = {**self.DEFAULT_SETTINGS, **self.settings}
+            changed = {key for key, item in value.items() if now.get(key) != item}
+            if not changed or not changed <= LIGHT_SETTINGS or getattr(self, "_trt_failure", None) is not None:
+                return False
+            self._write_settings(value)
+            self.settings = value
+        self._apply_asr_settings(value)
+        return True
+
     def configure(self, value):
         if not isinstance(value, dict):
             raise ValueError("設定はオブジェクトで指定してください")
         # 送られなかった項目は今の設定を引き継ぐ。既定値で埋めると、
         # {"seed": 1} だけ送った外部クライアントの backend が cpu に戻ってしまう。
+        sent = set(value)
         with self.state_lock:
             current = dict(self.settings)
         if any(key not in ("auto_warmup", "asr_threads", "asr_idle_minutes", "keep_vram") and current.get(key) != item
@@ -1142,11 +1165,14 @@ class EditorAdapter:
         self.validate(value)
         changed_backend = False
         retry_trt = False
+        if self._save_light_settings(value):
+            return self.status()
         with self.operation_lock:
-            tmp = self.config_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(self.config_path)
             with self.state_lock:
+                # 待っている間に保存された軽い設定を、古い値で戻さない
+                value.update({key: self.settings[key] for key in LIGHT_SETTINGS
+                              if key not in sent and key in self.settings})
+                self._write_settings(value)
                 # 省VRAM は NVIDIA（TensorRT・CUDA）のエンジンを作るときに効く（CUDA Graph の有無など）ので、読み込み直す
                 changed_backend = (any(value[k] != self.settings[k] for k in ("backend", "model"))
                                    or (normalize_codec_decoder(value.get("codec_decoder"))
@@ -1449,7 +1475,7 @@ class EditorAdapter:
 
     def _mix_tensor(self, payload):
         if not isinstance(payload, dict):
-            raise ValueError("mix request must be an object")
+            raise ValueError("配合の形式が正しくありません")
         return compose_speaker_mix(
             payload.get("tokens"),
             SpeakerCassette(resolve_embed_dirs(), preferred_dim=self._model_speaker_dim(),
@@ -1459,7 +1485,7 @@ class EditorAdapter:
         text = payload.get("text") if isinstance(payload, dict) else None
         max_chars = MAX_TEXT_CHARS_V5 if self._model_generation() == "v5" else MAX_TEXT_CHARS
         if not isinstance(text, str) or not text.strip() or len(text) > max_chars:
-            raise ValueError(f"text must contain 1 to {max_chars} characters")
+            raise ValueError(f"試聴するセリフは1〜{max_chars}文字で入力してください")
         tensor = self._mix_tensor(payload)
         with self.operation_lock:
             if self.delegate is None:
@@ -1467,34 +1493,39 @@ class EditorAdapter:
             with self.delegate.lock:
                 output = io.BytesIO()
                 is_v5 = getattr(self.delegate, "model_generation", "v4") == "v5"
-                self.delegate.tts.synthesize(
-                    text=text.strip(), speaker="", out_wav=output,
-                    seed=int(self.settings["seed"]),
-                    num_steps=self._default_steps(),
-                    cfg_scale_text=3.0, cfg_scale_speaker=(5.0 if is_v5 else 3.0),
-                    cfg_scale_caption=3.0,
-                    cfg_min_t=(0.5 if is_v5 else 0.625),
-                    speaker_tensor_override=tensor,
-                )
+                # 読み辞書・記号の整形・語彙分割は、ふつうのセリフと同じにする
+                with self.delegate.prepared_text(text) as prepared:
+                    self.delegate.tts.synthesize(
+                        text=prepared, speaker="", out_wav=output,
+                        seed=int(self.settings["seed"]),
+                        num_steps=self._default_steps(),
+                        cfg_scale_text=3.0, cfg_scale_speaker=(5.0 if is_v5 else 3.0),
+                        cfg_scale_caption=3.0,
+                        cfg_min_t=(0.5 if is_v5 else 0.625),
+                        speaker_tensor_override=tensor,
+                    )
                 return output.getvalue()
 
     def mix_save(self, payload):
         name = payload.get("name") if isinstance(payload, dict) else None
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", name):
-            raise ValueError("name must be 1-48 ASCII letters, digits, _ or -")
+        name = unicodedata.normalize("NFC", name).strip() if isinstance(name, str) else ""
+        # フォルダ名とファイル名になるので、文字と数字・_・- だけにする（日本語は可、記号と空白は不可）
+        if not re.fullmatch(r"[\w-]{1,48}", name) or name.upper() in WINDOWS_RESERVED_NAMES:
+            raise ValueError("名前に使えるのは、日本語・英数字・_・- で48文字までです（空白と記号は使えません）")
         tensor = self._mix_tensor(payload)
         if not tensor.any():
-            raise ValueError("at least one token must contain a speaker")
-        from safetensors.torch import save_file
+            raise ValueError("話者が1人も配置されていません。どれかの列に話者を置いてから保存してください")
         generation = self._model_generation()
         gen_tag = ".v5" if generation == "v5" else ""
         folder = SPEAKER_DIR / name
         target = folder / f"{name}{gen_tag}.speaker.safetensors"
-        if target.exists():
-            raise ValueError("speaker name already exists")
+        # ほかのフォルダにある同じ名前の話者も見る。両方あると、一覧には片方しか出ない
+        taken = SpeakerCassette(resolve_embed_dirs())
+        if target.exists() or taken.has(name):
+            raise ValueError(f"「{name}」という話者はもうあります。別の名前にしてください")
         folder.mkdir(parents=True, exist_ok=True)
         meta = {"irodori_generation": generation} if generation in ("v4", "v5") else None
-        save_file({"speaker_embedding": tensor.contiguous()}, str(target), metadata=meta)
+        save_speaker_file(tensor, target, meta)
         (folder / f"{name}.mix.json").write_text(
             json.dumps({"version": 1, "tokens": payload["tokens"]}, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -1550,7 +1581,6 @@ class EditorAdapter:
             raise ValueError("強度がすべて0なので保存できません")
         if tensor.ndim == 3 and tensor.shape[0] == 1:
             tensor = tensor[0]
-        from safetensors.torch import save_file
         folder = SPEAKER_DIR / LINE_MIX_FOLDER
         gen_tag = ".v5" if generation == "v5" else ""
         width = f".{tensor.shape[-1]}" if speaker_dim else ""
@@ -1561,7 +1591,7 @@ class EditorAdapter:
         folder.mkdir(parents=True, exist_ok=True)
         # dtype もそのまま（bf16）で保存する。読み込んだ値が合成時の値と1ビットも違わないように
         meta = {"irodori_generation": generation} if generation in ("v4", "v5") else None
-        save_file({"speaker_embedding": tensor.contiguous()}, str(target), metadata=meta)
+        save_speaker_file(tensor, target, meta)
         recipe.write_text(json.dumps({
             "version": 1,
             "speaker": base,

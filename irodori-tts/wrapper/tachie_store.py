@@ -14,6 +14,7 @@ import json
 import os
 import struct
 import zipfile
+import zlib
 from pathlib import Path
 
 from speaker_catalog import icon_file_for, portrait_file_for, speaker_stem
@@ -169,7 +170,7 @@ def install(speaker_file: Path, uploaded: Path, name: str = "", entry: str | Non
         if readme:
             _write(_side(speaker_file, ".tachie.txt"), readme.encode("utf-8"))
         return describe(speaker_file)
-    except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as exc:  # 壊れた・パスワード付きの ZIP
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:  # 壊れた・パスワード付きの ZIP
         raise ValueError(f"ZIP を開けませんでした（{exc}）") from exc
     finally:
         uploaded.unlink(missing_ok=True)

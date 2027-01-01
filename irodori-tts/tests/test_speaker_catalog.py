@@ -17,11 +17,15 @@ from tts_cli import SpeakerCassette
 from voicevox_engine import Handler, _speaker_list_payload, _speaker_resource_index, _speaker_table
 
 
+# 中身の無い safetensors（ヘッダだけ）。0 バイトのファイルは壊れた話者として読み飛ばされる
+EMPTY_SPEAKER = (2).to_bytes(8, "little") + b"{}"
+
+
 class SpeakerCatalogTests(unittest.TestCase):
     def test_no_speaker_choice_does_not_look_for_embedding_file(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            (root / "wakamo.speaker.safetensors").write_bytes(b"embedding")
+            (root / "wakamo.speaker.safetensors").write_bytes(EMPTY_SPEAKER)
             cassette = SpeakerCassette([root])
             tts = SimpleNamespace(
                 embed_dirs=[root],
@@ -144,7 +148,7 @@ class SpeakerCatalogTests(unittest.TestCase):
     def test_speaker_folder_is_relative_to_its_configured_root(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            (root / "direct.speaker.safetensors").write_bytes(b"embedding")
+            (root / "direct.speaker.safetensors").write_bytes(EMPTY_SPEAKER)
             grouped = (
                 root
                 / "idolmaster"
@@ -152,7 +156,7 @@ class SpeakerCatalogTests(unittest.TestCase):
                 / "idol.speaker.safetensors"
             )
             grouped.parent.mkdir(parents=True)
-            grouped.write_bytes(b"embedding")
+            grouped.write_bytes(EMPTY_SPEAKER)
 
             cassette = SpeakerCassette([root])
 
@@ -168,7 +172,7 @@ class SpeakerCatalogTests(unittest.TestCase):
             root = Path(temp)
             embedding = root / "speaker.safetensors"
             raster = root / "speaker.png"
-            embedding.write_bytes(b"embedding")
+            embedding.write_bytes(EMPTY_SPEAKER)
             raster.write_bytes(b"png-payload")
 
             self.assertEqual(thumbnail_for(embedding), ("image/png", base64.b64encode(b"png-payload").decode("ascii")))
@@ -178,7 +182,7 @@ class SpeakerCatalogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             embedding = root / "speaker.safetensors"
-            embedding.write_bytes(b"embedding")
+            embedding.write_bytes(EMPTY_SPEAKER)
             (root / "icon").mkdir()
             (root / "icon" / "speaker.png").write_bytes(b"icon-payload")
             (root / "speaker.png").write_bytes(b"sidecar-payload")
@@ -192,7 +196,7 @@ class SpeakerCatalogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             embedding = root / "tsukuyomi.speaker.safetensors"
-            embedding.write_bytes(b"embedding")
+            embedding.write_bytes(EMPTY_SPEAKER)
             (root / "icon.png").write_bytes(b"icon-payload")
             (root / "tsukuyomi.png").write_bytes(b"speaker-payload")
 
@@ -205,7 +209,7 @@ class SpeakerCatalogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             embedding = root / "speaker.safetensors"
-            embedding.write_bytes(b"embedding")
+            embedding.write_bytes(EMPTY_SPEAKER)
             (root / "credits.json").write_text(
                 '{"credit": "イラスト素材：花兎*様"}', encoding="utf-8"
             )
@@ -239,7 +243,7 @@ class SpeakerCatalogTests(unittest.TestCase):
             root = Path(temp)
             embedding = root / "nested" / "external.speaker.safetensors"
             embedding.parent.mkdir()
-            embedding.write_bytes(b"embedding")
+            embedding.write_bytes(EMPTY_SPEAKER)
             expected = base64.b64encode(FALLBACK_ICON_PATH.read_bytes()).decode("ascii")
 
             catalog = dict(speaker_catalog([root]))

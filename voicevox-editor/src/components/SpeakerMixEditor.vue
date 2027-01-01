@@ -36,6 +36,15 @@
         >
         <QSpace />
         <QBtn
+          v-if="undoTokens"
+          flat
+          dense
+          icon="undo"
+          label="元に戻す"
+          :disable="busy"
+          @click="undoReplace"
+        />
+        <QBtn
           flat
           dense
           icon="restart_alt"
@@ -318,27 +327,9 @@
           </div>
         </aside>
       </div>
-      <section class="studio-bottom">
+      <section v-if="previewHistory.length" class="studio-bottom">
         <div class="studio-preview">
-          <div class="panel-kicker">AUDITION</div>
-          <h2>声を聴き比べる</h2>
-          <div class="preview-controls">
-            <QInput
-              v-model="previewText"
-              class="preview-text"
-              outlined
-              label="試聴するセリフ"
-            />
-            <QBtn
-              color="primary"
-              icon="play_arrow"
-              label="現在の配合で試聴"
-              :loading="busy"
-              :disable="busy || !previewText.trim()"
-              @click="preview"
-            />
-          </div>
-          <div v-if="previewHistory.length" class="q-mt-md">
+          <div>
             <div class="text-subtitle1">試聴履歴</div>
             <div v-if="previewIsStale" class="text-caption text-warning">
               現在の配合またはセリフは、最後に試聴した状態から変わっています。
@@ -364,43 +355,61 @@
             </div>
           </div>
         </div>
-        <div class="studio-save">
-          <div class="panel-kicker">EXPORT</div>
-          <h2>話者として保存</h2>
-          <div class="save-controls">
-            <QInput
-              v-model="saveName"
-              class="save-name"
-              outlined
-              label="保存名（英数字・_・-）"
-              hint="元話者は上書きせず、新しい話者として保存します"
-            />
-            <QBtn
-              outline
-              color="primary"
-              label="新しい話者として保存"
-              :loading="busy"
-              :disable="busy || !validSaveName || assignedCount === 0"
-              @click="save"
-            />
-          </div>
-          <div
-            v-if="saveName && !validSaveName"
-            class="text-caption text-negative q-mt-sm"
-          >
-            保存名は半角英数字・_・- の1〜48文字にしてください。
-          </div>
-        </div>
-        <div
-          v-if="status"
-          class="q-mt-md"
-          :class="error ? 'text-negative' : 'text-positive'"
-          role="status"
-        >
-          {{ status }}
-        </div>
       </section>
     </main>
+    <!-- 試聴と保存は、どこまでスクロールしても押せるように下に固定する -->
+    <footer class="studio-dock">
+      <div class="dock-row">
+        <QInput
+          v-model="previewText"
+          class="preview-text"
+          dense
+          outlined
+          label="試聴するセリフ"
+        />
+        <QBtn
+          color="primary"
+          icon="play_arrow"
+          label="試聴"
+          :loading="busy"
+          :disable="busy || !previewText.trim()"
+          @click="preview"
+        />
+        <QSeparator vertical />
+        <QInput
+          v-model="saveName"
+          class="save-name"
+          dense
+          outlined
+          label="新しい話者の名前"
+          title="元の話者は上書きせず、新しい話者として保存します"
+        />
+        <QBtn
+          outline
+          color="primary"
+          icon="save"
+          label="保存"
+          :loading="busy"
+          :disable="busy || !validSaveName || assignedCount === 0"
+          @click="save"
+        />
+      </div>
+      <div
+        v-if="saveName && !validSaveName"
+        class="text-caption text-negative q-mt-xs"
+      >
+        名前に使えるのは、日本語・英数字・_・-
+        で48文字までです（空白と記号は使えません）。
+      </div>
+      <div
+        v-if="status"
+        class="text-caption q-mt-xs"
+        :class="error ? 'text-negative' : 'text-positive'"
+        role="status"
+      >
+        {{ status }}
+      </div>
+    </footer>
   </div>
 </template>
 
@@ -478,7 +487,7 @@ const overlapCount = computed(
     ).length,
 );
 const validSaveName = computed(() =>
-  /^[A-Za-z0-9_-]{1,48}$/.test(saveName.value.trim()),
+  /^[\p{L}\p{N}_-]{1,48}$/u.test(saveName.value.normalize("NFC").trim()),
 );
 const currentFingerprint = computed(() =>
   JSON.stringify({ tokens: tokens.value, text: previewText.value }),
@@ -501,7 +510,22 @@ function addSpeaker(id: string, token: number) {
     entries.push({ speaker: id, strength: 1 });
   selectedToken.value = token;
 }
+// 配合をまるごと置き換える操作（全列を0・配合を開く・試聴の配合に戻す）の直前の配合。
+// 押し間違えても、1回だけ元に戻せるようにする
+const undoTokens = ref<Contribution[][]>();
+function rememberForUndo() {
+  undoTokens.value = assignedCount.value > 0 ? payload().tokens : undefined;
+}
+function undoReplace() {
+  const previous = undoTokens.value;
+  if (!previous) return;
+  rememberForUndo(); // もう一度押せば、戻す前の配合になる
+  tokens.value = previous;
+  error.value = false;
+  status.value = "ひとつ前の配合に戻しました";
+}
 function clearAll() {
+  rememberForUndo();
   tokens.value = Array.from({ length: 16 }, () => []);
   selectedToken.value = 0;
 }
@@ -541,6 +565,7 @@ function loadRecipe() {
     status.value = "配合データを読み込めませんでした";
     return;
   }
+  rememberForUndo();
   tokens.value = normalized;
   saveName.value = recipe.name;
   error.value = false;
@@ -638,6 +663,7 @@ function clearRange() {
     tokens.value[token] = [];
 }
 function restorePreview(item: PreviewItem) {
+  rememberForUndo();
   tokens.value = item.tokens.map((entries) =>
     entries.map((entry) => ({ ...entry })),
   );
@@ -1109,7 +1135,6 @@ onUnmounted(() => {
 }
 .studio-bottom {
   display: grid;
-  grid-template-columns: minmax(0, 1.3fr) minmax(280px, 0.7fr);
   gap: 14px;
   margin-top: 14px;
 }
@@ -1121,6 +1146,20 @@ onUnmounted(() => {
   display: flex;
   align-items: end;
   gap: 12px;
+}
+.studio-dock {
+  flex: none;
+  padding: 12px 26px;
+  border-top: 1px solid var(--mix-line);
+  background: var(--color-surface);
+}
+.dock-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.dock-row .save-name {
+  flex: 0 1 240px;
 }
 .preview-text {
   flex: 1;

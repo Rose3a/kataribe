@@ -226,7 +226,12 @@ class SpeakerTrainJob:
             self.state = self._idle()
             self.state.update(state="running", message="準備しています", params=params, startedAt=time.time())
         if before_start is not None:
-            before_start(device)
+            try:
+                before_start(device)
+            except Exception as exc:
+                with self.lock:
+                    self.state.update(state="error", error=str(exc), finishedAt=time.time())
+                raise
 
         STOP_FILE.parent.mkdir(parents=True, exist_ok=True)
         STOP_FILE.unlink(missing_ok=True)
@@ -243,9 +248,17 @@ class SpeakerTrainJob:
             cmd.append("--overwrite")
         env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         try:
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                         encoding="utf-8", errors="replace", env=env, cwd=str(HERE),
-                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            with self.lock:
+                # 準備している間に「中止」が押されていたら、始めずに終える
+                cancelled = bool(self.state.get("cancelRequested"))
+                if cancelled:
+                    self.state.update(state="cancelled", message="中止しました", finishedAt=time.time())
+                else:
+                    self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                                 encoding="utf-8", errors="replace", env=env, cwd=str(HERE),
+                                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if cancelled:
+                return self.status()
         except OSError as exc:
             with self.lock:
                 self.state.update(state="error", error=str(exc), finishedAt=time.time())
@@ -254,11 +267,15 @@ class SpeakerTrainJob:
         return self.status()
 
     def cancel(self) -> dict:
-        proc = self.proc
-        if proc is None or proc.poll() is not None:
-            return self.status()
         with self.lock:
-            self.state["cancelRequested"] = True
+            proc = self.proc
+            running = proc is not None and proc.poll() is None
+            if running:
+                self.state["cancelRequested"] = True
+            elif self.state["state"] == "running":  # まだ準備中。学習を始める直前に確かめる
+                self.state.update(cancelRequested=True, message="中止しています")
+        if not running:
+            return self.status()
         if os.name == "nt":
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

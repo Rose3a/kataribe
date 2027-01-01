@@ -79,6 +79,17 @@ class LineMixSaveTest(unittest.TestCase):
         again = self.synthesized_embedding("お気に入り", 1.0, [])
         self.assertTrue(torch.equal(again.reshape(expected.shape), expected))
 
+    def test_mix_save_accepts_japanese_names(self):
+        payload = {"tokens": [[{"speaker": "hana", "strength": 1}]] + [[] for _ in range(15)]}
+        with patch.object(editor_engine, "SPEAKER_DIR", self.root), \
+             patch.object(editor_engine, "resolve_embed_dirs", lambda: [self.root]):
+            adapter = self.adapter()
+            adapter.mix_save({**payload, "name": "つくよみ_やわらか"})
+            self.assertTrue(any((self.root / "つくよみ_やわらか").glob("*.speaker.safetensors")))
+            for bad in ("", "a/b", "..", "a b", "x.768", "con", "あ" * 49, None):
+                with self.assertRaisesRegex(ValueError, "名前に使えるのは"):
+                    adapter.mix_save({**payload, "name": bad})
+
     def test_bad_names_and_duplicates_are_rejected(self):
         payload = {"speakerStyleId": 1, "speakerStrength": 0.5,
                    "additionalSpeakers": [{"styleId": 2, "strength": 0.5}]}

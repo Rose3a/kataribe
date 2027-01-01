@@ -1059,6 +1059,23 @@ class VoicevoxAdapter:
             self.speaker_index = _speaker_uuid_index(self.speakers_json)
             self.name_to_id = {name: sid for sid, name in self.id_to_name.items()}
 
+    @contextlib.contextmanager
+    def prepared_text(self, text: str):
+        """話者マージの試聴用。既定の設定のセリフと同じ整形・読み辞書・語彙分割をかけた文を渡す。"""
+        is_v5 = getattr(self, "model_generation", "v4") == "v5"
+        options, token_split = _reading_options({}, is_v5=is_v5)
+        acting_tags = bool(getattr(self, "acting_tags", True)) and not is_v5
+        if is_v5:
+            options = {**options, "preserve_tags": True}
+        prepared = READING_DICTIONARY.convert(
+            clean_pasted_text(text, acting_tags, preserve_tags=is_v5), **options)
+        if not prepared:
+            raise ValueError("試聴するセリフに読める文字がありません")
+        with active_threshold(self.split_threshold() if token_split else None,
+                              bunsetsu=token_split and self.split_bunsetsu(),
+                              listed=token_split and self.split_listed()):
+            yield prepared
+
     def synthesize(self, query: dict, speaker_id: int) -> bytes:
         is_v5 = getattr(self, "model_generation", "v4") == "v5"
         options, token_split = _reading_options(query, is_v5=is_v5)
@@ -1480,6 +1497,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(204, b"")
 
     def do_GET(self):
+        if not self._loopback_host():  # DNS rebinding 対策。話者名やモデルの場所も、よそのサイトには見せない
+            return self._json(403, {"detail": "invalid local host"})
         parsed = urlparse(self.path)
         if parsed.path == "/irodori/session":
             if not self._bootstrap_allowed():

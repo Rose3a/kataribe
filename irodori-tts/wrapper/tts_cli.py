@@ -330,6 +330,8 @@ class SpeakerCassette:
             if not d.exists():
                 continue
             for p in sorted(d.rglob("*.safetensors")):
+                if not _readable_speaker_file(p):
+                    continue
                 self._variants.setdefault(speaker_stem(p), []).append((p, d))
             # 声づくりで保存した声（参照音声＋エンコード結果。voice_design.py）
             for p in sorted(d.rglob("*.voice.json")):
@@ -485,6 +487,38 @@ class SpeakerCassette:
         self._cache.clear()
         self._variants.clear()
         self._scan()
+
+
+_BROKEN_SPEAKERS: set[tuple[str, int, int]] = set()
+
+
+def _readable_speaker_file(path: Path) -> bool:
+    """書きかけや壊れたファイルを一覧に出さない（ヘッダの長さだけを見る）。見つけたら一度だけ知らせる。"""
+    try:
+        stat = path.stat()
+        with path.open("rb") as handle:
+            head = handle.read(9)
+        length = int.from_bytes(head[:8], "little")
+        if len(head) == 9 and head[8:9] == b"{" and 8 + length <= stat.st_size:
+            return True
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return False
+    if key not in _BROKEN_SPEAKERS:
+        _BROKEN_SPEAKERS.add(key)
+        print(f"[speaker] 壊れているため読み飛ばしました: {path}", file=sys.stderr, flush=True)
+    return False
+
+
+def save_speaker_file(tensor: torch.Tensor, target: Path, metadata: Optional[dict] = None) -> None:
+    """話者ファイルを保存する。途中で落ちても、書きかけが話者として残らないようにする。"""
+    from safetensors.torch import save_file
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        save_file({"speaker_embedding": tensor.contiguous()}, str(tmp), metadata=metadata)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _embedding_header_info(path: Path) -> tuple[Optional[int], str, Optional[int]]:
