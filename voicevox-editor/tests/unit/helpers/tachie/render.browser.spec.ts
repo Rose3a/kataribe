@@ -1,5 +1,6 @@
 import { writePsd, type Layer, type Psd } from "ag-psd";
 import { describe, expect, it } from "vitest";
+import { partCandidates } from "@/domain/tachie/parts";
 import { initialChecked } from "@/domain/tachie/tree";
 import {
   clampView,
@@ -9,6 +10,7 @@ import {
   isDefaultView,
 } from "@/helpers/tachie/icon";
 import { loadImageSet, loadPsd } from "@/helpers/tachie/loader";
+import { partPicture, partPictureFrame } from "@/helpers/tachie/partPicture";
 import { TachiePuppet } from "@/helpers/tachie/puppet";
 import { renderTachie, type Rect } from "@/helpers/tachie/renderer";
 import { ensureNotNullish } from "@/type/utility";
@@ -329,6 +331,21 @@ describe("名前だけでは動かせない立ち絵", () => {
     // 顔（高さ 120〜160）が枠に収まる
     expect(y).toBeLessThan(135);
     expect(y + size).toBeGreaterThan(154);
+  });
+
+  it("見本は、口だけを替えて顔の周りを写す", async () => {
+    const { document } = await scene([mouths]);
+    const checked = initialChecked(document.tree);
+    const candidates = partCandidates(document.tree, checked, "mouth");
+    const paths = candidates.map(({ path }) => path);
+    const frame = ensureNotNullish(partPictureFrame(document, paths, "mouth"));
+    const image = new Image();
+    image.src = partPicture(document, checked, candidates, "口/*02", frame);
+    await image.decode();
+    const canvas = new OffscreenCanvas(image.width, image.height);
+    context2d(canvas).drawImage(image, 0, 0);
+    expectPixel(canvas, image.width / 2, image.height / 2, GREEN);
+    expectPixel(canvas, 2, 2, [200, 150, 100, 255]);
   });
 
   it("別のフォルダの閉じた口を選んでも、口が消えない", async () => {

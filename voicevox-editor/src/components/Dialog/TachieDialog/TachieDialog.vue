@@ -60,7 +60,7 @@
                   :speaking="testing && tab !== 'icon'"
                   :playback="testPlayback"
                   :timeline="useVowels ? testTimeline : undefined"
-                  :useVowels="useVowels"
+                  :useVowels
                   :view="tab === 'view' ? view : undefined"
                   :speed="store.state.lipSyncSpeed"
                   :blink="tab === 'icon' ? 'off' : store.state.lipSyncBlink"
@@ -274,96 +274,43 @@
                       >
                         {{ part.missing }}
                       </div>
-                      <template v-if="part.mode === 'manual' || part.found">
-                        <QSelect
-                          dense
-                          outlined
-                          optionsDense
-                          emitValue
-                          mapOptions
-                          useInput
-                          hideSelected
-                          fillInput
-                          inputDebounce="0"
-                          :label="part.closedLabel"
-                          :readonly="part.mode !== 'manual'"
-                          :modelValue="part.closed"
-                          :options="filteredLayers"
-                          @filter="filterLayers"
-                          @update:modelValue="setClosed(part.kind, $event)"
-                        />
-                        <QSelect
-                          dense
-                          outlined
-                          optionsDense
-                          emitValue
-                          mapOptions
-                          useChips
-                          useInput
-                          multiple
-                          inputDebounce="0"
-                          :label="part.stepsLabel"
-                          :readonly="part.mode !== 'manual'"
-                          :modelValue="part.steps"
-                          :options="filteredLayers"
-                          @filter="filterLayers"
-                          @update:modelValue="setSteps(part.kind, $event)"
-                        />
-                      </template>
+                      <TachiePartPicker
+                        v-if="
+                          document && (part.mode === 'manual' || part.found)
+                        "
+                        :key="part.kind"
+                        :title="part.title"
+                        :kind="part.kind"
+                        :document
+                        :checked
+                        :slots="part.slots"
+                        :readonly="part.mode !== 'manual'"
+                        @choose="
+                          (key, paths) => choosePart(part.kind, key, paths)
+                        "
+                      />
                       <div
                         v-if="
                           part.kind === 'mouth' &&
-                          (part.mode === 'manual' ||
-                            puppet.mouth?.vowels != undefined)
+                          puppet.mouth?.vowels != undefined
                         "
                         class="vowel-section"
                       >
-                        <div class="note">母音（あいうえお・任意）</div>
-                        <div class="vowel-grid">
-                          <QSelect
-                            v-for="slot in VOWEL_SLOTS"
-                            :key="slot.key"
-                            dense
-                            outlined
-                            optionsDense
-                            emitValue
-                            mapOptions
-                            useInput
-                            hideSelected
-                            fillInput
-                            inputDebounce="0"
-                            :clearable="part.mode === 'manual'"
-                            :label="slot.label"
-                            :readonly="part.mode !== 'manual'"
-                            :modelValue="part.vowels?.[slot.key] ?? null"
-                            :options="filteredLayers"
-                            @filter="filterLayers"
-                            @update:modelValue="setVowel(slot.key, $event)"
-                          />
-                        </div>
-                        <div
-                          v-if="puppet.mouth?.vowels != undefined"
-                          class="vowel-option"
-                        >
-                          <QToggle
-                            :modelValue="useVowels"
-                            :disable="lipSyncMode === 'off'"
-                            dense
-                            label="『あいうえお』の口をセリフの母音に合わせる"
-                            @update:modelValue="setUseVowels"
-                          />
-                          <div class="note">
-                            {{
-                              lipSyncMode === "off"
-                                ? "設定の「口パク」が「なし」のため動きません。"
-                                : useVowels
-                                  ? "セリフの母音に合わせて『あいうえお』を切り替えます。"
-                                  : "オフのときは口閉じと口開けだけで動かします。"
-                            }}
-                          </div>
-                        </div>
-                        <div v-else class="note">
-                          あ・い・う・え・お のレイヤーを選ぶと、セリフの母音に合わせた口パクも使えます。
+                        <QToggle
+                          :modelValue="useVowels"
+                          :disable="lipSyncMode === 'off'"
+                          dense
+                          label="『あいうえお』の口をセリフの母音に合わせる"
+                          @update:modelValue="setUseVowels"
+                        />
+                        <div class="note">
+                          {{
+                            lipSyncMode === "off"
+                              ? "設定の「口パク」が「なし」のため動きません。"
+                              : useVowels
+                                ? "セリフの母音に合わせて『あいうえお』を切り替えます。"
+                                : "オフのときは口閉じと口開けだけで動かします。"
+                          }}
                         </div>
                       </div>
                     </div>
@@ -484,6 +431,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import TachieIconFrame from "./TachieIconFrame.vue";
 import TachieLayerTree from "./TachieLayerTree.vue";
+import TachiePartPicker, { type PartSlot } from "./TachiePartPicker.vue";
 import { showConfirmDialog } from "@/components/Dialog/Dialog";
 import TachieCanvas from "@/components/Talk/TachieCanvas.vue";
 import {
@@ -494,7 +442,7 @@ import {
   stringifyPfv,
   type Pfv,
 } from "@/domain/tachie/pfv";
-import type { PartsOverride, Vowel } from "@/domain/tachie/parts";
+import type { PartKind, PartsOverride, Vowel } from "@/domain/tachie/parts";
 import {
   applyPartialState,
   applyState,
@@ -826,7 +774,6 @@ async function pickPfv(event: Event) {
 }
 
 // ---- 口と目 ----
-type PartKind = "mouth" | "eyes";
 const VOWEL_SLOTS = [
   { key: "a", label: "あ" },
   { key: "i", label: "い" },
@@ -834,30 +781,59 @@ const VOWEL_SLOTS = [
   { key: "e", label: "え" },
   { key: "o", label: "お" },
 ] as const;
-const layerOptions = computed(() =>
-  [...(document.value?.tree.byPath.values() ?? [])]
-    .filter((node) => !node.isFlipVariant && node.kind !== "force")
-    .map((node) => ({
-      label:
-        node.parent == undefined
-          ? node.label
-          : `${node.parent.label} / ${node.label}`,
-      value: node.path,
-    }))
-    .reverse(),
-);
-const layerFilter = ref("");
-const filteredLayers = computed(() =>
-  layerFilter.value === ""
-    ? layerOptions.value
-    : layerOptions.value.filter(({ label }) =>
-        label.includes(layerFilter.value),
-      ),
-);
-function filterLayers(value: string, update: (run: () => void) => void) {
-  update(() => {
-    layerFilter.value = value;
-  });
+/** 割り当ての無い欄（空文字）は、何も選んでいないことにする。 */
+const given = (path: string | undefined) => (path ? [path] : []);
+function mouthSlots(
+  mouth: Exclude<PartsOverride["mouth"], "none" | undefined> | undefined,
+): PartSlot[] {
+  return [
+    {
+      key: "closed",
+      label: "閉じた口",
+      hint: "「閉じた口」にする絵を選んでください。",
+      multiple: false,
+      clearable: false,
+      paths: given(mouth?.closed),
+    },
+    {
+      key: "steps",
+      label: "開いた口",
+      hint: "「開いた口」を、小さく開いたものから順に選んでください。もう一度押すと外れます。",
+      multiple: true,
+      clearable: true,
+      paths: mouth?.opens ?? [],
+    },
+    ...VOWEL_SLOTS.map(({ key, label }) => ({
+      key,
+      label,
+      hint: `「${label}」と言うときの口を選んでください（任意）。母音を選ぶと、セリフの母音に合わせた口パクも使えます。`,
+      multiple: false,
+      clearable: true,
+      paths: given(mouth?.vowels?.[key]),
+    })),
+  ];
+}
+function eyeSlots(
+  eyes: Exclude<PartsOverride["eyes"], "none" | undefined> | undefined,
+): PartSlot[] {
+  return [
+    {
+      key: "closed",
+      label: "閉じた目",
+      hint: "「閉じた目」にする絵を選んでください。",
+      multiple: false,
+      clearable: false,
+      paths: given(eyes?.closed),
+    },
+    {
+      key: "steps",
+      label: "途中の目",
+      hint: "閉じる途中の目を、開いているものから順に選んでください（無くても構いません）。もう一度押すと外れます。",
+      multiple: true,
+      clearable: true,
+      paths: eyes?.mids ?? [],
+    },
+  ];
 }
 const partRows = computed(() => {
   const mode = (kind: PartKind) =>
@@ -877,12 +853,10 @@ const partRows = computed(() => {
       mode: mode("mouth"),
       found: mouth != undefined,
       missing:
-        "動かせる口を見つけられませんでした。「自分で選ぶ」で、閉じた口と開いた口を選んでください。",
-      closedLabel: "閉じた口",
-      stepsLabel: "開いた口（小さい順）",
-      closed: chosenMouth?.closed ?? mouth?.closed,
-      steps: chosenMouth?.opens ?? mouth?.opens ?? [],
-      vowels: chosenMouth?.vowels ?? mouth?.vowels ?? {},
+        mode("mouth") === "manual"
+          ? "閉じた口と開いた口を選ぶと、口が動きます。"
+          : "動かせる口を見つけられませんでした。「自分で選ぶ」で、絵を見ながら閉じた口と開いた口を選んでください。",
+      slots: mouthSlots(chosenMouth ?? mouth),
     },
     {
       kind: "eyes" as const,
@@ -890,12 +864,10 @@ const partRows = computed(() => {
       mode: mode("eyes"),
       found: eyes != undefined,
       missing:
-        "今の目に合う、閉じた目を見つけられませんでした（閉じた目や ＞＜ のような目では瞬きしません）。",
-      closedLabel: "閉じた目",
-      stepsLabel: "途中の目（開いている順、無くてもよい）",
-      closed: chosenEyes?.closed ?? eyes?.closed,
-      steps: chosenEyes?.mids ?? eyes?.mids ?? [],
-      vowels: undefined,
+        mode("eyes") === "manual"
+          ? "閉じた目を選ぶと、瞬きします。今の見た目と同じ目を選んだときは瞬きしません。"
+          : "今の目に合う、閉じた目を見つけられませんでした（閉じた目や ＞＜ のような目では瞬きしません）。「自分で選ぶ」で、絵を見ながら選べます。",
+      slots: eyeSlots(chosenEyes ?? eyes),
     },
   ];
 });
@@ -906,22 +878,21 @@ function compactVowels(
   const entries = Object.entries(vowels).filter(
     ([, path]) => typeof path === "string" && path !== "",
   );
-  return entries.length > 0
-    ? (Object.fromEntries(entries) as Partial<Record<Vowel, string>>)
-    : undefined;
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
-function setPart(
-  kind: PartKind,
-  closed: string,
-  steps: string[],
-  vowels?: Partial<Record<Vowel, string>>,
-) {
+function savePart(kind: PartKind, slots: readonly PartSlot[]) {
+  const pathsOf = (key: string) =>
+    slots.find((slot) => slot.key === key)?.paths ?? [];
+  const closed = pathsOf("closed")[0] ?? "";
+  const steps = [...pathsOf("steps")];
   if (kind === "mouth") {
-    const cleaned = compactVowels(vowels);
+    const vowels = compactVowels(
+      Object.fromEntries(VOWEL_SLOTS.map(({ key }) => [key, pathsOf(key)[0]])),
+    );
     parts.value = {
       ...parts.value,
-      mouth: cleaned
-        ? { closed, opens: steps, vowels: cleaned }
+      mouth: vowels
+        ? { closed, opens: steps, vowels }
         : { closed, opens: steps },
     };
   } else {
@@ -929,10 +900,17 @@ function setPart(
   }
   scheduleSave(false);
 }
+const slotsOf = (kind: PartKind) =>
+  partRows.value.find((row) => row.kind === kind)?.slots ?? [];
+function choosePart(kind: PartKind, key: string, paths: string[]) {
+  savePart(
+    kind,
+    slotsOf(kind).map((slot) => (slot.key === key ? { ...slot, paths } : slot)),
+  );
+}
 function setPartMode(kind: PartKind, mode: "auto" | "manual" | "none") {
   if (mode === "manual") {
-    const row = partRows.value.find((item) => item.kind === kind);
-    setPart(kind, row?.closed ?? "", [...(row?.steps ?? [])], row?.vowels);
+    savePart(kind, slotsOf(kind));
     return;
   }
   const next = { ...parts.value };
@@ -940,21 +918,6 @@ function setPartMode(kind: PartKind, mode: "auto" | "manual" | "none") {
   else next[kind] = "none";
   parts.value = next;
   scheduleSave(false);
-}
-function setClosed(kind: PartKind, closed: string) {
-  const row = partRows.value.find((item) => item.kind === kind);
-  setPart(kind, closed, [...(row?.steps ?? [])], row?.vowels);
-}
-function setSteps(kind: PartKind, steps: string[]) {
-  const row = partRows.value.find((item) => item.kind === kind);
-  setPart(kind, row?.closed ?? "", steps, row?.vowels);
-}
-function setVowel(vowel: Vowel, path: string | null) {
-  const row = partRows.value.find((item) => item.kind === "mouth");
-  const nextVowels: Partial<Record<Vowel, string>> = { ...(row?.vowels ?? {}) };
-  if (path) nextVowels[vowel] = path;
-  else delete nextVowels[vowel];
-  setPart("mouth", row?.closed ?? "", [...(row?.steps ?? [])], nextVowels);
 }
 
 // ---- 口の試し動かし ----
@@ -1005,7 +968,12 @@ function applyViewPreset(preset: "full" | "upper" | "face") {
 function fittedStageSize(): { width: number; height: number } | undefined {
   const rect = stageEl.value?.getBoundingClientRect();
   const doc = puppet.value?.document;
-  if (rect == undefined || doc == undefined || rect.width <= 0 || rect.height <= 0)
+  if (
+    rect == undefined ||
+    doc == undefined ||
+    rect.width <= 0 ||
+    rect.height <= 0
+  )
     return undefined;
   const aspect = doc.width / Math.max(doc.height, 1);
   const width = Math.min(rect.width, rect.height * aspect);
@@ -1294,16 +1262,6 @@ async function removePsd() {
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-.vowel-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-  gap: 8px;
-}
-.vowel-option {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
 }
 .note {
   font-size: 0.85rem;
