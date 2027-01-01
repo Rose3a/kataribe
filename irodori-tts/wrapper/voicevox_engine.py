@@ -1261,9 +1261,11 @@ class Handler(BaseHTTPRequestHandler):
         if retry_after is not None:
             self.send_header("Retry-After", str(retry_after))
         origin = self.headers.get("Origin")
+        # Origin の無い要求（<img>）への返事にも付ける。付けないと、ブラウザがそのキャッシュを
+        # Origin 付きの要求（立ち絵の canvas）に使い回し、CORS で読めなくなる。
+        self.send_header("Vary", "Origin")
         if origin in ALLOWED_ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
-            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Irodori-Session")
         self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
         self.send_header("Content-Type", content_type)
@@ -1384,7 +1386,8 @@ class Handler(BaseHTTPRequestHandler):
         if digest is None:
             digest = hashlib.sha256(value.encode("ascii")).hexdigest()
         host = self.headers.get("Host", "127.0.0.1")
-        return f"http://{host}/irodori/resource/{digest}"
+        # v=2: Vary の無い返事を 1 年間覚えているブラウザに、取り直させる
+        return f"http://{host}/irodori/resource/{digest}?v=2"
 
     def _resource_value(self, digest: str) -> str | None:
         """Find a cached catalog resource by its content digest."""

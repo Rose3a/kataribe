@@ -108,6 +108,9 @@ export function guessIconFrame(puppet: TachiePuppet): IconFrame {
     unionRects(
       paths.map((path) => {
         const layer = findLayer(document.layers, path);
+        // 画像の組から作った立ち絵の「通常の目」などは、左上にある 1×1 の空の絵。位置の手がかりにしない
+        if (layer?.image != undefined && layer.image.width <= 1)
+          return undefined;
         return layer && boundsOf(layer);
       }),
     );

@@ -72,6 +72,8 @@ class SpeakerCatalogTests(unittest.TestCase):
                 self.assertEqual(response.read(), image_bytes)
                 self.assertEqual(response.headers["Content-Type"], "image/png")
                 self.assertIn("immutable", response.headers["Cache-Control"])
+                # <img> の返事を、canvas 用の Origin 付きの要求に使い回させない
+                self.assertEqual(response.headers["Vary"], "Origin")
 
             origin = "http://127.0.0.1:5173"
             session_request = Request(

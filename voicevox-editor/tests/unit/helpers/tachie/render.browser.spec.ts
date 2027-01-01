@@ -4,6 +4,7 @@ import { initialChecked } from "@/domain/tachie/tree";
 import {
   clampView,
   guessFaceView,
+  guessIconFrame,
   guessUpperBodyView,
   isDefaultView,
 } from "@/helpers/tachie/icon";
@@ -262,6 +263,20 @@ describe("画像の組", () => {
     puppet.draw(context, { type: "open", stage: 0 }, 0);
     expectPixel(canvas, 17, 27, [200, 150, 100, 255]);
     expectPixel(canvas, 12, 11, [0, 0, 200, 255]);
+  });
+
+  it("アイコンの枠は顔に合わせ、左上の空のレイヤーに引っぱられない", async () => {
+    const body: [Rect, string] = [at(5, 5, 30, 30), "rgb(200,150,100)"];
+    const eye: [Rect, string] = [at(22, 10, 4, 2), "rgb(0,0,200)"];
+    const mouth: [Rect, string] = [at(22, 14, 4, 2), "rgb(200,0,0)"];
+    const set = await loadImageSet({
+      portrait: await picture([body, eye]),
+      mouthOpen: await picture([body, eye, mouth]),
+      blink: await picture([body]),
+    });
+    const puppet = new TachiePuppet(set, initialChecked(set.tree));
+    const frame = guessIconFrame(puppet);
+    expect(Math.abs(frame.x + frame.size / 2 - 24)).toBeLessThan(2);
   });
 
   it("口も目も無い 1 枚絵は、動かさずに出す", async () => {

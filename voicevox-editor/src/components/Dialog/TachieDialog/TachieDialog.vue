@@ -444,6 +444,9 @@
                     <div class="note">
                       枠を動かして、アイコンにする所を選びます。
                     </div>
+                    <div class="view-slider-label">
+                      <span>枠の大きさ</span>
+                    </div>
                     <QSlider
                       v-if="iconFrame"
                       :modelValue="iconFrame.size"

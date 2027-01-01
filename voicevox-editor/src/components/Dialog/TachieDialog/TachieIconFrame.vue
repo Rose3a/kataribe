@@ -33,7 +33,9 @@ const grabbed = ref<{ x: number; y: number }>();
 
 const shade = computed(() => {
   const { x, y, size } = frame.value;
-  return `M0 0H${props.width}V${props.height}H0Z M${x} ${y}h${size}v${size}h${-size}Z`;
+  // 絵の左右・上下の余白まで暗くする（絵の範囲だけだと、縦長の絵で帯のように見える）
+  const far = 10 * Math.max(props.width, props.height);
+  return `M${-far} ${-far}H${far}V${far}H${-far}Z M${x} ${y}h${size}v${size}h${-size}Z`;
 });
 
 function toPicture(event: PointerEvent): DOMPoint | undefined {
