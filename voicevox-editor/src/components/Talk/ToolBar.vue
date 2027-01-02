@@ -27,6 +27,7 @@ import { getToolbarButtonName } from "@/store/utility";
 import { useHotkeyManager } from "@/plugins/hotkeyPlugin";
 import { handlePossiblyNotMorphableError } from "@/store/audioGenerate";
 import { describeEngineError } from "@/helpers/irodoriError";
+import { commitLineTextDrafts } from "@/helpers/lineTextDraft";
 
 type ButtonContent = {
   text: string;
@@ -115,6 +116,7 @@ const showContinuousFailures = async (
 };
 const playContinuously = async () => {
   try {
+    await commitLineTextDrafts();
     const failures = await store.actions.PLAY_CONTINUOUSLY_AUDIO();
     if (failures.length > 0) await showContinuousFailures(failures);
   } catch (e) {

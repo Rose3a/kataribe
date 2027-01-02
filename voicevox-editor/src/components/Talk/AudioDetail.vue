@@ -95,6 +95,7 @@ import { useShiftKey, useAltKey } from "@/composables/useModifierKey";
 import { useHotkeyManager } from "@/plugins/hotkeyPlugin";
 import { handlePossiblyNotMorphableError } from "@/store/audioGenerate";
 import { describeEngineError } from "@/helpers/irodoriError";
+import { commitLineTextDrafts } from "@/helpers/lineTextDraft";
 
 const props = defineProps<{
   activeAudioKey: AudioKey;
@@ -247,10 +248,10 @@ watch(accentPhrases, async () => {
 
 // audio play
 const play = async () => {
+  const audioKey = props.activeAudioKey;
   try {
-    await store.actions.PLAY_AUDIO({
-      audioKey: props.activeAudioKey,
-    });
+    await commitLineTextDrafts();
+    await store.actions.PLAY_AUDIO({ audioKey });
   } catch (e) {
     const msg = handlePossiblyNotMorphableError(e);
     void store.actions.SHOW_ALERT_DIALOG({

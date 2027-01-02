@@ -77,6 +77,7 @@
     <div
       class="audio-cell-body"
       :data-tutorial-target="isActiveAudioCell ? 'audio-cell-input' : undefined"
+      @input="onNativeInput"
     >
       <!--
         input.valueをスクリプトから変更した場合は@changeが発火しないため、
@@ -276,6 +277,7 @@ import {
 import ContextMenu from "@/components/Menu/ContextMenu/Container.vue";
 import { useStore } from "@/store";
 import type { AudioKey, Voice } from "@/type/preload";
+import { clearLineTextDraft, setLineTextDraft } from "@/helpers/lineTextDraft";
 import { SelectionHelperForQInput } from "@/helpers/SelectionHelperForQInput";
 import { isOnCommandOrCtrlKeyDown } from "@/store/utility";
 import {
@@ -618,7 +620,23 @@ const setAudioTextBuffer = (text: string | number | null) => {
   if (typeof text !== "string") throw new Error("typeof text !== 'string'");
   audioTextBuffer.value = text;
   isChangeFlag.value = true;
+  shareTextDraft(text);
 };
+
+// 打っている文字を、確定する前から右の欄の再生ボタンなどに知らせる
+const shareTextDraft = (text: string) => {
+  setLineTextDraft(props.audioKey, {
+    text,
+    commit: () => pushAudioTextIfNeeded(),
+  });
+};
+// QInputは日本語の変換中は update:modelValue を出さないので、変換中の文字はここで拾う
+const onNativeInput = (event: Event) => {
+  if (event.target instanceof HTMLTextAreaElement) {
+    shareTextDraft(event.target.value);
+  }
+};
+onBeforeUnmount(() => clearLineTextDraft(props.audioKey));
 
 watch(
   // `audioItem` becomes undefined just before the component is unmounted.
@@ -642,15 +660,25 @@ const audioDuration = computed(() => {
   return calculateAudioLength(audioItem.value.query);
 });
 
+// 確定の途中にもう一度呼ばれたら、先の確定が終わるまで待つ（欄を離れた直後の再生など）
+let committing: Promise<void> = Promise.resolve();
 const pushAudioTextIfNeeded = async (event?: KeyboardEvent) => {
   if (event && event.isComposing) return;
   if (!willRemove.value && isChangeFlag.value && !willFocusOrBlur.value) {
     isChangeFlag.value = false;
-    await store.actions.COMMAND_CHANGE_AUDIO_TEXT({
-      audioKey: props.audioKey,
-      text: audioTextBuffer.value,
-    });
+    const text = audioTextBuffer.value;
+    const commit = committing.then(() =>
+      store.actions.COMMAND_CHANGE_AUDIO_TEXT({
+        audioKey: props.audioKey,
+        text,
+      }),
+    );
+    // 一度失敗しても、次の確定は止めない
+    committing = commit.catch(() => undefined);
+    await commit;
   }
+  await committing;
+  if (!isChangeFlag.value) clearLineTextDraft(props.audioKey);
 };
 
 // バグ修正用

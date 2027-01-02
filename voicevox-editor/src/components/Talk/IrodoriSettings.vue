@@ -848,6 +848,7 @@ import {
   irodoriRequest,
 } from "@/helpers/irodoriEngine";
 import { describeEngineError } from "@/helpers/irodoriError";
+import { commitLineTextDrafts, lineTextDraft } from "@/helpers/lineTextDraft";
 import {
   clearAudioCache,
   handlePossiblyNotMorphableError,
@@ -1347,7 +1348,8 @@ function migrateLegacyCaption(target: "style" | "voice") {
     },
   });
 }
-function prependBracketTag(tag: string, kind: V5BracketTagKind) {
+async function prependBracketTag(tag: string, kind: V5BracketTagKind) {
+  await commitLineTextDrafts();
   const item = audioItem.value;
   if (!item || locked.value) return;
   const current = item.text;
@@ -1361,7 +1363,8 @@ function prependBracketTag(tag: string, kind: V5BracketTagKind) {
     text: next,
   });
 }
-function wrapLineWithScopedTag(open: string, close: string) {
+async function wrapLineWithScopedTag(open: string, close: string) {
+  await commitLineTextDrafts();
   const item = audioItem.value;
   if (!item || locked.value) return;
   const current = item.text;
@@ -1655,9 +1658,11 @@ watch(
   },
   { deep: true },
 );
-const canPlayActiveLine = computed(
-  () => (audioItem.value?.text.trim().length ?? 0) > 0,
-);
+// 打っている途中（まだ確定していない文字）でも押せるようにする
+const canPlayActiveLine = computed(() => {
+  const text = lineTextDraft(props.activeAudioKey) ?? audioItem.value?.text;
+  return (text ?? "").trim().length > 0;
+});
 async function playActiveLine() {
   if (linePlaying.value || locked.value) return;
   if (!canPlayActiveLine.value) {
@@ -1667,6 +1672,8 @@ async function playActiveLine() {
   linePlaying.value = true;
   lineFailure.value = undefined;
   try {
+    await commitLineTextDrafts();
+    if (store.state.audioItems[audioKey]?.text.trim() === "") return;
     await store.actions.PLAY_AUDIO({ audioKey });
   } catch (cause) {
     const message =
