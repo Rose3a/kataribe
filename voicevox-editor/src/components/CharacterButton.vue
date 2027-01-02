@@ -36,6 +36,7 @@
       <QSpinner color="primary" size="1.6rem" :thickness="7" />
     </div>
     <QMenu
+      ref="menuRef"
       class="character-menu character-picker-menu"
       style="width: min(90vw, 27rem); min-width: min(90vw, 20rem)"
       transitionShow="none"
@@ -237,7 +238,7 @@
                         "
                         role="button"
                         @click="
-                          $emit('update:selectedVoice', {
+                          selectVoice({
                             engineId: style.engineId,
                             speakerId: characterInfo.metas.speakerUuid,
                             styleId: style.styleId,
@@ -290,7 +291,7 @@
 </template>
 
 <script setup lang="ts">
-import { debounce, QBtn } from "quasar";
+import { debounce, QBtn, QMenu } from "quasar";
 import { computed, type Ref, ref } from "vue";
 import { useStore } from "@/store";
 import { irodoriV5 } from "@/domain/irodori";
@@ -518,9 +519,17 @@ const getDefaultStyleWrapper = (speakerUuid: SpeakerId) => {
   return style;
 };
 
+// 「話者を追加」では、選んだ話者がすぐ一覧から消える。押した要素が無くなると
+// v-close-popup は一覧を見つけられず閉じないので、ここで閉じる。
+const menuRef = ref<InstanceType<typeof QMenu>>();
+const selectVoice = (voice: Voice) => {
+  emit("update:selectedVoice", voice);
+  menuRef.value?.hide();
+};
+
 const onSelectSpeaker = (speakerUuid: SpeakerId) => {
   const style = getDefaultStyleWrapper(speakerUuid);
-  emit("update:selectedVoice", {
+  selectVoice({
     engineId: style.engineId,
     speakerId: speakerUuid,
     styleId: style.styleId,
