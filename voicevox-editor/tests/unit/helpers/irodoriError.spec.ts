@@ -36,3 +36,22 @@ test("つながらなかったときは再起動を案内する", () => {
     "エンジンとつながりませんでした",
   );
 });
+
+test("読めない参照音声は、選び直しを案内し、内部の場所を出さない", async () => {
+  const message = await describeEngineError(
+    failure(
+      "Error opening 'C:\\\\Users\\\\someone\\\\wrapper\\\\irodori-vv-1\\\\reference-audio.wav': Format not recognised.",
+    ),
+  );
+  expect(message).toContain("参照音声を読み込めませんでした");
+  expect(message).not.toContain("someone");
+});
+
+test("知らない失敗でも、フォルダの場所は出さずファイル名だけ残す", () => {
+  expect(
+    summarizeEngineError(
+      undefined,
+      "cannot read C:\\Users\\someone\\box\\a.bin and /home/someone/box/b.bin (1/2)",
+    ),
+  ).toBe("cannot read a.bin and b.bin (1/2)");
+});

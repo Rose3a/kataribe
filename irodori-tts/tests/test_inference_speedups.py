@@ -183,6 +183,19 @@ class VoicevoxTempFolderTests(unittest.TestCase):
         self.assertTrue(calls[0]["ref_wav"].endswith(".wav"))
         self.assertFalse(Path(calls[0]["ref_wav"]).exists())  # cleaned up
 
+    def test_unreadable_reference_audio_is_reported_without_the_temporary_path(self):
+        import soundfile as sf
+        adapter, _ = self.adapter()
+        adapter.tts.synthesize = lambda **kwargs: sf.read(kwargs["ref_wav"])
+        query = {"irodori_text": "こんにちは", "irodori_reference_audio": {
+            "dataUrl": "data:audio/wav;base64,bm90IGF1ZGlv", "name": "ref.wav"}}
+        with patch.object(voicevox_engine, "READING_DICTIONARY") as dictionary:
+            dictionary.convert.side_effect = lambda text, **_: text
+            with self.assertRaises(ValueError) as caught:
+                adapter.synthesize(query, 1)
+        self.assertIn("参照音声を読み込めませんでした", str(caught.exception))
+        self.assertNotIn("reference-audio", str(caught.exception))
+
 
 @unittest.skipUnless(CUDA, "CUDA is not available")
 class CudaGraphTests(unittest.TestCase):

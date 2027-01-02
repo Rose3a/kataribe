@@ -5,6 +5,10 @@
 
 const KNOWN_ERRORS: [RegExp, string][] = [
   [
+    /Format not recognised|Error opening .*(audio|\.(wav|mp3|flac|ogg|m4a|aac|opus))/i,
+    "参照音声を読み込めませんでした。壊れているか、対応していない形式です。WAV・MP3・FLAC などの別のファイルを選び直してください",
+  ],
+  [
     /out of memory|OutOfMemory|CUDA_ERROR_OUT_OF_MEMORY/i,
     "GPU のメモリが足りません。ゲームなどほかのアプリを閉じるか、「設定 → オプション」で「省VRAM」をオンにしてください",
   ],
@@ -22,6 +26,16 @@ const KNOWN_ERRORS: [RegExp, string][] = [
   ],
 ];
 
+/** パソコンの中の場所（ユーザー名を含む）は出さず、ファイル名だけ残す。 */
+function hideFolders(text: string): string {
+  return text
+    .replace(/\b[A-Za-z]:\\+(?:[^\\/'":*?<>|\n]+\\+)*/g, "")
+    .replace(
+      /(?:\b[A-Za-z]:|(?<![\w/]))\/(?:home|Users|tmp|var|root|mnt)\/(?:[^\\/'":*?<>|\s]+\/)*/g,
+      "",
+    );
+}
+
 /** エンジンが返した detail（なければ通信のエラー）を、画面に出す文にする。 */
 export function summarizeEngineError(cause: unknown, detail: string): string {
   const known = KNOWN_ERRORS.find(([pattern]) => pattern.test(detail));
@@ -31,7 +45,7 @@ export function summarizeEngineError(cause: unknown, detail: string): string {
       .split("\n")
       .map((line) => line.trim())
       .find((line) => line !== "" && !/^Traceback/.test(line)) ?? "";
-  if (head) return head;
+  if (head) return hideFolders(head);
   const message = cause instanceof Error ? cause.message : "";
   if (/failed to fetch|NetworkError|request failed/i.test(message)) {
     return "エンジンとつながりませんでした。エンジンを再起動してください";

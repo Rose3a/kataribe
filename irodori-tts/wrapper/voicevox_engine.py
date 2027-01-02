@@ -1355,35 +1355,42 @@ class VoicevoxAdapter:
                     ref_wav = str(Path(tmp) / f"reference-audio{_reference_audio_extension(reference)}")
                     Path(ref_wav).write_bytes(raw)
                 seed_value = query.get("irodori_seed", 4763674)
-                info = self.tts.synthesize(
-                    text=text,
-                    speaker=speaker_name,
-                    out_wav=wav,
-                    seed=(None if seed_value is None else int(seed_value)),
-                    num_steps=sampling["num_steps"],
-                    seconds=query.get("irodori_seconds"),
-                    caption=str(query.get("irodori_caption") or "").strip() or None,
-                    caption_strength=caption_strength,
-                    reference_strength=reference_strength,
-                    speaker_strength=speaker_strength,
-                    additional_speakers=additional_speakers,
-                    duration_scale=1.0 / max(0.1, float(query.get("speedScale", 1.0))),
-                    cfg_scale_text=sampling["cfg_scale_text"],
-                    cfg_scale_speaker=sampling["cfg_scale_speaker"],
-                    cfg_scale_caption=sampling["cfg_scale_caption"],
-                    cfg_min_t=sampling.get("cfg_min_t", 0.5),
-                    t_schedule_mode=sampling["t_schedule_mode"],
-                    sway_coeff=sampling["sway_coeff"],
-                    ref_wav=ref_wav,
-                    log_fn=self.progress_callback,
-                    prefix_latent=prefix_latent,
-                    prefix_tail_seconds=prefix_tail,
-                    prefix_prev_text=prev_text or None,
-                    lookahead_text=next_text,
-                    watermark=context_watermark,
-                    length_check=("off" if is_v5 else query.get("irodori_length_check", "on")),
-                    **v5_kwargs,
-                )
+                try:
+                    info = self.tts.synthesize(
+                        text=text,
+                        speaker=speaker_name,
+                        out_wav=wav,
+                        seed=(None if seed_value is None else int(seed_value)),
+                        num_steps=sampling["num_steps"],
+                        seconds=query.get("irodori_seconds"),
+                        caption=str(query.get("irodori_caption") or "").strip() or None,
+                        caption_strength=caption_strength,
+                        reference_strength=reference_strength,
+                        speaker_strength=speaker_strength,
+                        additional_speakers=additional_speakers,
+                        duration_scale=1.0 / max(0.1, float(query.get("speedScale", 1.0))),
+                        cfg_scale_text=sampling["cfg_scale_text"],
+                        cfg_scale_speaker=sampling["cfg_scale_speaker"],
+                        cfg_scale_caption=sampling["cfg_scale_caption"],
+                        cfg_min_t=sampling.get("cfg_min_t", 0.5),
+                        t_schedule_mode=sampling["t_schedule_mode"],
+                        sway_coeff=sampling["sway_coeff"],
+                        ref_wav=ref_wav,
+                        log_fn=self.progress_callback,
+                        prefix_latent=prefix_latent,
+                        prefix_tail_seconds=prefix_tail,
+                        prefix_prev_text=prev_text or None,
+                        lookahead_text=next_text,
+                        watermark=context_watermark,
+                        length_check=("off" if is_v5 else query.get("irodori_length_check", "on")),
+                        **v5_kwargs,
+                    )
+                except RuntimeError as exc:
+                    # 読めない音声は soundfile が「Error opening '<一時ファイルの場所>'」で断る。場所は見せない
+                    if ref_wav is None or type(exc).__module__ != "soundfile":
+                        raise
+                    raise ValueError("参照音声を読み込めませんでした。壊れているか、対応していない形式です。"
+                                     "WAV・MP3・FLAC などの別のファイルを選び直してください") from exc
                 data = wav.getvalue()
                 if self.supports_prefix:
                     # 次のセリフがこの音声の続きとして作れるよう、latent を覚えておく

@@ -1583,6 +1583,7 @@ async function handleReferenceFileChange(value: File | File[] | null) {
 }
 function clearReferenceAudio() {
   stopReferenceAudio();
+  error.value = "";
   referenceFile.value = null;
   void store.actions.COMMAND_SET_IRODORI_SETTINGS({
     audioKey: props.activeAudioKey,
@@ -1645,6 +1646,14 @@ const lineError = computed(() =>
   lineFailure.value?.audioKey === props.activeAudioKey
     ? lineFailure.value.message
     : "",
+);
+// 原因になった文字や参照音声などを直したら、前の失敗は消す
+watch(
+  () => lineFailure.value && store.state.audioItems[lineFailure.value.audioKey],
+  (item, before) => {
+    if (before != undefined && item != undefined) lineFailure.value = undefined;
+  },
+  { deep: true },
 );
 const canPlayActiveLine = computed(
   () => (audioItem.value?.text.trim().length ?? 0) > 0,
@@ -1942,6 +1951,11 @@ const speedTargetCount = computed(() => selectedAudioKeys.value.length);
   color: var(--q-negative, #c10015);
   font-size: 0.8rem;
   line-height: 1.5;
+}
+/* 空白の無い長い文でも、右端で切れずに折り返す */
+.line-error span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .settings-action :deep(.q-btn) {
   min-height: 44px;
