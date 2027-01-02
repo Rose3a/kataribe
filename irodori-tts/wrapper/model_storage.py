@@ -145,6 +145,7 @@ class ModelStorage:
         self.codec_dir = BOX / ".cache" / "trt-codec"
         self.legacy_plan = BOX / "irodori-tts" / "bf16-fallback" / "fallback_bf16.plan"
         self._identify_lock = threading.Lock()
+        self._last_lock = threading.Lock()
         self._identifying = False
         self._last: dict[str, dict] = {}
 
@@ -159,7 +160,8 @@ class ModelStorage:
         entries += self._plan_entries(active_plan, busy)
         entries += self._codec_entries(active_codec_plan, busy)
         entries += self._legacy_entries()
-        self._last = {entry["id"]: entry for entry in entries}
+        with self._last_lock:
+            self._last = {entry["id"]: entry for entry in entries}
         return dict(entries=entries, totalBytes=sum(e["bytes"] for e in entries),
                     identifying=self._identifying, scannedAt=time.time())
 
@@ -240,21 +242,24 @@ class ModelStorage:
         active_dir = active_plan.resolve().parent if active_plan else None
         result, unknown = [], False
         folders = [folder for folder in sorted(self.trt_dir.iterdir()) if folder.is_dir()]
+        identities: dict[Path, dict | None] = {}
         v5_ready = []
         for folder in folders:
+            if folder.name.startswith("build-"):
+                continue
             try:
                 identity = json.loads((folder / "ready.json").read_text(encoding="utf-8"))["identity"]
-                if identity.get("generation") == "v5":
+                identities[folder] = identity
+                if isinstance(identity, dict) and identity.get("generation") == "v5":
                     v5_ready.append(identity)
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                pass
+                identities[folder] = None
         for folder in folders:
             if folder.name.startswith("build-"):
                 result.append(self._build_entry("trt-build", folder, busy))
                 continue
-            try:
-                identity = json.loads((folder / "ready.json").read_text(encoding="utf-8"))["identity"]
-            except (OSError, ValueError, KeyError, TypeError):
+            identity = identities.get(folder)
+            if not isinstance(identity, dict):
                 result.append(self._entry("trt", folder, "TensorRT plan（壊れている / 未完成）",
                                           _rel(folder), "stale", not busy,
                                           "使われません"))
@@ -427,9 +432,6 @@ class ModelStorage:
                 for path in candidates:
                     if path.name.endswith(".speaker.safetensors") or str(path.resolve()) in seen:
                         continue
-                    # Quantized checkpoints cannot be converted to TensorRT.
-                    if _safetensors_config(path).get("_quantization"):
-                        continue
                     try:
                         model_digest(path)
                     except OSError:
@@ -446,7 +448,8 @@ class ModelStorage:
         freed = 0
         errors = []
         for entry_id in ids:
-            entry = self._last.get(entry_id)
+            with self._last_lock:
+                entry = self._last.get(entry_id)
             if entry is None:
                 errors.append(f"{entry_id}: 一覧を更新してから削除してください")
                 continue
@@ -464,7 +467,8 @@ class ModelStorage:
                     path.unlink()
                     self._remove_empty_model_folder(path.parent)
                 freed += entry["bytes"]
-                self._last.pop(entry_id, None)
+                with self._last_lock:
+                    self._last.pop(entry_id, None)
             except OSError as exc:
                 errors.append(f"{entry['label']}: {exc}")
         if errors:

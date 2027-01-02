@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 
 def compose_speaker_mix(tokens: list, cassette) -> torch.Tensor:
@@ -13,6 +15,7 @@ def compose_speaker_mix(tokens: list, cassette) -> torch.Tensor:
     controls the token's overall gain, so adding another speaker never doubles
     the embedding magnitude by accident.
     """
+    import torch
     if not isinstance(tokens, list) or len(tokens) != 16:
         raise ValueError("配合は16列で指定してください")
     output = torch.zeros((16, 768), dtype=torch.float32)

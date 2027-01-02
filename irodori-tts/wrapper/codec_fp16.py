@@ -25,15 +25,17 @@ from torch import nn
 import gpu_kernels
 
 _KERNELS = r"""
-// x に bias を足し、skip があればそれも足す。なければ Snake（x + sin(a x)^2 / a）
-extern "C" __global__ void snake(const half_t* x,const half_t* alpha,const half_t* bias,const half_t* skip,half_t* out,
+// x に bias を足し、skip があればそれも足す。なければ Snake（x + sin(a x)^2 / (a + 1e-9)）
+extern "C" __global__ void snake(const half_t* x,const float* alpha,const half_t* bias,const half_t* skip,half_t* out,
                                  int C,int has_bias,int has_skip,int blocks,int tail){
-  long long n=(long long)(blocks-1)*1024+tail, i=(long long)blockIdx.x*1024+threadIdx.x;
-  for(int k=0;k<4;k++,i+=256) if(i<n){
-    int c=i%C; float v=h2f(x[i]);
+  unsigned int n=(unsigned int)(blocks-1)*1024u+(unsigned int)tail;
+  unsigned int i=(unsigned int)blockIdx.x*1024u+threadIdx.x;
+  unsigned int uC=(unsigned int)C;
+  for(int k=0;k<4;k++,i+=256u) if(i<n){
+    unsigned int c=i%uC; float v=h2f(x[i]);
     if(has_bias) v+=h2f(bias[c]);
     if(has_skip) v+=h2f(skip[i]);
-    else{ float a=h2f(alpha[c]), s=sinf(a*v); v+=s*s/(a+1e-9f); }
+    else{ float a=alpha[c], s=__sinf(a*v); v+=s*s/(a+1e-9f); }
     out[i]=f2h(v);
   }
 }
@@ -94,14 +96,16 @@ class Decoder:
 
     @staticmethod
     def _alpha(snake) -> torch.Tensor:
-        return snake.alpha.detach().half().flatten().contiguous()
+        # Keep alpha in FP32 to avoid FP16 subnormal precision loss on w384-48k (<20 KB total).
+        return snake.alpha.detach().float().flatten().contiguous()
 
     def _mix(self, x, alpha=None, bias=None, skip=None, keep=False):
         """x・skip は channels-last の (B, C, 1, T)。x をあとで使わないなら、x に上書きする（作業領域が約 3/4 になる）。"""
         out = torch.empty_like(x, memory_format=torch.channels_last) if keep else x
         blocks = (x.numel() + 1023) // 1024
-        self.snake(blocks, 256, x, x if alpha is None else alpha, x if bias is None else bias, x if skip is None else skip,
-                   out, x.shape[1], int(bias is not None), int(skip is not None), blocks, x.numel() - (blocks - 1) * 1024)
+        self.snake(blocks, 256, x, x if alpha is None else alpha, x if bias is None else bias,
+                   x if skip is None else skip, out, x.shape[1], int(bias is not None), int(skip is not None),
+                   blocks, x.numel() - (blocks - 1) * 1024)
         return out
 
     @torch.inference_mode()
@@ -142,13 +146,15 @@ class DistilledDecoderFp16:
 
     @staticmethod
     def _alpha(snake) -> torch.Tensor:
-        return snake.alpha.detach().half().flatten().contiguous()
+        # Keep alpha in FP32 to avoid FP16 subnormal precision loss on w384-48k (<20 KB total).
+        return snake.alpha.detach().float().flatten().contiguous()
 
     def _mix(self, x, alpha=None, bias=None, skip=None, keep=False):
         out = torch.empty_like(x, memory_format=torch.channels_last) if keep else x
         blocks = (x.numel() + 1023) // 1024
-        self.snake(blocks, 256, x, x if alpha is None else alpha, x if bias is None else bias, x if skip is None else skip,
-                   out, x.shape[1], int(bias is not None), int(skip is not None), blocks, x.numel() - (blocks - 1) * 1024)
+        self.snake(blocks, 256, x, x if alpha is None else alpha, x if bias is None else bias,
+                   x if skip is None else skip, out, x.shape[1], int(bias is not None), int(skip is not None),
+                   blocks, x.numel() - (blocks - 1) * 1024)
         return out
 
     @torch.inference_mode()

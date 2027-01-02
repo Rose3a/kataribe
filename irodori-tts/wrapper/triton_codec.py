@@ -25,7 +25,7 @@ import triton_v5
 
 triton, tl = triton_v5._import_triton()
 
-WIDE = (96,)  # FP32 で足し込むチャンネル数
+WIDE = (96, 48)  # FP32 で足し込むチャンネル数
 FRONT, BACK = 32, 128  # バッファの前後に付ける 0 の行。カーネルは前 27 行・後ろ M + 27 行まで、端を気にせず読む
 # (M, N, K, warps, stages)。1 プログラムで M 時刻 × 3N チャンネル、内積は K ずつ。RTX 3060 で測って決めた
 TILES = {
@@ -33,6 +33,7 @@ TILES = {
     ("up", 384): (64, 32, 64, 4, 1), ("conv7", 384): (64, 64, 64, 4, 2), ("conv1", 384): (64, 32, 64, 4, 2),
     ("up", 192): (64, 32, 64, 4, 1), ("res", 192): (64, 64, 64, 4, 2),
     ("up", 96): (64, 32, 64, 4, 2), ("res", 96): (64, 32, 32, 4, 2),
+    ("up", 48): (64, 16, 32, 4, 2), ("res", 48): (64, 16, 32, 4, 2),
 }
 # 長さや間隔の値（1 か、16 の倍数か）で別のカーネルを作らせない。作ると、合成の途中でコンパイルが始まる
 _PLAIN = ["T", "D", "KEEP"]
@@ -194,8 +195,16 @@ def _plain_conv(conv, channels: int, taps: int, dilation: int) -> bool:
 class Decoder(codec_fp16.Decoder):
     """latent (B, T, 32) → 音 (B, 1, samples)。値が FP16 に収まらなかったときは、cuDNN の方で作り直す。"""
 
-    def __init__(self, model):
-        super().__init__(model)
+    def __init__(self, model, *, _base=None):
+        if _base is None:
+            super().__init__(model)
+        else:
+            self.snake = _base.snake
+            self.latent = _base.latent
+            self.first = _base.first
+            self.blocks = _base.blocks
+            self.last = _base.last
+            self._fallback_dec = _base
         self.fallbacks = 0
         for _, up, units in self.blocks:
             c, stride = up.weight.shape[1], up.options["stride"][1]
@@ -247,7 +256,9 @@ class Decoder(codec_fp16.Decoder):
         for (_, up, units), after in zip(self.blocks, following):
             c = up.weight.shape[1]
             shape = s.shape[0] * up.options["stride"][1], c
-            raw, out = _buffer(*shape), _buffer(*shape)  # raw は残差に足す、Snake をかける前の値
+            # raw is only indexed in-bounds by _emit (never by 7-tap convs), so skip zero halos.
+            raw = torch.empty(shape, device="cuda", dtype=torch.float16)
+            out = _buffer(*shape)
             self._up(s, up, units[0][0], raw, out)
             s = out  # 前の段はここで手放す（次の確保より先に）
             y = _buffer(*shape)
@@ -277,7 +288,8 @@ class Decoder(codec_fp16.Decoder):
         if not bool(torch.isfinite(audio).all()):
             self.fallbacks += 1
             print("[triton] non-finite FP16 output; decoding this line with cuDNN", file=sys.stderr, flush=True)
-            return super().__call__(latent)
+            fallback = getattr(self, "_fallback_dec", None)
+            return fallback(latent) if fallback is not None else super().__call__(latent)
         return audio
 
 
@@ -295,3 +307,31 @@ def build(model, latent_dim: int, hop: int) -> Decoder:
         raise ValueError(f"unexpected output {shape}")
     print(f"[torch] codec decoder (Triton): full, ready in {time.perf_counter() - started:.1f} s", file=sys.stderr, flush=True)
     return decoder
+
+
+def install_distilled(runtime, variant: str) -> bool:
+    """Install distilled 48kHz decoder (e.g. w768-48k) using Triton kernels when supported."""
+    if not wanted():
+        return False
+    import codec_decoder
+    try:
+        started = time.perf_counter()
+        dec, cfg = codec_decoder.load_distilled_decoder(variant)
+        if int(cfg.get("sample_rate", 0)) != 48000:
+            return False
+        base = codec_fp16.DistilledDecoderFp16(dec.cuda())
+        fast = Decoder(None, _base=base)
+        hop = int(runtime.codec.model.hop_length)
+        shape = tuple(fast(torch.zeros(1, 2, runtime.codec.latent_dim)).shape)
+        if shape != (1, 1, 2 * hop):
+            raise ValueError(f"unexpected distilled output {shape}")
+        runtime.codec.model.quantizer.out_proj = torch.nn.Identity()
+        runtime.codec.model.decoder = torch.nn.Identity()
+        runtime.codec.decode_latent = fast
+        runtime.codec.decoder_variant = variant
+        print(f"[torch] codec decoder (Triton): {variant}, ready in {time.perf_counter() - started:.1f} s",
+              file=sys.stderr, flush=True)
+        return True
+    except Exception as exc:  # noqa: BLE001 - fall back to codec_fp16
+        print(f"[torch] Triton distilled decoder ({variant}) unavailable: {exc}", file=sys.stderr, flush=True)
+        return False

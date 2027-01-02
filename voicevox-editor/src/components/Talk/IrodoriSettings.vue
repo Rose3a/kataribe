@@ -274,7 +274,8 @@
               :maxlength="2000"
               counter
               :disable="locked"
-              @update:model-value="saveStyleCaption"
+              @blur="saveStyleCaption"
+              @change="saveStyleCaption"
             />
             <QInput
               v-model="voiceCaptionText"
@@ -289,7 +290,8 @@
               :disable="
                 locked || !voiceCaptionSupported || hasActiveSpeakerSource
               "
-              @update:model-value="saveVoiceCaption"
+              @blur="saveVoiceCaption"
+              @change="saveVoiceCaption"
             />
             <p
               v-if="hasActiveSpeakerSource && voiceCaptionText.trim()"
@@ -417,7 +419,8 @@
               :maxlength="2000"
               counter
               :disable="locked"
-              @update:model-value="saveCaption"
+              @blur="saveCaption"
+              @change="saveCaption"
             />
             <div v-if="captionText.trim()" class="strength-row">
               <label>キャプションの強度</label>

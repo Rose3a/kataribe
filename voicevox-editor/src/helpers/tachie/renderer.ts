@@ -21,6 +21,8 @@ export type RenderLayer = {
   node: TachieNode;
   /** 画面に出す大きさに縮めた絵。フォルダには無い。 */
   image?: OffscreenCanvas;
+  /** 読み込み時に計算した不透明画素の面積。 */
+  area?: number;
   left: number;
   top: number;
   opacity: number;
@@ -85,6 +87,23 @@ function put(
   target.globalAlpha = 1;
 }
 
+function releaseCanvas(canvas: OffscreenCanvas | undefined): void {
+  if (canvas != undefined) {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+function intersectRect(a: Rect, b: Rect): Rect | undefined {
+  const x = Math.max(a.x, b.x);
+  const y = Math.max(a.y, b.y);
+  const right = Math.min(a.x + a.width, b.x + b.width);
+  const bottom = Math.min(a.y + a.height, b.y + b.height);
+  return right > x && bottom > y
+    ? { x, y, width: right - x, height: bottom - y }
+    : undefined;
+}
+
 function applyMask(
   context: OffscreenCanvasRenderingContext2D,
   mask: LayerMask,
@@ -104,6 +123,7 @@ function applyMask(
   context.globalCompositeOperation = "destination-in";
   context.drawImage(shape.canvas, 0, 0);
   context.globalCompositeOperation = "source-over";
+  releaseCanvas(shape.canvas);
 }
 
 /** 1 枚（かフォルダ）の中身だけを、範囲の大きさの絵にする。描画モードと不透明度はまだ掛けない。 */
@@ -164,23 +184,52 @@ function drawLayers(
       drawLayers(target, layer.children, rect, visible);
       continue;
     }
-    const base = content(layer, rect, visible);
+    const subRect =
+      layer.image != undefined && !isPixelBlend(layer.blend)
+        ? intersectRect(rect, {
+            x: layer.left,
+            y: layer.top,
+            width: layer.image.width,
+            height: layer.image.height,
+          })
+        : rect;
+    if (subRect == undefined) continue;
+    const base = content(layer, subRect, visible);
     if (over.length > 0) {
-      const shape = new OffscreenCanvas(rect.width, rect.height);
+      const shape = new OffscreenCanvas(subRect.width, subRect.height);
       shape.getContext("2d")?.drawImage(base, 0, 0);
       const baseContext = base.getContext("2d");
-      if (baseContext == undefined) continue;
+      if (baseContext == undefined) {
+        releaseCanvas(shape);
+        releaseCanvas(base);
+        continue;
+      }
       for (const item of over) {
-        const image = content(item, rect, visible);
+        const image = content(item, subRect, visible);
         const imageContext = image.getContext("2d");
-        if (imageContext == undefined) continue;
+        if (imageContext == undefined) {
+          releaseCanvas(image);
+          continue;
+        }
         imageContext.globalCompositeOperation = "destination-in";
         imageContext.drawImage(shape, 0, 0);
         imageContext.globalCompositeOperation = "source-over";
         put(baseContext, image, item.blend, item.opacity);
+        releaseCanvas(image);
       }
+      releaseCanvas(shape);
     }
-    put(target, base, layer.blend, layer.opacity);
+    if (subRect === rect) {
+      put(target, base, layer.blend, layer.opacity);
+    } else {
+      target.globalCompositeOperation =
+        CANVAS_BLEND[layer.blend] ?? "source-over";
+      target.globalAlpha = layer.opacity;
+      target.drawImage(base, subRect.x - rect.x, subRect.y - rect.y);
+      target.globalCompositeOperation = "source-over";
+      target.globalAlpha = 1;
+    }
+    releaseCanvas(base);
   }
 }
 
@@ -225,12 +274,16 @@ export function areaOf(layer: RenderLayer): number {
   const known = areas.get(layer);
   if (known != undefined) return known;
   let area = 0;
-  const { image } = layer;
-  const context = image?.getContext("2d");
-  if (image != undefined && context != undefined) {
-    const { data } = context.getImageData(0, 0, image.width, image.height);
-    for (let i = 3; i < data.length; i += 4) area += data[i];
-    area /= 255;
+  if (layer.area != undefined) {
+    area = layer.area;
+  } else {
+    const { image } = layer;
+    const context = image?.getContext("2d");
+    if (image != undefined && context != undefined) {
+      const { data } = context.getImageData(0, 0, image.width, image.height);
+      for (let i = 3; i < data.length; i += 4) area += data[i];
+      area /= 255;
+    }
   }
   for (const child of layer.children) area += areaOf(child);
   areas.set(layer, area);

@@ -67,7 +67,8 @@ LOANWORDS = {
 
 # 大文字だけの2文字語でも、略語ではなく単語として読むもの。
 CAPITAL_WORDS = {"NO", "GO", "OH", "SO", "MY", "HI", "BY", "UP", "ON", "IN", "TO", "DO",
-                 "ME", "WE", "HE", "BE", "OF", "OR", "IF", "AM", "AN", "AS", "AT", "IS"}
+                 "ME", "WE", "HE", "BE", "OF", "OR", "IF", "AM", "AN", "AS", "AT", "IS",
+                 "VS", "WI"}
 
 LETTERS = dict(zip(
     "abcdefghijklmnopqrstuvwxyz",
@@ -400,11 +401,17 @@ def _split_compound(word, words):
     return best.get(n)
 
 
+_STRESS_RE = re.compile(r"[0-2]")
+_CAMEL_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|'[a-z]+")
+_UPPER_VOWEL_RE = re.compile(r"[AEIOUY]")
+_LOWER_VOWEL_RE = re.compile(r"[aeiou]")
+
+
 def _cmu(lower, words):
     phones = words.get(lower)
     if phones is None:
         return None
-    plain = re.sub(r"[0-2]", "", phones).split()
+    plain = _STRESS_RE.sub("", phones).split()
     if len(lower) > 1 and plain == " ".join(LETTER_PHONES.get(c, "?") for c in lower).split():
         return spell(lower)  # 辞書でも1文字ずつ読む略語（usb -> ユーエスビー）
     return phones_to_kana(lower, phones)
@@ -414,6 +421,8 @@ def _cmu(lower, words):
 def word_to_kana(word):
     """英字（' と - を含む）1語をカタカナにする。"""
     word = word.replace("’", "'")
+    if word.lower() == "wi-fi":
+        return "ワイファイ"
     if "-" in word:
         return "".join(word_to_kana(part) for part in word.split("-") if part)
     lower = word.lower()
@@ -426,12 +435,12 @@ def word_to_kana(word):
     if word.isupper() and "'" not in word:
         if len(word) <= 2 and word not in CAPITAL_WORDS:
             return spell(word)
-        if lower not in LOANWORDS and (lower not in words or not re.search(r"[AEIOUY]", word)):
+        if lower not in LOANWORDS and (lower not in words or not _UPPER_VOWEL_RE.search(word)):
             return spell(word)  # 辞書にない略語、母音のない略語（HTML、GCP）
     kana = _cmu(lower, words)
     if kana:
         return kana
-    parts = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|'[a-z]+", word)
+    parts = _CAMEL_RE.findall(word)
     if len(parts) > 1:  # GitHubActions、iPhone、ROCK'N
         return "".join(word_to_kana(p.lstrip("'")) for p in parts if p.lstrip("'"))
     if "'" in lower:
@@ -442,7 +451,7 @@ def word_to_kana(word):
     parts = _split_compound(lower, words)
     if parts:
         return "".join(word_to_kana(p) for p in parts)
-    if re.search(r"[aeiou]", lower) and len(lower) >= 5:
+    if _LOWER_VOWEL_RE.search(lower) and len(lower) >= 5:
         return romaji_to_kana(lower, loose=True)
     return spell(word)
 

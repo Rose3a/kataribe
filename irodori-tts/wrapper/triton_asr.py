@@ -307,8 +307,9 @@ def _get_triton_kernels():
         EPS: tl.constexpr,
         HAS_UPD: tl.constexpr,
         WRITE_X_NORM: tl.constexpr,
+        DO_QUANT: tl.constexpr = True,
     ):
-        """(任意: x += alpha * upd) → LayerNorm(x, w, b) → per-row 対称 INT8 量子化。"""
+        """(任意: x += alpha * upd) → LayerNorm(x, w, b) → (任意: per-row 対称 INT8 量子化)。"""
         row = tl.program_id(0)
         offs = tl.arange(0, D)
         base = row * D + offs
@@ -327,13 +328,14 @@ def _get_triton_kernels():
         y = diff * rstd * w + b
         if WRITE_X_NORM:
             tl.store(X_ptr + base, y)
-        amax = tl.max(tl.abs(y), axis=0)
-        sc = amax / 127.0
-        inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
-        q = tl.extra.cuda.libdevice.rint(y * inv_sc)
-        q = tl.maximum(tl.minimum(q, 127.0), -127.0).to(tl.int8)
-        tl.store(OUT_Q_ptr + base, q)
-        tl.store(OUT_S_ptr + row, sc)
+        if DO_QUANT:
+            amax = tl.max(tl.abs(y), axis=0)
+            sc = amax / 127.0
+            inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
+            q = tl.extra.cuda.libdevice.rint(y * inv_sc)
+            q = tl.maximum(tl.minimum(q, 127.0), -127.0).to(tl.int8)
+            tl.store(OUT_Q_ptr + base, q)
+            tl.store(OUT_S_ptr + row, sc)
 
     @triton.jit(do_not_specialize=["T"])
     def _quant_row_kernel(
@@ -510,9 +512,10 @@ def _gemm(a_q, a_s, b_q, b_s, out, bias=None, alpha: float = 1.0, out_fp16: bool
     gemm_kernel = _get_triton_kernels()[0]
     m, k = a_q.shape
     n = b_q.shape[0]
-    bm = 64
-    bn = 128
-    bk = 64
+    if m <= 64:
+        bm, bn, bk, warps = 32, 64, 64, 4
+    else:
+        bm, bn, bk, warps = 64, 128, 64, 8
     grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn),)
     bias_ptr = bias if bias is not None else b_s
     gemm_kernel[grid](
@@ -522,7 +525,7 @@ def _gemm(a_q, a_s, b_q, b_s, out, bias=None, alpha: float = 1.0, out_fp16: bool
         BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, GROUP_M=8,
         HAS_BIAS=bias is not None,
         OUT_FP16=out_fp16,
-        num_warps=8, num_stages=3,
+        num_warps=warps, num_stages=3,
     )
     return out
 
@@ -1032,7 +1035,8 @@ class TritonHaasModel:
         grid_pos = (triton.cdiv(t, bm_attn), triton.cdiv(p_len, bn_attn), NUM_HEADS)
         grid_attn = (triton.cdiv(t, bm_attn), NUM_HEADS)
 
-        for layer in self.layers:
+        last_layer = len(self.layers) - 1
+        for li, layer in enumerate(self.layers):
             # FF1: norm_ff1 -> l1 -> silu+quant -> l2
             ln_q_k[(t,)](
                 x_buf, upd, layer["norm_ff1_w"], layer["norm_ff1_b"], q1024, s_row,
@@ -1076,10 +1080,11 @@ class TritonHaasModel:
             q_row_k[(t,)](ff, q4096, s_row, t, D=4096, SILU=True, num_warps=8)
             _gemm(q4096, s_row, layer["ff2_l2"][0], layer["ff2_l2"][1], upd, out_fp16=False)
 
-            # norm_out: x = norm_out(x + 0.5*upd), and quantize for final project (last layer)
+            # norm_out: x = norm_out(x + 0.5*upd); only the last layer needs INT8 quantization for proj.
             ln_q_k[(t,)](
                 x_buf, upd, layer["norm_out_w"], layer["norm_out_b"], q1024, s_row,
-                t, 0.5, D=ENCODER_DIM, EPS=LN_EPS, HAS_UPD=True, WRITE_X_NORM=True, num_warps=4)
+                t, 0.5, D=ENCODER_DIM, EPS=LN_EPS, HAS_UPD=True, WRITE_X_NORM=True,
+                DO_QUANT=(li == last_layer), num_warps=4)
 
         _gemm(q1024, s_row, self.proj_q, self.proj_s, proj, bias=self.proj_b, alpha=1.0, out_fp16=False)
         return proj

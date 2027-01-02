@@ -62,9 +62,21 @@ def _zip_name(info: zipfile.ZipInfo) -> str:
 
 
 def _write(path: Path, data: bytes) -> None:
-    partial = path.with_name(path.name + ".partial")
-    partial.write_bytes(data)
-    os.replace(partial, path)
+    import threading
+    partial = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.partial")
+    try:
+        partial.write_bytes(data)
+        os.replace(partial, path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _read_zip_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -> bytes:
+    with archive.open(info) as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("ZIP 内のテキストが大きすぎます")
+    return data
 
 
 def find_psd(speaker_file: Path) -> Path | None:
@@ -147,12 +159,23 @@ def install(speaker_file: Path, uploaded: Path, name: str = "", entry: str | Non
                             raise ValueError("PSD が大きすぎます（512MB まで）")
                         target.write(chunk)
                 texts = [i for i in archive.infolist() if not i.is_dir() and i.file_size <= MAX_TEXT_BYTES]
+                readme_bytes = 0
                 for info in texts:
                     lower = _zip_name(info).lower()
                     if lower.endswith(".pfv") and pfv is None:
-                        pfv = _decode_text(archive.read(info))
-                    elif lower.endswith(".txt"):
-                        readme = (readme + "\n\n" if readme else "") + _decode_text(archive.read(info)).strip()
+                        try:
+                            pfv = _decode_text(_read_zip_bounded(archive, info, MAX_TEXT_BYTES))
+                        except ValueError:
+                            continue
+                    elif lower.endswith(".txt") and readme_bytes < MAX_TEXT_BYTES:
+                        try:
+                            raw_txt = _read_zip_bounded(archive, info, MAX_TEXT_BYTES - readme_bytes)
+                        except ValueError:
+                            continue
+                        readme_bytes += len(raw_txt)
+                        piece = _decode_text(raw_txt).strip()
+                        if piece:
+                            readme = (readme + "\n\n" if readme else "") + piece
                 name = Path(chosen["name"]).name
         source = extracted or uploaded
         with source.open("rb") as handle:

@@ -27,10 +27,13 @@ export function filterNonEmptyAudioKeys<T extends string>(
  * 音声を生成しながら連続再生する。
  * 生成の開始・完了、再生の開始・完了、生成待機の開始・完了のイベントを発行する。
  */
+const MAX_LOOKAHEAD = 3;
+
 export class ContinuousPlayer extends EventTarget {
   private generating?: AudioKey;
   private playQueue: { audioKey: AudioKey; audioBlob: Blob }[] = [];
   private playing?: { audioKey: AudioKey; audioBlob: Blob };
+  private waitingToGenerate = false;
 
   private finished = false;
   private resolve!: () => void;
@@ -65,9 +68,13 @@ export class ContinuousPlayer extends EventTarget {
         this.dispatchEvent(new PlayStartEvent(audioKey, audioBlob));
       }
 
-      const next = this.generationQueue.shift();
-      if (next) {
-        this.dispatchEvent(new GenerateStartEvent(next));
+      if (this.playQueue.length < MAX_LOOKAHEAD) {
+        const next = this.generationQueue.shift();
+        if (next) {
+          this.dispatchEvent(new GenerateStartEvent(next));
+        }
+      } else {
+        this.waitingToGenerate = true;
       }
     });
     this.addEventListener("generateerror", (e) => {
@@ -75,11 +82,15 @@ export class ContinuousPlayer extends EventTarget {
       this.dispatchEvent(new WaitEndEvent(e.audioKey));
       if (this.finished) return;
 
-      const next = this.generationQueue.shift();
-      if (next) {
-        this.dispatchEvent(new GenerateStartEvent(next));
-      } else if (!this.playing && this.playQueue.length === 0) {
-        this.finish();
+      if (this.playQueue.length < MAX_LOOKAHEAD) {
+        const next = this.generationQueue.shift();
+        if (next) {
+          this.dispatchEvent(new GenerateStartEvent(next));
+        } else if (!this.playing && this.playQueue.length === 0) {
+          this.finish();
+        }
+      } else {
+        this.waitingToGenerate = true;
       }
     });
     this.addEventListener("playstart", (e) => {
@@ -100,6 +111,17 @@ export class ContinuousPlayer extends EventTarget {
       }
 
       const next = this.playQueue.shift();
+      if (
+        this.waitingToGenerate &&
+        !this.generating &&
+        this.playQueue.length < MAX_LOOKAHEAD
+      ) {
+        this.waitingToGenerate = false;
+        const genNext = this.generationQueue.shift();
+        if (genNext) {
+          this.dispatchEvent(new GenerateStartEvent(genNext));
+        }
+      }
       if (next) {
         this.dispatchEvent(new PlayStartEvent(next.audioKey, next.audioBlob));
       } else if (this.generating) {

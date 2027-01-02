@@ -260,7 +260,7 @@ class EngineTests(unittest.TestCase):
     def build(self, **kwargs):
         import editor_engine
 
-        def load_model(*args):
+        def load_model(*args, **_kwargs):
             self.events.append("モデルを読み込む")
             return "読み込んだモデル"
 

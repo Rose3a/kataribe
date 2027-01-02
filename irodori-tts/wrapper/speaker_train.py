@@ -14,7 +14,7 @@
   マスク付き attention はアプリの cuDNN 優先だと逆伝播が 7 倍遅いので、学習では efficient attention にする。
 - CPU でも動く（fp32。bf16 命令の無い CPU で bf16 は極端に遅い）。
 
-流れ: 音声を集める → テキストが無いものを Haas-ja-v1.5 で書き起こす（asr_timeline.py、CPU）→ 前後の無音を詰めて
+流れ: 音声を集める → テキストが無いものを Haas-ja-v1.5 で書き起こす（asr_timeline.py、win-triton が使えれば GPU・それ以外は CPU、結果はキャッシュ）→ 前後の無音を詰めて
 DACVAE で符号化 → 学習 → 話者フォルダに保存。進捗は標準出力に JSON 1 行ずつ（エンジンの speaker_train_job.py が読む）。
 
     python speaker_train.py --name <話者の名前> --data <音声のフォルダ> [--base <モデル>] [--tokens 64] [--init-mode kmeans|avg] [--steps 80]
@@ -322,9 +322,38 @@ def read_asr_audio(path: str):
     return asr_timeline.resample(wav.mean(axis=1), sr, asr_timeline.SAMPLE_RATE)
 
 
-def transcribe(items: list[dict], pct: tuple[float, float], device: str = "auto") -> None:
+def transcribe(items: list[dict], pct: tuple[float, float], device: str = "auto",
+               work: Path | None = None) -> None:
     """各音声の書き起こしを it["hyp"] に入れる。読めない音声は空にして続ける。"""
+    from collections import deque
     from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    cache_path = (work / "asr_cache.json") if work is not None else None
+    asr_cache: dict[str, str] = {}
+    if cache_path is not None and cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                asr_cache = {str(k): str(v) for k, v in loaded.items()}
+        except (OSError, ValueError):
+            asr_cache = {}
+    item_keys: dict[int, str | None] = {}
+    missing = []
+    for it in items:
+        k = None
+        if cache_path is not None:
+            try:
+                k = file_key(it["wav"])
+            except OSError:
+                k = None
+        item_keys[id(it)] = k
+        if k is not None and k in asr_cache:
+            it["hyp"] = asr_cache[k]
+        else:
+            missing.append(it)
+    if not missing:
+        progress("transcribe", pct[1], f"書き起こしキャッシュを再利用（{len(items)} 本）")
+        return
 
     asr = asr_model(pct[0], device=device)
     progress("transcribe", pct[0], "書き起こしのモデルを読み込んでいます")
@@ -336,16 +365,41 @@ def transcribe(items: list[dict], pct: tuple[float, float], device: str = "auto"
         except Exception:  # noqa: BLE001
             return None
 
+    def save_cache() -> None:
+        if cache_path is None:
+            return
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(asr_cache, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+
     try:
         if getattr(asr, "using_triton", False):
             progress("transcribe", pct[0], "書き起こし（win-triton / GPU）")
-            total = len(items)
-            # 音声の読み込み・リサンプリングだけ先行して並べ、GPU 推論は 1 本ずつ順に流す
+            total = len(missing)
+            prefetch = 12
             with ThreadPoolExecutor(max_workers=2) as loader:
-                futures = [loader.submit(load_audio, it) for it in items]
-                for done, (item, fut) in enumerate(zip(items, futures), 1):
+                window = deque()
+                it_iter = iter(missing)
+                for _ in range(min(prefetch, total)):
+                    nxt = next(it_iter)
+                    window.append((nxt, loader.submit(load_audio, nxt)))
+                done = 0
+                while window:
+                    item, fut = window.popleft()
+                    nxt = next(it_iter, None)
+                    if nxt is not None:
+                        window.append((nxt, loader.submit(load_audio, nxt)))
                     audio = fut.result()
-                    item["hyp"] = "" if audio is None else asr.transcribe(audio)["text"]
+                    hyp = "" if audio is None else asr.transcribe(audio)["text"]
+                    item["hyp"] = hyp
+                    key = item_keys.get(id(item))
+                    if key is not None:
+                        asr_cache[key] = hyp
+                    done += 1
                     if done % 10 == 0 or done == total:
                         progress("transcribe", pct[0] + (pct[1] - pct[0]) * done / total,
                                  f"書き起こし {done}/{total}")
@@ -357,13 +411,18 @@ def transcribe(items: list[dict], pct: tuple[float, float], device: str = "auto"
 
         workers = min(ASR_MAX_WORKERS, max(1, (os.cpu_count() or 4) // 2))
         with ThreadPoolExecutor(workers) as pool:
-            jobs = {pool.submit(one, it): it for it in items}
+            jobs = {pool.submit(one, it): it for it in missing}
             try:
                 for done, job in enumerate(as_completed(jobs), 1):
-                    jobs[job]["hyp"] = job.result()
-                    if done % 10 == 0 or done == len(items):
-                        progress("transcribe", pct[0] + (pct[1] - pct[0]) * done / len(items),
-                                 f"書き起こし {done}/{len(items)}")
+                    it = jobs[job]
+                    hyp = job.result()
+                    it["hyp"] = hyp
+                    key = item_keys.get(id(it))
+                    if key is not None:
+                        asr_cache[key] = hyp
+                    if done % 10 == 0 or done == len(missing):
+                        progress("transcribe", pct[0] + (pct[1] - pct[0]) * done / len(missing),
+                                 f"書き起こし {done}/{len(missing)}")
             except Exception as exc:
                 pool.shutdown(wait=False, cancel_futures=True)
                 raise TrainError(f"書き起こし（Haas-ja-v1.5）に失敗しました: {type(exc).__name__}: {exc}") from exc
@@ -372,6 +431,7 @@ def transcribe(items: list[dict], pct: tuple[float, float], device: str = "auto"
     except Exception as exc:
         raise TrainError(f"書き起こし（Haas-ja-v1.5）に失敗しました: {type(exc).__name__}: {exc}") from exc
     finally:
+        save_cache()
         release = getattr(asr, "release", None)
         if release is not None:
             release()
@@ -403,6 +463,8 @@ def file_key(path: str) -> str:
 
 def encode(items: list[dict], device: str, work: Path, pct: tuple[float, float],
            generation: str = "v4") -> None:
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
     import soundfile as sf
     import torch
     from tts_cli import _import_runtime
@@ -414,28 +476,77 @@ def encode(items: list[dict], device: str, work: Path, pct: tuple[float, float],
 
     lat_dir = work / "latents"
     lat_dir.mkdir(parents=True, exist_ok=True)
-    todo = [it for it in items if not (lat_dir / f"{file_key(it['wav'])}.pt").is_file()]
+    index_path = lat_dir / "index.json"
+    frame_index: dict[str, int] = {}
+    if index_path.is_file():
+        try:
+            loaded = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                frame_index = {str(k): int(v) for k, v in loaded.items()}
+        except (OSError, ValueError, TypeError):
+            frame_index = {}
+
+    keys = {id(it): file_key(it["wav"]) for it in items}
+    todo = [it for it in items if not (lat_dir / f"{keys[id(it)]}.pt").is_file()]
     codec = None
     if todo:
         progress("encode", pct[0], "音声を符号化するモデルを読み込んでいます")
         codec = DACVAECodec.load(repo_id=CODEC_REPO, device=device)
+        if str(device).startswith("cuda"):
+            try:
+                import codec_fp16
+                codec_fp16._install_encoder(codec, codec.model.encoder, codec.model.quantizer.in_proj)
+            except Exception:  # noqa: BLE001 - fall back to FP32 encoder if unavailable
+                pass
+
+    def _load_clip(it: dict):
+        wav, sr = sf.read(it["wav"], dtype="float32", always_2d=True)
+        wav = trim_silence(wav, sr)
+        return torch.from_numpy(wav.mean(axis=1, keepdims=True).T.copy()), sr
+
     done = 0
+    if todo:
+        with ThreadPoolExecutor(max_workers=2) as loader:
+            window = deque()
+            todo_iter = iter(todo)
+            for _ in range(min(8, len(todo))):
+                nxt = next(todo_iter)
+                window.append((nxt, loader.submit(_load_clip, nxt)))
+            while window:
+                it, fut = window.popleft()
+                nxt = next(todo_iter, None)
+                if nxt is not None:
+                    window.append((nxt, loader.submit(_load_clip, nxt)))
+                key = keys[id(it)]
+                path = lat_dir / f"{key}.pt"
+                x, sr = fut.result()
+                with torch.no_grad():
+                    latent = codec.encode_waveform(x, sample_rate=sr)[0].cpu()
+                torch.save(latent, path)
+                frames = int(latent.shape[0])
+                it["frames"] = frames
+                it["latent"] = str(path)
+                frame_index[key] = frames
+                done += 1
+                if done % 20 == 0 or done == len(todo):
+                    progress("encode", pct[0] + (pct[1] - pct[0]) * done / max(len(todo), 1),
+                             f"音声の符号化 {done}/{len(todo)}")
+        try:
+            tmp_idx = index_path.with_suffix(".tmp")
+            tmp_idx.write_text(json.dumps(frame_index), encoding="utf-8")
+            os.replace(tmp_idx, index_path)
+        except OSError:
+            pass
     for it in items:
-        path = lat_dir / f"{file_key(it['wav'])}.pt"
-        if not path.is_file():
-            wav, sr = sf.read(it["wav"], dtype="float32", always_2d=True)
-            wav = trim_silence(wav, sr)
-            x = torch.from_numpy(wav.mean(axis=1, keepdims=True).T.copy())
-            with torch.no_grad():
-                latent = codec.encode_waveform(x, sample_rate=sr)[0].cpu()
-            torch.save(latent, path)
-            it["frames"] = int(latent.shape[0])
-            done += 1
-            if done % 20 == 0 or done == len(todo):
-                progress("encode", pct[0] + (pct[1] - pct[0]) * done / max(len(todo), 1),
-                         f"音声の符号化 {done}/{len(todo)}")
-        else:
-            it["frames"] = int(torch.load(path, map_location="cpu", weights_only=True).shape[0])
+        if "frames" in it:
+            continue
+        key = keys[id(it)]
+        path = lat_dir / f"{key}.pt"
+        frames = frame_index.get(key)
+        if frames is None:
+            frames = int(torch.load(path, map_location="cpu", weights_only=True).shape[0])
+            frame_index[key] = frames
+        it["frames"] = frames
         it["latent"] = str(path)
     del codec
     if device == "cuda":
@@ -715,7 +826,17 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
     cuda = dev.type == "cuda"
     dtype = torch.bfloat16 if cuda else torch.float32
     batch = args.batch or (16 if cuda else 4)
-    ckpt_every = args.grad_ckpt if args.grad_ckpt is not None else (1 if cuda else 0)
+    if args.grad_ckpt is not None:
+        ckpt_every = args.grad_ckpt
+    elif cuda:
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(dev)
+            free_gib = free_bytes / (1024 ** 3)
+            ckpt_every = 0 if free_gib >= 8.0 else (2 if free_gib >= 5.0 else 1)
+        except Exception:  # noqa: BLE001
+            ckpt_every = 1
+    else:
+        ckpt_every = 0
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
 
@@ -759,12 +880,24 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
             if total >= max_sec * FPS:
                 break
         tok_chunks = []
+        chosen_sorted = sorted(chosen, key=lambda idx: rows[idx]["frames"])
+        km_batch = 16 if cuda else 4
         with torch.no_grad():
-            for i in chosen:
-                ref = lat[i][None].to(dev, dtype)
-                rl, rm = patch_sequence_with_mask(seq=ref, mask=torch.ones(ref.shape[:2], dtype=torch.bool, device=dev),
-                                                  patch_size=cfg.speaker_patch_size)
-                tok_chunks.append(model.speaker_norm(model.speaker_encoder(rl, rm))[0].float().cpu())
+            for start in range(0, len(chosen_sorted), km_batch):
+                group = chosen_sorted[start : start + km_batch]
+                max_t = max(rows[i]["frames"] for i in group)
+                refs = torch.zeros((len(group), max_t, cfg.latent_dim), dtype=dtype, device=dev)
+                rmask = torch.zeros((len(group), max_t), dtype=torch.bool, device=dev)
+                for j, i in enumerate(group):
+                    n = rows[i]["frames"]
+                    refs[j, :n] = lat[i][:n].to(dev, dtype)
+                    rmask[j, :n] = True
+                rl, rm = patch_sequence_with_mask(seq=refs, mask=rmask, patch_size=cfg.speaker_patch_size)
+                out_spk = model.speaker_norm(model.speaker_encoder(rl, rm)).float()
+                for j in range(len(group)):
+                    valid_n = int(rm[j].sum().item())
+                    if valid_n > 0:
+                        tok_chunks.append(out_spk[j, :valid_n].cpu())
         X_all = torch.cat(tok_chunks, dim=0)
         del tok_chunks
         token0 = X_all.mean(dim=0, keepdim=True)
@@ -852,20 +985,47 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
     schedule = getattr(args, "lr_schedule", DEFAULT_LR_SCHEDULE)
     warmup = max(0, min(int(getattr(args, "warmup", 0)), max(0, args.steps - 1)))
     opt = torch.optim.AdamW([spk], lr=args.lr * lr_factor(1, max(1, args.steps), schedule, warmup),
-                            betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
+                            betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0, fused=cuda)
     cap_dim = int(cfg.caption_dim) if is_v5 else cfg.caption_dim_resolved
     pad_id = tok.pad_token_id if is_v5 else 0
+    # Preallocate static zero/ones condition buffers to avoid per-step allocations.
+    max_bsz = max(batch, 1)
+    _ones_sm = torch.ones((max_bsz, spk.shape[0]), dtype=torch.bool, device=dev)
+    _zeros_cs = torch.zeros((max_bsz, 1, cap_dim), dtype=dtype, device=dev)
+    _zeros_cm = torch.zeros((max_bsz, 1), dtype=torch.bool, device=dev)
+    _zeros_cap_vec = torch.zeros((max_bsz, cap_dim), dtype=dtype, device=dev)
+    _ones_has_spk = torch.ones((max_bsz,), dtype=torch.bool, device=dev)
+    _zeros_has_spk = torch.zeros((max_bsz,), dtype=torch.bool, device=dev)
+    _zeros_prefix = torch.zeros((max_bsz, 1, cfg.prefix_dim), dtype=dtype, device=dev) if is_v5 else None
+    _zeros_prefix_m = torch.zeros((max_bsz, 1), dtype=torch.bool, device=dev) if is_v5 else None
+    _zeros_prefix_pos = torch.zeros((max_bsz, 1), dtype=torch.long, device=dev) if is_v5 else None
+    _zeros_tstart = torch.zeros((max_bsz,), dtype=torch.long, device=dev) if is_v5 else None
+    # Keep small datasets directly on GPU to eliminate per-step H2D copies.
+    data_bytes = (
+        sum(t.numel() * t.element_size() for t in lat)
+        + sum(t.numel() * t.element_size() for t in cache.values())
+    )
+    if cuda and data_bytes < 256 * 1024 * 1024:
+        lat = [t.to(dev) for t in lat]
+        cache = {k: v.to(dev) for k, v in cache.items()}
+        if is_v5:
+            id_cache = {k: v.to(dev) for k, v in id_cache.items()}
+        _on_gpu_data = True
+    else:
+        _on_gpu_data = False
 
     def batch_tensors(ids_):
         bsz = len(ids_)
         T = max(rows[i]["frames"] for i in ids_)
-        x0 = torch.zeros((bsz, T, cfg.latent_dim))
-        valid = torch.zeros((bsz, T), dtype=torch.bool)
+        data_dev = dev if _on_gpu_data else "cpu"
+        x0 = torch.zeros((bsz, T, cfg.latent_dim), device=data_dev)
+        valid = torch.zeros((bsz, T), dtype=torch.bool, device=data_dev)
         btexts = [rows[i]["text"] for i in ids_]
+        sample_ts = cache[btexts[0]]
         L = max(cache[t].shape[0] for t in btexts)
-        ts = torch.zeros((bsz, L, cache[btexts[0]].shape[-1]), dtype=cache[btexts[0]].dtype)
-        tm = torch.zeros((bsz, L), dtype=torch.bool)
-        tids = torch.full((bsz, L), pad_id, dtype=torch.long) if is_v5 else None
+        ts = torch.zeros((bsz, L, sample_ts.shape[-1]), dtype=sample_ts.dtype, device=data_dev)
+        tm = torch.zeros((bsz, L), dtype=torch.bool, device=data_dev)
+        tids = torch.full((bsz, L), pad_id, dtype=torch.long, device=data_dev) if is_v5 else None
         for j, i in enumerate(ids_):
             n = rows[i]["frames"]
             x0[j, :n] = lat[i][:n]
@@ -876,17 +1036,15 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
             if is_v5:
                 tids[j, :m] = id_cache[btexts[j]]
         feats = (tids.to(dev) if is_v5 else build_duration_features(
-            btexts, token_counts=tm.sum(dim=1), max_text_len=MAX_TEXT_LEN,
+            btexts, token_counts=tm.sum(dim=1).cpu(), max_text_len=MAX_TEXT_LEN,
             has_speaker=torch.ones(bsz, dtype=torch.bool)).to(dev))
-        frames = torch.tensor([rows[i]["frames"] for i in ids_], dtype=torch.float32)
-        return (x0.to(dev), valid.to(dev), ts.to(dev, dtype), tm.to(dev), feats, frames.to(dev))
+        frames = torch.tensor([rows[i]["frames"] for i in ids_], dtype=torch.float32, device=dev)
+        return (x0.to(dev, non_blocking=True), valid.to(dev, non_blocking=True),
+                ts.to(dev, dtype, non_blocking=True), tm.to(dev, non_blocking=True), feats, frames)
 
     def conditions(bsz):
         st_ = spk.to(dtype)[None].expand(bsz, -1, -1)
-        sm_ = torch.ones((bsz, st_.shape[1]), dtype=torch.bool, device=dev)
-        cs_ = torch.zeros((bsz, 1, cap_dim), dtype=dtype, device=dev)
-        cm_ = torch.zeros((bsz, 1), dtype=torch.bool, device=dev)
-        return st_, sm_, cs_, cm_
+        return st_, _ones_sm[:bsz], _zeros_cs[:bsz], _zeros_cm[:bsz]
 
     def forward_velocity(x_t, t_val, ts, tm, st_, sm_, cs_, cm_, valid):
         if is_v5:
@@ -896,10 +1054,10 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
                 speaker=st_, speaker_mask=sm_,
                 voice=cs_, voice_mask=cm_,
                 style=cs_, style_mask=cm_,
-                prefix=torch.zeros((bsz, 1, cfg.prefix_dim), dtype=dtype, device=dev),
-                prefix_mask=torch.zeros((bsz, 1), dtype=torch.bool, device=dev),
-                prefix_positions=torch.zeros((bsz, 1), dtype=torch.long, device=dev),
-                target_start=torch.zeros((bsz,), dtype=torch.long, device=dev),
+                prefix=_zeros_prefix[:bsz],
+                prefix_mask=_zeros_prefix_m[:bsz],
+                prefix_positions=_zeros_prefix_pos[:bsz],
+                target_start=_zeros_tstart[:bsz],
             )
             return model.velocity(x_t=x_t, t=t_val, conditions=conds, latent_mask=valid)
         return model.forward_with_encoded_conditions(
@@ -909,23 +1067,24 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
 
     def predict_log_frames(ts, tm, feats, st_, sm_, cs_, cm_, has_speaker=True, detach=True):
         bsz = ts.shape[0]
+        hs = _ones_has_spk[:bsz] if has_speaker else _zeros_has_spk[:bsz]
         if is_v5:
             spk_in = (torch.zeros((bsz, 1, cfg.speaker_dim), dtype=dtype, device=dev)
                       if st_ is None else (st_.detach() if detach else st_))
-            zero_cap = torch.zeros((bsz, cap_dim), dtype=dtype, device=dev)
+            zero_cap = _zeros_cap_vec[:bsz]
             return model.duration_predictor(
                 ts.detach(),
                 text_mask=tm,
                 text_ids=feats,
                 speaker_state=spk_in,
-                has_speaker=torch.full((bsz,), has_speaker, dtype=torch.bool, device=dev),
+                has_speaker=hs,
                 voice_vec=zero_cap,
                 style_vec=zero_cap,
             ).float()
         return model.predict_duration_log_frames(
             text_state=ts, text_mask=tm, speaker_state=st_, speaker_mask=sm_, caption_state=cs_, caption_mask=cm_,
-            duration_features=feats, has_speaker=torch.full((bsz,), has_speaker, dtype=torch.bool, device=dev),
-            has_caption=torch.zeros(bsz, dtype=torch.bool, device=dev), detach_condition=detach)
+            duration_features=feats, has_speaker=hs,
+            has_caption=_zeros_has_spk[:bsz], detach_condition=detach)
 
     def make_batches():
         idx = list(train_ids)
@@ -1030,22 +1189,21 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
         loss = rf + dur_weight * dur
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        grad = float(spk.grad.detach().float().norm()) if spk.grad is not None else 0.0
+        grad = spk.grad.detach().float().norm() if spk.grad is not None else torch.zeros((), device=dev)
         opt.step()
         done_steps = step
-        rf_value = float(rf.detach())
-        step_losses.append(rf_value)
-        hist["rf"] += rf_value
-        hist["dur"] += float(dur.detach())
-        hist["mae"] += float((torch.expm1(logf.detach().float()).clamp_min(0) - frames).abs().mean())
-        hist["grad"] += grad
+        step_losses.append(rf.detach())
+        hist["rf"] = hist["rf"] + rf.detach()
+        hist["dur"] = hist["dur"] + dur.detach()
+        hist["mae"] = hist["mae"] + (torch.expm1(logf.detach().float()).clamp_min(0) - frames).abs().mean()
+        hist["grad"] = hist["grad"] + grad
         hist["n"] += 1
         if step % report_every == 0 or step == args.steps:
             now = time.time()
             n = max(hist["n"], 1)
-            point = {"step": step, "loss": round(hist["rf"] / n, 5), "dur": round(hist["dur"] / n, 5),
-                     "dur_mae_sec": round(hist["mae"] / n / FPS, 3), "lr": float(f"{lr_now:.6g}"),
-                     "grad": round(hist["grad"] / n, 5),
+            point = {"step": step, "loss": round(float(hist["rf"]) / n, 5), "dur": round(float(hist["dur"]) / n, 5),
+                     "dur_mae_sec": round(float(hist["mae"]) / n / FPS, 3), "lr": float(f"{lr_now:.6g}"),
+                     "grad": round(float(hist["grad"]) / n, 5),
                      "drift": round(float((spk.detach() - init_dev).norm()) / init_norm, 5),
                      "steps_per_sec": round(n / max(now - window_t, 1e-6), 3), "elapsed_sec": round(now - t0, 1)}
             history["train"].append(point)
@@ -1093,7 +1251,7 @@ def train(rows: list[dict], ckpt: Path, args, pct: tuple[float, float],
             paces += (learned / none.clamp_min(1)).tolist()
         ratios.sort()
         paces.sort()
-        tail = step_losses[-max(1, len(step_losses) // 10):] if step_losses else []
+        tail = [float(x) for x in step_losses[-max(1, len(step_losses) // 10):]] if step_losses else []
         metrics = {"actual_over_predicted": round(ratios[len(ratios) // 2], 3),
                    "pace_vs_base": round(paces[len(paces) // 2], 3),
                    "train_seconds": round(time.time() - t0, 1),
@@ -1161,7 +1319,7 @@ def run(args) -> dict:
     stats["transcribed"] = 0
     if targets:
         try:
-            transcribe(targets, (2, 25), device=args.device)
+            transcribe(targets, (2, 25), device=args.device, work=work)
             stats["transcribed"] = len(targets)
         except TrainError as exc:
             if need:
@@ -1219,11 +1377,13 @@ def run(args) -> dict:
     target.parent.mkdir(parents=True, exist_ok=True)
     tokens = int(getattr(args, "tokens", DEFAULT_TOKENS))
     init_mode = getattr(args, "init_mode", DEFAULT_INIT_MODE)
+    with ckpt.open("rb") as _ckpt_fh:
+        _base_sha1 = hashlib.sha1(_ckpt_fh.read(1 << 20)).hexdigest()[:16]
     meta = {
         "trainer": "kataribe speaker_train v2",
         "irodori_generation": generation,
         "base_checkpoint": str(ckpt),
-        "base_sha1_head": hashlib.sha1(ckpt.open("rb").read(1 << 20)).hexdigest()[:16],
+        "base_sha1_head": _base_sha1,
         "speed": args.speed, "steps": str(metrics["saved_step"]), "tokens": str(tokens),
         "init": "norm_preserving_kmeans" if init_mode == "kmeans" else "zeroshot",
         "lr": str(args.lr), "lr_schedule": args.lr_schedule,

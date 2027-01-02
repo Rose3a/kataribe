@@ -56,10 +56,10 @@ export async function readIrodoriPcmStream(
       }
       if (length === 0) return;
       // s16le。偶数バイトで切れているので Int16Array にそのまま見立てられる。
-      const aligned = body.buffer.slice(
-        body.byteOffset,
-        body.byteOffset + body.byteLength,
-      );
+      const aligned =
+        body.byteOffset === 0 && body.byteLength === body.buffer.byteLength
+          ? body.buffer
+          : body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength);
       await handlers.onPcm(new Int16Array(aligned));
     }
     if (done) throw new Error("stream ended before the completion frame");
@@ -88,7 +88,17 @@ export function pcm16ToWav(parts: Int16Array[], sampleRate: number): Blob {
   view.setUint16(34, 16, true);
   text(36, "data");
   view.setUint32(40, samples * 2, true);
-  return new Blob([header, ...parts.map((part) => part.slice().buffer)], {
-    type: "audio/wav",
-  });
+  return new Blob(
+    [
+      header,
+      ...parts.map((part) =>
+        part.byteOffset === 0 && part.byteLength === part.buffer.byteLength
+          ? (part.buffer as ArrayBuffer)
+          : (part.slice().buffer as ArrayBuffer),
+      ),
+    ],
+    {
+      type: "audio/wav",
+    },
+  );
 }

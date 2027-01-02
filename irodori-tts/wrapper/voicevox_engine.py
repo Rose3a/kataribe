@@ -76,29 +76,64 @@ MAX_CONNECT_BODY_BYTES = 1024 * 1024 * 1024
 def _connect_waves(waves) -> bytes:
     """base64 の WAV を並べた配列を、1本の 16bit WAV につなげる。"""
     import io
-    import numpy as np
-    import soundfile as sf
+    from context_latents import _plain_pcm16_span
 
     if not isinstance(waves, list) or not waves:
         raise ValueError("WAV の配列が必要です")
     rate = None
     channels = 1
-    parts = []
-    for item in waves:
+    pcm_chunks: list[bytes] = []
+    float_parts = []
+    all_plain_pcm16 = True
+    for i in range(len(waves)):
+        item = waves[i]
+        waves[i] = None  # Free base64 strings as we go to keep peak RAM low.
         if not isinstance(item, str):
             raise ValueError("WAV は base64 の文字列で指定してください")
         try:
             raw = base64.b64decode(item, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError(f"WAV を読めません: {exc}") from exc
+        span = _plain_pcm16_span(raw) if all_plain_pcm16 else None
+        if span is not None:
+            sample_count, file_rate = span
+            if rate is None:
+                rate, channels = file_rate, 1
+            elif file_rate != rate or channels != 1:
+                raise ValueError("サンプリングレートかチャンネル数が揃っていません")
+            pcm_chunks.append(raw[44 : 44 + sample_count * 2])
+            continue
+        if all_plain_pcm16 and pcm_chunks:
+            import numpy as np
+            all_plain_pcm16 = False
+            for chunk in pcm_chunks:
+                float_parts.append((np.frombuffer(chunk, dtype="<i2").astype(np.float32) / 32768.0).reshape(-1, 1))
+            pcm_chunks.clear()
+        else:
+            all_plain_pcm16 = False
+        import soundfile as sf
+        try:
             data, file_rate = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
-        except (ValueError, binascii.Error, RuntimeError) as exc:
+        except (ValueError, RuntimeError) as exc:
             raise ValueError(f"WAV を読めません: {exc}") from exc
         if rate is None:
             rate, channels = file_rate, data.shape[1]
         elif file_rate != rate or data.shape[1] != channels:
             raise ValueError("サンプリングレートかチャンネル数が揃っていません")
-        parts.append(data)
+        float_parts.append(data)
+    if all_plain_pcm16:
+        total = sum(len(c) for c in pcm_chunks)
+        buf = bytearray(44 + total)
+        buf[:44] = wav_header(rate, 1, total)
+        offset = 44
+        for chunk in pcm_chunks:
+            buf[offset : offset + len(chunk)] = chunk
+            offset += len(chunk)
+        return bytes(buf)
+    import numpy as np
+    import soundfile as sf
     out = io.BytesIO()
-    sf.write(out, np.concatenate(parts), rate, format="WAV", subtype="PCM_16")
+    sf.write(out, np.concatenate(float_parts), rate, format="WAV", subtype="PCM_16")
     return out.getvalue()
 # 30秒前後の日本語音声（目安180〜240文字）を収めつつ、
 # DirectMLワーカーのメモリ使用量が急増する長文を防ぐ。
@@ -784,6 +819,16 @@ def _sampling_settings(
     }
 
 
+_OPENAPI_BYTES: bytes | None = None
+
+
+def _openapi_bytes() -> bytes:
+    global _OPENAPI_BYTES
+    if _OPENAPI_BYTES is None:
+        _OPENAPI_BYTES = json.dumps(_openapi_document(), ensure_ascii=False).encode("utf-8")
+    return _OPENAPI_BYTES
+
+
 def _manifest_sampling_fields(adapter) -> dict:
     """Return manifest fields for both the direct and editor-backed adapters.
 
@@ -792,7 +837,7 @@ def _manifest_sampling_fields(adapter) -> dict:
     Keep the public manifest available during editor startup.
     """
     flow = str(getattr(adapter, "flow_parameterization", "rf_velocity"))
-    if flow not in {"rf_velocity", "meanflow"}:
+    if flow not in {"rf_velocity", "meanflow"} and not flow.startswith("pdd_"):
         flow = "rf_velocity"
     return {
         "irodori_flow_parameterization": flow,
@@ -1082,19 +1127,32 @@ def _query(text: str, *, is_v5: bool = False) -> dict:
 
 class VoicevoxAdapter:
     def __init__(self, backend: str, port: int, embed_dirs: list[Path], plan: Path | None,
-                 progress_callback=None):
+                 progress_callback=None, build_catalog: bool = True):
         self.backend_name = backend
         self.port = port
         self.progress_callback = progress_callback
+        self.build_catalog = bool(build_catalog)
         if progress_callback:
             progress_callback("initializing model/backend", 15)
         self.tts = IrodoriTTS(backend=backend, embed_dirs=embed_dirs, plan_path=plan, allow_no_speaker=True)
         if progress_callback:
             progress_callback("preparing speaker table", 65)
-        self.speakers_json, self.id_to_name = _speaker_table(self.tts, progress_callback)
-        self.resource_index = _speaker_resource_index(self.speakers_json)
-        self.resource_digests = {value: digest for digest, value in self.resource_index.items()}
-        self.speaker_index = _speaker_uuid_index(self.speakers_json)
+        if self.build_catalog:
+            self.speakers_json, self.id_to_name = _speaker_table(self.tts, progress_callback)
+            self.resource_index = _speaker_resource_index(self.speakers_json)
+            self.resource_digests = {value: digest for digest, value in self.resource_index.items()}
+            self.speaker_index = _speaker_uuid_index(self.speakers_json)
+        else:
+            id_to_name = {0: ""}
+            for name in sorted(self.tts.cassette.speakers):
+                uid = uuid.uuid5(ENGINE_UUID_NAMESPACE, name or "no-speaker")
+                sid = (uid.int % (2**31 - 1)) if name else 0
+                id_to_name[sid] = name
+            self.speakers_json = []
+            self.id_to_name = id_to_name
+            self.resource_index = {}
+            self.resource_digests = {}
+            self.speaker_index = {}
         self.name_to_id = {name: sid for sid, name in self.id_to_name.items()}
         self.lock = threading.Lock()
         self.synthesis_queue = SynthesisQueue()
@@ -1134,21 +1192,26 @@ class VoicevoxAdapter:
             store = self.context_latents = ContextLatentStore()
         return store
 
-    def _context_prefix(self, value):
+    def _context_prefix(self, value, *, raw: bytes | None = None):
         """irodori_context_audio から prefix の latent を得る。
-        返り値: (latent か None, 透かしが要るか, 前のセリフの末尾の無音の秒数)。"""
+        返り値: (latent か None, 透かしが要るか, 前のセリフの末尾の無音の秒数, 分割行の末尾テキスト)。"""
         if not value:
-            return None, False, 0.0
+            return None, False, 0.0, None
         if not self.supports_prefix:
             console_ui.notice("voicevox", "irodori_context_audio is ignored (model/backend has no prefix support)",
                               stderr=True, style="yellow")
-            return None, False, 0.0
-        raw = decode_data_url(value, "irodori context audio")
-        found = context_latent(self._context_store(), raw, self.tts.backend.runtime,
-                               log=lambda message: console_ui.notice("voicevox", message, stderr=True))
+            return None, False, 0.0, None
+        if raw is None:
+            raw = decode_data_url(value, "irodori context audio")
+        store = self._context_store()
+        digest = pcm_digest(raw)
+        found = context_latent(store, raw, self.tts.backend.runtime,
+                               log=lambda message: console_ui.notice("voicevox", message, stderr=True),
+                               digest=digest)
         if found is None:
-            return None, False, 0.0
-        return found[0], found[1], trailing_silence_seconds(raw)
+            return None, False, 0.0, None
+        tail_text = store.tail_text_for_digest(digest)
+        return found[0], found[1], trailing_silence_seconds(raw), tail_text
 
     def remember_stream_alias(self, wav: bytes, sent_digest: str) -> None:
         """ストリーミングで送った PCM（エディタはそれで WAV を組み直す）のハッシュでも latent を引けるようにする。"""
@@ -1187,10 +1250,18 @@ class VoicevoxAdapter:
     def refresh(self) -> None:
         with self.lock:
             self.tts.refresh_cassette()
-            self.speakers_json, self.id_to_name = _speaker_table(self.tts)
-            self.resource_index = _speaker_resource_index(self.speakers_json)
-            self.resource_digests = {value: digest for digest, value in self.resource_index.items()}
-            self.speaker_index = _speaker_uuid_index(self.speakers_json)
+            if getattr(self, "build_catalog", True):
+                self.speakers_json, self.id_to_name = _speaker_table(self.tts)
+                self.resource_index = _speaker_resource_index(self.speakers_json)
+                self.resource_digests = {value: digest for digest, value in self.resource_index.items()}
+                self.speaker_index = _speaker_uuid_index(self.speakers_json)
+            else:
+                id_to_name = {0: ""}
+                for name in sorted(self.tts.cassette.speakers):
+                    uid = uuid.uuid5(ENGINE_UUID_NAMESPACE, name or "no-speaker")
+                    sid = (uid.int % (2**31 - 1)) if name else 0
+                    id_to_name[sid] = name
+                self.id_to_name = id_to_name
             self.name_to_id = {name: sid for sid, name in self.id_to_name.items()}
 
     @contextlib.contextmanager
@@ -1289,8 +1360,35 @@ class VoicevoxAdapter:
         if not query.get("irodori_reference_audio"):
             reference_strength = 1.0
         reference = query.get("irodori_reference_audio")
+        ref_raw = None
+        if reference:
+            data_url = str(reference.get("dataUrl", ""))
+            if not data_url.startswith("data:audio/") or ";base64," not in data_url:
+                raise ValueError("irodori reference audio must be a base64 audio data URL")
+            encoded = data_url.split(",", 1)[1]
+            if len(encoded) > 14_000_000:
+                raise ValueError("irodori reference audio is too large")
+            try:
+                ref_raw = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ValueError("invalid irodori reference audio data URL") from exc
+            if len(ref_raw) > 10 * 1024 * 1024:
+                raise ValueError("irodori reference audio is too large")
+        ctx_raw = None
+        if query.get("irodori_context_audio") and self.supports_prefix:
+            ctx_raw = decode_data_url(query.get("irodori_context_audio"), "irodori context audio")
         with self.lock:
-            prefix_latent, context_watermark, prefix_tail = self._context_prefix(query.get("irodori_context_audio"))
+            if getattr(self._context_prefix, "__func__", None) is VoicevoxAdapter._context_prefix:
+                prefix_latent, context_watermark, prefix_tail, prefix_tail_text = self._context_prefix(
+                    query.get("irodori_context_audio"), raw=ctx_raw
+                )
+            else:
+                ctx_res = self._context_prefix(query.get("irodori_context_audio"))
+                if len(ctx_res) == 4:
+                    prefix_latent, context_watermark, prefix_tail, prefix_tail_text = ctx_res
+                else:
+                    prefix_latent, context_watermark, prefix_tail = ctx_res
+                    prefix_tail_text = None
             if prefix_latent is not None and not is_v5:
                 # 前のセリフの続きとして作る行だけ、スピーカーCFG を弱める（v4 blockwise）。エディタのログ
                 # （editor_engine の synth done）にも実際に使った値が出るよう、変えたときは query にも書き戻す
@@ -1329,31 +1427,18 @@ class VoicevoxAdapter:
                 str(query.get("irodori_prev_text") or ""), acting_tags, preserve_tags=is_v5)
             if is_v5 and prev_text:
                 prev_text = READING_DICTIONARY.convert(prev_text, **convert_kwargs)
-            if is_v5 and prefix_latent is not None:
+            if is_v5 and prefix_latent is not None and prefix_tail_text:
                 # 前のセリフが分けて作った長い行なら、覚えている latent は最後の塊だけ。文もそこに合わせる
-                prev_text = self._context_store().tail_text(
-                    decode_data_url(query["irodori_context_audio"], "irodori context audio")) or prev_text
+                prev_text = prefix_tail_text
             # The runtime reads reference audio from a file, so only that case
             # needs a temporary folder; the output WAV stays in memory.
             with (tempfile.TemporaryDirectory(prefix="irodori-vv-", dir=str(ROOT / "wrapper"))
-                  if reference else contextlib.nullcontext()) as tmp:
+                  if ref_raw is not None else contextlib.nullcontext()) as tmp:
                 wav = io.BytesIO()
                 ref_wav = None
-                if reference:
-                    data_url = str(reference.get("dataUrl", ""))
-                    if not data_url.startswith("data:audio/") or ";base64," not in data_url:
-                        raise ValueError("irodori reference audio must be a base64 audio data URL")
-                    encoded = data_url.split(",", 1)[1]
-                    if len(encoded) > 14_000_000:
-                        raise ValueError("irodori reference audio is too large")
-                    try:
-                        raw = base64.b64decode(encoded, validate=True)
-                    except (ValueError, binascii.Error) as exc:
-                        raise ValueError("invalid irodori reference audio data URL") from exc
-                    if len(raw) > 10 * 1024 * 1024:
-                        raise ValueError("irodori reference audio is too large")
+                if ref_raw is not None:
                     ref_wav = str(Path(tmp) / f"reference-audio{_reference_audio_extension(reference)}")
-                    Path(ref_wav).write_bytes(raw)
+                    Path(ref_wav).write_bytes(ref_raw)
                 seed_value = query.get("irodori_seed", 4763674)
                 try:
                     info = self.tts.synthesize(
@@ -1402,7 +1487,13 @@ class VoicevoxAdapter:
 
 class Handler(BaseHTTPRequestHandler):
     adapter: VoicevoxAdapter
-    _body_taken = False  # 本文を読み始めたか（HTTP/1.0 なので 1 接続 1 リクエスト）
+    protocol_version = "HTTP/1.1"
+    timeout = 15
+    _body_taken = False  # 本文を読み始めたか
+
+    def parse_request(self):
+        self._body_taken = False
+        return super().parse_request()
 
     def log_message(self, fmt, *args):
         message = fmt % args
@@ -1415,6 +1506,7 @@ class Handler(BaseHTTPRequestHandler):
               cache_control: str | None = None, retry_after: int | None = None):
         if status >= 400:
             self._drain_body()
+            self.close_connection = True
         self.send_response(status)
         if retry_after is not None:
             self.send_header("Retry-After", str(retry_after))
@@ -1467,8 +1559,11 @@ class Handler(BaseHTTPRequestHandler):
     def _synthesis_turn(self):
         """合成の順番を待つ。順番が来たら True。待ちが一杯なら 429 を返して False、
         待っている間に接続が切れたら何も返さず False。"""
+        priority = "low" if (self.headers.get("X-Irodori-Priority") or "").strip().lower() == "low" else "high"
         try:
-            with self.adapter.synthesis_queue.turn(lambda: connection_closed(self.connection)):
+            with self.adapter.synthesis_queue.turn(
+                lambda: connection_closed(self.connection), priority=priority
+            ):
                 yield True
         except QueueFull:
             self._json(429, {"detail": "synthesis queue is full"}, retry_after=1)
@@ -1728,7 +1823,7 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/core_versions":
             self._json(200, [ENGINE_VERSION])
         elif parsed.path == "/openapi.json":
-            self._json(200, _openapi_document())
+            self._send(200, _openapi_bytes())
         elif parsed.path == "/speakers":
             self._json(200, _speaker_list_payload(self._with_preset_styles(self.adapter.speakers_json)))
         elif parsed.path == "/presets":
@@ -1888,12 +1983,15 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path in ("/synthesis", "/cancellable_synthesis"):
                 params = parse_qs(parsed.query)
                 query, speaker, output = self._line(params, self._body_json())
+                raw_wav = None
                 with self._synthesis_turn() as ok:
                     if ok:
                         with (self._cancel_when_gone() if parsed.path == "/cancellable_synthesis"
                               else contextlib.nullcontext()):
-                            data = self._speech(query, speaker, output)
-                if ok:
+                            raw_wav = self.adapter.synthesize(query, speaker)
+                if ok and raw_wav is not None:
+                    # Run CPU resampling / output formatting outside the GPU synthesis lock.
+                    data = self._finish_wav(raw_wav, output)
                     self._send(200, data, "audio/wav")
                 return
             if parsed.path == "/multi_synthesis":
@@ -2071,6 +2169,16 @@ class Handler(BaseHTTPRequestHandler):
             wav = self.adapter.synthesize(query, speaker)
         # The WAV is the authoritative result (tail trimmed, watermarked, ...).  Send
         # whatever the streamed windows did not already cover.
+        from context_latents import _plain_pcm16_span
+        span = _plain_pcm16_span(wav)
+        if span is not None:
+            total_samples, rate = span
+            start_sample = min(samples or 0, total_samples)
+            if samples is None:
+                start(rate)
+            if start_sample < total_samples:
+                send(wav[44 + start_sample * 2 : 44 + total_samples * 2])
+            return wav
         audio, rate = sf.read(io.BytesIO(wav), dtype="int16", always_2d=True)
         if samples is None:
             start(rate)
@@ -2144,11 +2252,13 @@ class Handler(BaseHTTPRequestHandler):
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as files:
             for number, (query, speaker, output) in enumerate(lines, start=1):
+                raw_wav = None
                 with self._synthesis_turn() as ok:  # 1 行ごとに順番を譲る
                     if not ok:
                         return
-                    files.writestr(f"{number:03d}.wav", self._speech(query, speaker, output))
-        self._send(200, archive.getvalue(), "application/zip")
+                    raw_wav = self.adapter.synthesize(query, speaker)
+                files.writestr(f"{number:03d}.wav", self._finish_wav(raw_wav, output))
+        self._send(200, archive.getbuffer(), "application/zip")
 
     def _change_dictionary(self, delete=False):
         if not self._authorized():

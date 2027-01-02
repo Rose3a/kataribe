@@ -8,8 +8,13 @@ if not defined PORT set "PORT=50125"
 set "PYTHON=%BOX%\.local\venv\Scripts\python.exe"
 if not exist "%PYTHON%" set "PYTHON=%BOX%\irodori-tts\.venv\Scripts\python.exe"
 if not exist "%BOX%\logs" mkdir "%BOX%\logs"
-powershell.exe -NoProfile -Command "try { $p=(Get-NetTCPConnection -LocalPort %PORT% -State Listen -ErrorAction Stop).OwningProcess; Write-Output ('Irodori Engine is already running (PID ' + $p + ').'); exit 0 } catch { exit 1 }" >> "%BOX%\logs\browser-engine.log" 2>&1
-if not errorlevel 1 exit /b 0
+if not "%KATARIBE_SKIP_PORT_CHECK%"=="1" (
+  netstat -ano -p tcp 2>nul | findstr /r /c:":%PORT% .*LISTENING" >nul 2>&1
+  if not errorlevel 1 (
+    echo Irodori Engine is already running on port %PORT%. >> "%BOX%\logs\browser-engine.log"
+    exit /b 0
+  )
+)
 rem The editor settings write .local\engine-backend.json ({"backend":"python"|"rust"}). Missing means Python (stable).
 set "BACKEND=python"
 if exist "%BOX%\.local\engine-backend.json" findstr /r /c:"\"backend\" *: *\"rust\"" "%BOX%\.local\engine-backend.json" >nul 2>&1 && set "BACKEND=rust"

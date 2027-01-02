@@ -104,7 +104,8 @@ def _update(source: Source, copy: dict, log) -> dict | None:
         state_path = path.with_name(source.state_name)
         state = _read_state(state_path)
         # 受け取ったままのファイルがあるときだけ「変わったか」を尋ねる。消えた・壊れた・書き換えたなら取り直す
-        intact = copy and path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == state.get("sha256")
+        raw = path.read_bytes() if (copy and path.is_file()) else None
+        intact = raw is not None and hashlib.sha256(raw).hexdigest() == state.get("sha256")
         body, etag = _fetch(BASE_URL + path.name, state.get("etag") if intact else None)
         if body is not None:
             table = source.parse(body.decode("utf-8"), path.name)

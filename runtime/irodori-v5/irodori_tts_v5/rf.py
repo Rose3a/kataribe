@@ -254,6 +254,12 @@ def _pack_branches(
     )
 
 
+class _BroadcastContextKV(list):
+    """Context KV list whose batch dimension is 1 and may be broadcast across CFG branches."""
+
+    _shared_batch1 = True
+
+
 @torch.inference_mode()
 def sample_euler_rf_cfg(
     model: TextToLatentRFDiT,
@@ -355,18 +361,22 @@ def sample_euler_rf_cfg(
             f"Unsupported rf_solver={rf_solver!r}. Expected one of: {sorted(RF_SOLVERS)}."
         )
 
-    t_schedule = _time_schedule(num_steps, t_schedule_mode, sway_coeff, device)
-    host_schedule = t_schedule.cpu()
+    host_schedule = _time_schedule(num_steps, t_schedule_mode, sway_coeff, torch.device("cpu"))
     host_times = host_schedule.tolist()
     host_dts = host_schedule.diff().tolist()
     times = host_times[:-1]
 
+    # Batch condition mask emptiness checks into a single device-to-host sync.
+    mask_flags = torch.stack(
+        [getattr(cond, name + "_mask").any() for name in CONDITION_NAMES]
+    ).tolist()
     # Guided conditions with their scales, and the branch that drops each of them.
     scales = {
         name: float(getattr(guidance, "scale_" + name))
-        for name in CONDITION_NAMES
-        if getattr(guidance, "scale_" + name) > 0 and bool(getattr(cond, name + "_mask").any())
+        for name, has_cond in zip(CONDITION_NAMES, mask_flags, strict=True)
+        if getattr(guidance, "scale_" + name) > 0 and has_cond
     }
+    has_speaker_cond = bool(mask_flags[CONDITION_NAMES.index("speaker")])
     dropped = {name: cond.drop(name) for name in CONDITION_NAMES}
     tag_coefs = _tag_coefficients(guidance, scales.get("text", 0.0), times)
     # Rows of the tag branch when only some rows have tags; None: all rows.
@@ -380,7 +390,7 @@ def sample_euler_rf_cfg(
                 tag_rows = rows
                 plain = plain.index(rows)
             dropped["tag"] = plain
-    if speaker_uncond_mode == "noise" and cond.speaker_mask.any():
+    if speaker_uncond_mode == "noise" and has_speaker_cond:
         noise = torch.randn(cond.speaker.shape, device=rng_device, dtype=dtype, generator=rng).to(
             device
         )
@@ -442,7 +452,7 @@ def sample_euler_rf_cfg(
             pool_parts.append(tag_cond)
             branch_indices["tag"] = torch.arange(offset, offset + tag_n, device=device, dtype=torch.long)
             offset += tag_n
-        if speaker_uncond_mode == "noise" and "speaker" in scales and cond.speaker_mask.any():
+        if speaker_uncond_mode == "noise" and "speaker" in scales and has_speaker_cond:
             pool_parts.append(dropped["speaker"])
             branch_indices["speaker"] = torch.arange(
                 offset, offset + batch_size, device=device, dtype=torch.long
@@ -456,25 +466,43 @@ def sample_euler_rf_cfg(
         def _gather_kv(indices: torch.Tensor) -> ContextKV:
             return [tuple(tensor.index_select(0, indices) for tensor in layer) for layer in pool_kv]
 
+        can_broadcast_b1 = (
+            len(pool_parts) == 1
+            and batch_size == 1
+            and bool(getattr(model.velocity, "supports_broadcast_kv", False))
+        )
+        shared_kv = _BroadcastContextKV(pool_kv) if can_broadcast_b1 else None
         context_kv: dict[str, ContextKV | None] = {
             "cond": pool_kv if len(pool_parts) == 1 else _gather_kv(base_idx)
         }
         if independent:
             for names, pack in packs.items():
-                idx = torch.cat([base_idx, *(branch_indices[name] for name in names)], dim=0)
-                context_kv[pack.key] = _gather_kv(idx)
+                if can_broadcast_b1 and pack.rows is None:
+                    context_kv[pack.key] = shared_kv
+                else:
+                    idx = torch.cat([base_idx, *(branch_indices[name] for name in names)], dim=0)
+                    context_kv[pack.key] = _gather_kv(idx)
         else:
             for name in scales:
-                context_kv[name] = _gather_kv(branch_indices[name])
+                context_kv[name] = (
+                    pool_kv if (can_broadcast_b1 and name != "tag") else _gather_kv(branch_indices[name])
+                )
     else:
         context_kv = {name: None for name in bundles}
     if speaker_kv_scale is not None:
+        seen_kv: set[int] = set()
         for kv in context_kv.values():
+            if kv is None or id(kv) in seen_kv:
+                continue
+            seen_kv.add(id(kv))
             scale_speaker_kv(kv, float(speaker_kv_scale), speaker_kv_max_layers)
     speaker_kv_active = speaker_kv_scale is not None
+    vel_input_dtype = getattr(model.velocity, "velocity_input_dtype", None) or dtype
 
     def evaluate(name, x, tau, mask):
-        return model.velocity(x.to(dtype), tau, bundles[name], mask, context_kv=context_kv[name])
+        return model.velocity(
+            x.to(vel_input_dtype), tau, bundles[name], mask, context_kv=context_kv[name]
+        )
 
     def independent_velocity(i, active, x_t, tt):
         pack = packs[active]
@@ -560,6 +588,12 @@ def sample_euler_rf_cfg(
     prev_dt: float | None = None
     prev_active: tuple[str, ...] | None = None
     unguided_tail_count = 0
+    # Strictly opt-in (lossy speed mode): reuse CFG delta (v_guided - v_cond) on alternating
+    # guided steps so only B=1 runs on odd guided steps. Default OFF for 100% lossless parity.
+    cfg_delta_reuse = os.environ.get("IRODORI_RF_CFG_DELTA_REUSE", "0") == "1"
+    cached_cfg_delta: torch.Tensor | None = None
+    cached_cfg_active: tuple[str, ...] | None = None
+    guided_step_count = 0
 
     for i in range(num_steps):
         if step_callback is not None:
@@ -574,7 +608,11 @@ def sample_euler_rf_cfg(
                 and (t_next < speaker_kv_min_t)
                 and (t >= speaker_kv_min_t)
             ):
+                seen_kv = set()
                 for kv in context_kv.values():
+                    if kv is None or id(kv) in seen_kv:
+                        continue
+                    seen_kv.add(id(kv))
                     scale_speaker_kv(kv, 1.0 / float(speaker_kv_scale), speaker_kv_max_layers)
                 speaker_kv_active = False
             continue
@@ -590,7 +628,28 @@ def sample_euler_rf_cfg(
         else:
             unguided_tail_count = 0
 
-        v = step_velocity(i, active, x_t, t)
+        if cfg_delta_reuse and independent and active and rescale_k is None and rescale_sigma is None:
+            guided_step_count += 1
+            if (
+                guided_step_count >= 2
+                and (guided_step_count % 2 == 0)
+                and cached_cfg_delta is not None
+                and cached_cfg_active == active
+            ):
+                tt_in = torch.full((batch_size,), t, device=device, dtype=dtype)
+                v = evaluate("cond", x_t, tt_in, latent_mask) + cached_cfg_delta
+            else:
+                tt_in = torch.full((batch_size,), t, device=device, dtype=dtype)
+                v_cond = evaluate("cond", x_t, tt_in, latent_mask)
+                v = step_velocity(i, active, x_t, t)
+                cached_cfg_delta = v - v_cond
+                cached_cfg_active = active
+        else:
+            if not active:
+                guided_step_count = 0
+                cached_cfg_delta = None
+                cached_cfg_active = None
+            v = step_velocity(i, active, x_t, t)
 
         if solver == "heun" and t_next > 1e-4:
             x_pred = x_t + v * dt
@@ -608,7 +667,11 @@ def sample_euler_rf_cfg(
             and (t_next < speaker_kv_min_t)
             and (t >= speaker_kv_min_t)
         ):
+            seen_kv = set()
             for kv in context_kv.values():
+                if kv is None or id(kv) in seen_kv:
+                    continue
+                seen_kv.add(id(kv))
                 scale_speaker_kv(kv, 1.0 / float(speaker_kv_scale), speaker_kv_max_layers)
             speaker_kv_active = False
 

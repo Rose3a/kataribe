@@ -222,7 +222,7 @@ class VoiceLibrary:
             except (OSError, ValueError):
                 continue
             voices.append({
-                "id": voice_stem(path), "name": display_name(path),
+                "id": voice_stem(path), "name": meta.get("name") or voice_stem(path),
                 "caption": meta.get("caption", ""),
                 "voiceCaption": meta.get("voice_caption", ""),
                 "styleCaption": meta.get("style_caption", ""),

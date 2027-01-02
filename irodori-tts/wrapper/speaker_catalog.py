@@ -79,14 +79,14 @@ _VARIANT_TAG = re.compile(r"(?:\.v5)?(?:\.\d{2,5})?$")
 _IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 
 
-def _existing(candidates, max_bytes: int):
+def _existing(candidates, max_bytes: int, dir_cache: dict[Path, set[str]] | None = None):
     """(フォルダ, ファイル名) の候補のうち、実際にある画像を順に返す。
 
     候補は 1 人あたり 200 個以上あり、1 つずつ有無を聞くと話者 100 人で数秒かかる。
     フォルダの一覧を 1 回だけ読み、名前があるものだけを確かめる。
     """
     fold = str.lower if os.name == "nt" else str  # Windows は大文字と小文字を区別しない
-    listed: dict[Path, set[str]] = {}
+    listed: dict[Path, set[str]] = dir_cache if dir_cache is not None else {}
     for folder, name in candidates:
         names = listed.get(folder)
         if names is None:
@@ -109,12 +109,23 @@ def _sidecars(path: Path, suffixes):
             for suffix in suffixes for ext in _IMAGE_EXTENSIONS]
 
 
-def _encoded(image: Path) -> tuple[str, str]:
+@lru_cache(maxsize=64)
+def _encoded_cached(path_str: str, _mtime_ns: int, _size: int) -> tuple[str, str]:
+    image = Path(path_str)
     mime = mimetypes.guess_type(image.name)[0] or "image/png"
     return mime, base64.b64encode(image.read_bytes()).decode("ascii")
 
 
-def icon_file_for(path: Path) -> Path | None:
+def _encoded(image: Path) -> tuple[str, str]:
+    try:
+        st = image.stat()
+        return _encoded_cached(str(image), st.st_mtime_ns, st.st_size)
+    except OSError:
+        mime = mimetypes.guess_type(image.name)[0] or "image/png"
+        return mime, base64.b64encode(image.read_bytes()).decode("ascii")
+
+
+def icon_file_for(path: Path, dir_cache: dict[Path, set[str]] | None = None) -> Path | None:
     """話者のアイコンにする画像。無ければ None（同梱の絵を使う）。"""
     stem, here = speaker_stem(path), path.parent
     # A speaker may provide its UI icon in an ``icon`` directory.  Prefer it
@@ -129,7 +140,7 @@ def icon_file_for(path: Path) -> Path | None:
     # 画面で切り抜いたアイコン（tachie_store.py）があれば、それを使う
     candidates = [(here, stem + ".icon.png")]
     candidates += [(folder, name + ext) for folder, name in places for ext in _IMAGE_EXTENSIONS]
-    return next(_existing(candidates, 2_000_000), None)
+    return next(_existing(candidates, 2_000_000, dir_cache=dir_cache), None)
 
 
 @lru_cache(maxsize=256)
@@ -162,9 +173,9 @@ def _square_icon(image: str, _mtime_ns: int, _size: int) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
-def thumbnail_for(path: Path) -> tuple[str, str] | None:
+def thumbnail_for(path: Path, dir_cache: dict[Path, set[str]] | None = None) -> tuple[str, str] | None:
     """Find a raster icon/sidecar, falling back to the bundled default."""
-    image = icon_file_for(path)
+    image = icon_file_for(path, dir_cache=dir_cache)
     if image is not None:
         if image.name == speaker_stem(path) + ".icon.png":
             return "image/png", base64.b64encode(image.read_bytes()).decode("ascii")
@@ -177,7 +188,7 @@ def thumbnail_for(path: Path) -> tuple[str, str] | None:
 MOUTH_SHAPES = ("n", "a", "i", "u", "e", "o")
 
 
-def mouth_parts_for(path: Path) -> dict[str, str] | None:
+def mouth_parts_for(path: Path, dir_cache: dict[Path, set[str]] | None = None) -> dict[str, str] | None:
     """Find optional per-vowel mouth parts beside the portrait.
 
     Returns a shape -> base64 payload map, or None when nothing matches, so the
@@ -185,7 +196,7 @@ def mouth_parts_for(path: Path) -> dict[str, str] | None:
     """
     wanted = {shape: _sidecars(path, (f"_mouth_{shape}", f".mouth-{shape}", f"_mouth{shape}"))
               for shape in MOUTH_SHAPES}
-    found = set(_existing([c for candidates in wanted.values() for c in candidates], 2_000_000))
+    found = set(_existing([c for candidates in wanted.values() for c in candidates], 2_000_000, dir_cache=dir_cache))
     if not found:
         return None
     parts: dict[str, str] = {}
@@ -196,32 +207,31 @@ def mouth_parts_for(path: Path) -> dict[str, str] | None:
     return parts
 
 
-def mouth_open_thumbnail_for(path: Path) -> tuple[str, str] | None:
+def mouth_open_thumbnail_for(path: Path, dir_cache: dict[Path, set[str]] | None = None) -> tuple[str, str] | None:
     """Find an optional open-mouth sidecar using simple, portable names."""
-    image = next(_existing(_sidecars(path, ("_open", ".open", ".mouth-open", "_mouth")), 2_000_000), None)
+    image = next(_existing(_sidecars(path, ("_open", ".open", ".mouth-open", "_mouth")), 2_000_000, dir_cache=dir_cache), None)
     return _encoded(image) if image is not None else None
 
 
-def blink_thumbnail_for(path: Path) -> tuple[str, str] | None:
+def blink_thumbnail_for(path: Path, dir_cache: dict[Path, set[str]] | None = None) -> tuple[str, str] | None:
     """Find an optional blink/eyes-closed sidecar."""
     suffixes = ("_blink", ".blink", "_eyes-closed", ".eyes-closed", "_eye-close", ".eye-close", "_close", "_me")
-    image = next(_existing(_sidecars(path, suffixes), 2_000_000), None)
+    image = next(_existing(_sidecars(path, suffixes), 2_000_000, dir_cache=dir_cache), None)
     return _encoded(image) if image is not None else None
 
 
-def portrait_file_for(path: Path) -> Path | None:
+def portrait_file_for(path: Path, dir_cache: dict[Path, set[str]] | None = None) -> Path | None:
     """話者の立ち絵にする画像。無ければ None（同梱の絵を使う）。"""
     stem = speaker_stem(path)
-    return next(_existing([(path.parent, stem + ext) for ext in _IMAGE_EXTENSIONS], 8_000_000), None)
+    return next(_existing([(path.parent, stem + ext) for ext in _IMAGE_EXTENSIONS], 8_000_000, dir_cache=dir_cache), None)
 
 
-def portrait_for(path: Path) -> tuple[str, str] | None:
+def portrait_for(path: Path, dir_cache: dict[Path, set[str]] | None = None) -> tuple[str, str] | None:
     """Return the original portrait, or the bundled SVG icon when absent."""
-    image = portrait_file_for(path)
+    image = portrait_file_for(path, dir_cache=dir_cache)
     if image is None:
         return _fallback_icon()
-    mime = "image/png" if image.suffix.lower() == ".png" else (mimetypes.guess_type(image.name)[0] or "image/png")
-    return mime, base64.b64encode(image.read_bytes()).decode("ascii")
+    return _encoded(image)
 
 
 def credit_for(path: Path) -> str | None:

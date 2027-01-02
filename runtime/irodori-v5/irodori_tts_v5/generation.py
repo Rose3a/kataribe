@@ -27,13 +27,21 @@ def _crop_histories(
 ) -> list[torch.Tensor]:
     """Each row's most recent preceding audio, (frames, latent_dim), cropped so that
     history and target together stay within the training clip length."""
-    prefixes = [
-        x[m][-max_prefix_frames:]
-        for x, m in zip(batch["prefix_latent"], batch["prefix_mask"], strict=False)
-    ]
-    elapsed = batch["target_start"]
-    if any(int(start) < len(p) for start, p in zip(elapsed, prefixes, strict=False)):
-        raise ValueError("Original audio length is shorter than supplied prefix")
+    prefix_mask = batch["prefix_mask"]
+    prefix_latent = batch["prefix_latent"]
+    prefix_lens = prefix_mask.sum(dim=1).tolist()
+    elapsed = batch["target_start"].tolist()
+    prefixes: list[torch.Tensor] = []
+    for i, (x, m, plen, start) in enumerate(
+        zip(prefix_latent, prefix_mask, prefix_lens, elapsed, strict=False)
+    ):
+        if int(plen) == 0:
+            p = x[:0]
+        else:
+            p = x[m][-max_prefix_frames:]
+        if int(start) < len(p):
+            raise ValueError("Original audio length is shorter than supplied prefix")
+        prefixes.append(p)
     # A shorter target leaves room for more history. Crop only the encoder input.
     return [
         history[max(0, len(history) - (max_clip_frames - count)) :]

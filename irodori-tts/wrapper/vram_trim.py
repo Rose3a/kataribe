@@ -161,7 +161,7 @@ def park_on_demand(module, device):
 
 
 class _Swapped:
-    """module の重みを CPU（pinned）に置き、使うときだけ GPU に載せる。
+    """module の重みを CPU（pinned の連続バッファ）に置き、使うときだけ 1 回の転送で GPU に載せる。
 
     OnDemand の module.to() は戻すたびに CPU 側を作り直すが、こちらは CPU のコピーを持ち続け、
     戻すときは param.data を差し替えるだけにする（GPU→CPU のコピーが要らない）。
@@ -171,19 +171,36 @@ class _Swapped:
         self.device = device
         self.params = [p for m in modules for p in m.parameters() if _is_plain(p)]
         self.host = []
+        self._flat_host = None
+        self._slices = []
+        raw_bytes = sum(p.numel() * p.element_size() for p in self.params)
+        total_bytes = sum((p.numel() * p.element_size() + 255) & ~255 for p in self.params)
+        self.bytes = raw_bytes
+        if not self.params or total_bytes == 0:
+            return
+        flat = torch.empty(total_bytes, dtype=torch.uint8, device="cpu")
+        try:
+            flat = flat.pin_memory()
+        except RuntimeError:
+            pass
+        offset = 0
         for p in self.params:
-            data = p.data.cpu()
-            try:
-                data = data.pin_memory()
-            except RuntimeError:
-                pass
-            self.host.append(data)
-            p.data = data
-        self.bytes = sum(h.numel() * h.element_size() for h in self.host)
+            nbytes = p.numel() * p.element_size()
+            aligned = (nbytes + 255) & ~255
+            view = flat[offset : offset + nbytes].view(p.dtype).view(p.shape)
+            view.copy_(p.data.cpu())
+            self.host.append(view)
+            self._slices.append((offset, nbytes, p.dtype, p.shape))
+            p.data = view
+            offset += aligned
+        self._flat_host = flat
 
     def __enter__(self):
-        for p, h in zip(self.params, self.host):
-            p.data = h.to(self.device, non_blocking=True)
+        if self._flat_host is None:
+            return
+        flat_gpu = self._flat_host.to(self.device, non_blocking=True)
+        for p, (offset, nbytes, dtype, shape) in zip(self.params, self._slices):
+            p.data = flat_gpu[offset : offset + nbytes].view(dtype).view(shape)
 
     def __exit__(self, *exc):
         for p, h in zip(self.params, self.host):

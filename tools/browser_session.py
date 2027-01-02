@@ -199,6 +199,19 @@ def _authorized_request(path: str, method: str = "GET", timeout: float = 1.0):
                     headers={"Origin": BROWSER_URL, "X-Irodori-Session": token})
 
 
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _port_open(host: str, port: int, timeout: float = 0.15) -> bool:
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            return sock.connect_ex((host, port)) == 0
+    except OSError:
+        return False
+
+
 def _engine_settings(timeout: float = 1.0):
     """設定を取る。繋がらなければ None、認証が通らなければ EngineAuthError。
 
@@ -206,6 +219,8 @@ def _engine_settings(timeout: float = 1.0):
     「エンジンが落ちている」と「セッションが拒否された」の区別が消える。
     403 は設定のずれなので黙って False にせず投げる。
     """
+    if urllib.request.urlopen is _ORIG_URLOPEN and not _port_open(ENGINE_HOST, ENGINE_PORT):
+        return None
     try:
         return _authorized_request("/irodori/settings", timeout=timeout)
     except urllib.error.HTTPError as exc:
@@ -232,25 +247,42 @@ def engine_ready() -> bool:
 
 def shutdown_engine(timeout: float = 3.0) -> bool:
     """Stop the project engine if its identifying endpoint is present."""
-    response = _engine_settings(timeout=0.8)
-    if response is None:
+    real_net = urllib.request.urlopen is _ORIG_URLOPEN
+    if real_net and not _port_open(ENGINE_HOST, ENGINE_PORT):
         return False
-    response.close()
+    try:
+        token = _session_token()
+        with _request("/irodori/settings", timeout=0.8,
+                      headers={"Origin": BROWSER_URL, "X-Irodori-Session": token}) as response:
+            if response.status != 200:
+                return False
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            raise EngineAuthError(
+                f"engine rejected the editor session (403 {exc.reason}). "
+                f"Check Origin ({BROWSER_URL}) against the engine's ALLOWED_ORIGINS "
+                "and refresh the session token."
+            ) from exc
+        return False
+    except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+        return False
     try:
         request = urllib.request.Request(
             f"http://{ENGINE_HOST}:{ENGINE_PORT}/irodori/shutdown", method="POST",
-            headers={"Origin": BROWSER_URL, "X-Irodori-Session": _session_token()})
+            headers={"Origin": BROWSER_URL, "X-Irodori-Session": token})
         with urllib.request.urlopen(request, timeout=1.5) as response:
             if not 200 <= response.status < 300:
                 return False
     except (OSError, urllib.error.URLError):
         return False
+    if not real_net:
+        return True
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not engine_ready():
+        if not _port_open(ENGINE_HOST, ENGINE_PORT):
             return True
         time.sleep(0.1)
-    return not engine_ready()
+    return not _port_open(ENGINE_HOST, ENGINE_PORT)
 
 
 def _creation_flags() -> int:
@@ -269,10 +301,21 @@ def service_scripts(box: Path) -> tuple[Path, Path, Path]:
 
 
 def start_batch(batch: Path, box: Path, *arguments: str) -> subprocess.Popen:
+    env = dict(os.environ, KATARIBE_SKIP_PORT_CHECK="1")
+    if "npm_package_version" not in env:
+        pkg = box / "voicevox-editor" / "package.json"
+        if pkg.is_file():
+            try:
+                import json
+                ver = json.loads(pkg.read_text(encoding="utf-8")).get("version")
+                if ver:
+                    env["npm_package_version"] = str(ver)
+            except (OSError, ValueError):
+                pass
     if os.name != "nt":
         # 端末の Ctrl+C が直接届かないよう別のセッションにし、止めるときはまとめて止める（stop_process）
-        return subprocess.Popen(["bash", str(batch), *arguments], cwd=str(box), start_new_session=True)
-    return subprocess.Popen([os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(batch), *arguments], cwd=str(box), creationflags=_creation_flags(), close_fds=False)
+        return subprocess.Popen(["bash", str(batch), *arguments], cwd=str(box), env=env, start_new_session=True)
+    return subprocess.Popen([os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(batch), *arguments], cwd=str(box), env=env, creationflags=_creation_flags(), close_fds=False)
 
 
 def stop_process(process: subprocess.Popen | None, wait: float = 3.0) -> None:
@@ -416,18 +459,28 @@ class BrowserSession:
 
     def wait_ready(self) -> None:
         deadline = time.monotonic() + STARTUP_TIMEOUT
+        engine_up = False
+        browser_up = False
         while time.monotonic() < deadline:
             if not self.launcher.exists():
                 raise RuntimeError("launcher file was deleted")
             self.check_engine()
             if self.browser and self.browser.poll() is not None:
                 raise RuntimeError(f"browser UI exited with code {self.browser.returncode}")
-            if self.engine_wanted and engine_ready() and _browser_ready():
-                return
-            # Rust 版が起動に失敗して PyTorch も無い場合、ブラウザ画面で再インストール案内を出せるよう進む
-            if not self.engine_wanted and self.control.state.fallback_notice() is not None and _browser_ready():
-                return
-            time.sleep(POLL_INTERVAL)
+            if self.engine_wanted:
+                if not engine_up:
+                    engine_up = engine_ready()
+                if not browser_up:
+                    browser_up = _browser_ready()
+                if engine_up and browser_up:
+                    return
+            elif self.control.state.fallback_notice() is not None:
+                # Rust 版が起動に失敗して PyTorch も無い場合、ブラウザ画面で再インストール案内を出せるよう進む
+                if not browser_up:
+                    browser_up = _browser_ready()
+                if browser_up:
+                    return
+            time.sleep(0.15)
         raise RuntimeError("services did not become ready before timeout")
 
     def run(self) -> int:

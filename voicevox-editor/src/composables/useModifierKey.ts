@@ -10,41 +10,75 @@ import { isMac } from "@/helpers/platform";
 
 type Target = EventTarget & GlobalEventHandlers;
 
+type SharedKeyState = {
+  isActive: Ref<boolean>;
+  refCount: number;
+  onKeydown: (e: KeyboardEvent) => void;
+  onKeyup: (e: KeyboardEvent) => void;
+  onBlur: () => void;
+};
+
+// Share a single set of DOM listeners per (target, key) across all mounted AudioCells.
+const sharedKeyStates = new WeakMap<Target, Map<string, SharedKeyState>>();
+
+function getSharedKeyState(target: Target, key: string): SharedKeyState {
+  let byKey = sharedKeyStates.get(target);
+  if (byKey == undefined) {
+    byKey = new Map();
+    sharedKeyStates.set(target, byKey);
+  }
+  let entry = byKey.get(key);
+  if (entry == undefined) {
+    const isActive = ref(false);
+    entry = {
+      isActive,
+      refCount: 0,
+      onKeydown: (e: KeyboardEvent) => {
+        if (e.key === key) {
+          isActive.value = true;
+        }
+      },
+      onKeyup: (e: KeyboardEvent) => {
+        if (e.key === key) {
+          isActive.value = false;
+        }
+      },
+      onBlur: () => {
+        isActive.value = false;
+      },
+    };
+    byKey.set(key, entry);
+  }
+  return entry;
+}
+
 const useCreateUseKey = (
   key: string,
   _target: MaybeRefOrGetter<Target> = window,
 ): Ref<boolean> => {
   const target = toValue(_target);
-
-  const isActive = ref(false);
-
-  const onKeydown = (e: KeyboardEvent) => {
-    if (e.key === key) {
-      isActive.value = true;
-    }
-  };
-  const onKeyup = (e: KeyboardEvent) => {
-    if (e.key === key) {
-      isActive.value = false;
-    }
-  };
-  const onBlur = () => {
-    isActive.value = false;
-  };
+  const entry = getSharedKeyState(target, key);
 
   onMounted(() => {
-    target.addEventListener("keydown", onKeydown);
-    target.addEventListener("keyup", onKeyup);
-    target.addEventListener("blur", onBlur);
+    if (entry.refCount === 0) {
+      target.addEventListener("keydown", entry.onKeydown);
+      target.addEventListener("keyup", entry.onKeyup);
+      target.addEventListener("blur", entry.onBlur);
+    }
+    entry.refCount++;
   });
 
   onUnmounted(() => {
-    target.removeEventListener("keydown", onKeydown);
-    target.removeEventListener("keyup", onKeyup);
-    target.removeEventListener("blur", onBlur);
+    entry.refCount = Math.max(0, entry.refCount - 1);
+    if (entry.refCount === 0) {
+      target.removeEventListener("keydown", entry.onKeydown);
+      target.removeEventListener("keyup", entry.onKeyup);
+      target.removeEventListener("blur", entry.onBlur);
+      entry.isActive.value = false;
+    }
   });
 
-  return isActive;
+  return entry.isActive;
 };
 
 /** Shiftキーが押されているかどうかを返す */

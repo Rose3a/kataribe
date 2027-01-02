@@ -365,13 +365,18 @@ async function remove() {
 }
 
 watch(
-  () => [props.engineId, props.activeAudioKey],
+  () => props.engineId,
   () => {
-    status.value = "";
-    renaming.value = false;
     void loadVoices().catch(() => undefined);
   },
   { immediate: true },
+);
+watch(
+  () => props.activeAudioKey,
+  () => {
+    status.value = "";
+    renaming.value = false;
+  },
 );
 </script>
 

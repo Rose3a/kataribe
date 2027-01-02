@@ -42,6 +42,8 @@ export function partPictureFrame(
   };
 }
 
+let sampleCanvas: HTMLCanvasElement | undefined;
+
 /** いまの見た目のうち、口（目）だけを path に替えた絵の data URL。 */
 export function partPicture(
   document: TachieDocument,
@@ -59,22 +61,23 @@ export function partPicture(
   // 1 つだけ選ぶ形になっていない素材では、ほかの口（目）が重なったままになる
   for (const other of candidates)
     if (other.path !== path) visible.delete(other.path);
-  const canvas = window.document.createElement("canvas");
-  canvas.width = PICTURE_SIZE;
-  canvas.height = PICTURE_SIZE;
+  if (sampleCanvas == undefined) {
+    sampleCanvas = window.document.createElement("canvas");
+    sampleCanvas.width = PICTURE_SIZE;
+    sampleCanvas.height = PICTURE_SIZE;
+  }
+  const canvas = sampleCanvas;
   const context = canvas.getContext("2d");
   if (context == undefined) throw new Error("canvas が使えません");
+  context.clearRect(0, 0, PICTURE_SIZE, PICTURE_SIZE);
   context.imageSmoothingQuality = "high";
-  context.drawImage(
-    renderTachie(
-      document,
-      (item) => !item.isFlipVariant && visible.has(item.path),
-      frame,
-    ),
-    0,
-    0,
-    PICTURE_SIZE,
-    PICTURE_SIZE,
+  const rendered = renderTachie(
+    document,
+    (item) => !item.isFlipVariant && visible.has(item.path),
+    frame,
   );
+  context.drawImage(rendered, 0, 0, PICTURE_SIZE, PICTURE_SIZE);
+  rendered.width = 0;
+  rendered.height = 0;
   return canvas.toDataURL("image/png");
 }

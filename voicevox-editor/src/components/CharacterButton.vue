@@ -43,8 +43,10 @@
       transitionHide="none"
       :max-height="maxMenuHeight"
       @beforeShow="onMenuBeforeShow"
+      @hide="onMenuHide"
     >
-      <div v-if="characterInfos.length > 8" class="speaker-search">
+      <template v-if="menuOpen">
+        <div v-if="characterInfos.length > 8" class="speaker-search">
         <QInput
           v-model="speakerSearch"
           dense
@@ -286,6 +288,7 @@
           </QItem>
         </QVirtualScroll>
       </QList>
+      </template>
     </QMenu>
   </QBtn>
 </template>
@@ -435,7 +438,9 @@ const engineIcons = useEngineIcons(() => store.state.engineManifests);
 // speaker folders keep the established, flat list behaviour.
 const ROOT_FOLDER_TAB = "__irodori_root__";
 const activeFolder = ref(ROOT_FOLDER_TAB);
+const menuOpen = ref(false);
 const folderTabs = computed(() => {
+  if (!menuOpen.value) return [];
   const counts = new Map<string, number>();
   for (const characterInfo of props.characterInfos) {
     const folder = characterInfo.metas.irodoriFolder;
@@ -472,8 +477,10 @@ const hasUngroupedCharacters = computed(() =>
 );
 
 const visibleCharacterInfos = computed(() =>
-  // 探しているあいだは、フォルダをまたいで全員から選ぶ
-  searchWord.value !== ""
+  !menuOpen.value
+    ? []
+    : // 探しているあいだは、フォルダをまたいで全員から選ぶ
+      searchWord.value !== ""
     ? props.characterInfos.filter(({ metas }) =>
         `${metas.speakerName} ${metas.irodoriFolder ?? ""}`
           .normalize("NFKC")
@@ -572,6 +579,7 @@ const updateMenuHeight = () => {
 // Opening the menu again returns to the selected speaker's folder instead of
 // the top of one long list.  This is also useful after changing a line's voice.
 const onMenuBeforeShow = () => {
+  menuOpen.value = true;
   speakerSearch.value = "";
   const selectedFolder = selectedCharacter.value?.metas.irodoriFolder;
   const defaultFolder = hasUngroupedCharacters.value
@@ -583,6 +591,11 @@ const onMenuBeforeShow = () => {
       : defaultFolder;
   reassignSubMenuOpen(-1);
   updateMenuHeight();
+};
+
+const onMenuHide = () => {
+  menuOpen.value = false;
+  reassignSubMenuOpen.cancel();
 };
 </script>
 

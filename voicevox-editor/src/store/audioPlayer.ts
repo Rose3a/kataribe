@@ -120,23 +120,124 @@ export function getAudioDurationSeconds(): number {
   return audioDurationSeconds;
 }
 
+let currentObjectUrl: string | undefined;
+const envelopeCache = new WeakMap<
+  Blob,
+  Promise<{ levels: Float32Array; duration: number } | undefined>
+>();
+
+/** Fast-path PCM16 WAV parser for 20ms RMS envelope + duration without AudioContext. */
+function computePcm16Envelope(
+  buf: ArrayBuffer,
+): { levels: Float32Array; duration: number } | undefined {
+  if (buf.byteLength < 44) return undefined;
+  const view = new DataView(buf);
+  if (
+    view.getUint32(0, false) !== 0x52494646 ||
+    view.getUint32(8, false) !== 0x57415645
+  ) {
+    return undefined;
+  }
+  let offset = 12;
+  let audioFormat = 0;
+  let channels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+  let dataOffset = 0;
+  let dataSize = 0;
+  while (offset + 8 <= buf.byteLength) {
+    const id = view.getUint32(offset, false);
+    const size = view.getUint32(offset + 4, true);
+    if (id === 0x666d7420 && size >= 16 && offset + 24 <= buf.byteLength) {
+      audioFormat = view.getUint16(offset + 8, true);
+      channels = view.getUint16(offset + 10, true);
+      sampleRate = view.getUint32(offset + 12, true);
+      bitsPerSample = view.getUint16(offset + 22, true);
+    } else if (id === 0x64617461) {
+      dataOffset = offset + 8;
+      dataSize = Math.min(size, buf.byteLength - dataOffset);
+      break;
+    }
+    offset += 8 + size + (size % 2);
+  }
+  if (
+    audioFormat !== 1 ||
+    bitsPerSample !== 16 ||
+    channels < 1 ||
+    sampleRate <= 0 ||
+    dataSize <= 0
+  ) {
+    return undefined;
+  }
+  const totalSamples = Math.floor(dataSize / (2 * channels));
+  if (totalSamples <= 0) return undefined;
+  const samples = new Int16Array(buf, dataOffset, totalSamples * channels);
+  const windowSize = Math.max(1, Math.round(sampleRate * 0.02));
+  const frameCount = Math.ceil(totalSamples / windowSize);
+  const levels = new Float32Array(frameCount);
+  const scale = 1 / 32768;
+  for (let f = 0; f < frameCount; f++) {
+    const start = f * windowSize;
+    const end = Math.min(totalSamples, start + windowSize);
+    let sumSq = 0;
+    const count = end - start;
+    if (channels === 1) {
+      for (let i = start; i < end; i++) {
+        const s = samples[i] * scale;
+        sumSq += s * s;
+      }
+    } else {
+      for (let i = start; i < end; i++) {
+        const base = i * channels;
+        let mono = 0;
+        for (let c = 0; c < channels; c++) mono += samples[base + c];
+        const s = (mono / channels) * scale;
+        sumSq += s * s;
+      }
+    }
+    levels[f] = Math.sqrt(sumSq / count);
+  }
+  return { levels, duration: totalSamples / sampleRate };
+}
+
+function getOrComputeEnvelope(
+  blob: Blob,
+): Promise<{ levels: Float32Array; duration: number } | undefined> {
+  const cached = envelopeCache.get(blob);
+  if (cached != undefined) return cached;
+  const task = (async () => {
+    try {
+      const buf = await blob.arrayBuffer();
+      const fast = computePcm16Envelope(buf);
+      if (fast != undefined) return fast;
+      if (!window.AudioContext) return undefined;
+      let context: AudioContext | undefined;
+      try {
+        context = new AudioContext();
+        const audio = await context.decodeAudioData(buf.slice(0));
+        return {
+          levels: createVolumeEnvelope(audio),
+          duration: audio.duration,
+        };
+      } finally {
+        await context?.close().catch(() => undefined);
+      }
+    } catch {
+      return undefined;
+    }
+  })();
+  envelopeCache.set(blob, task);
+  return task;
+}
+
 async function prepareVolumeEnvelope(blob: Blob) {
   const version = ++envelopeVersion;
   volumeEnvelope = undefined;
   audioDurationSeconds = 0;
-  if (!window.AudioContext) return;
-  let context: AudioContext | undefined;
-  try {
-    context = new AudioContext();
-    const audio = await context.decodeAudioData(await blob.arrayBuffer());
-    if (version === envelopeVersion) {
-      volumeEnvelope = createVolumeEnvelope(audio);
-      audioDurationSeconds = audio.duration;
-    }
-  } catch {
-    // Unsupported audio can still play normally; leave the portrait closed.
-  } finally {
-    await context?.close().catch(() => undefined);
+  const result = await getOrComputeEnvelope(blob);
+  if (version === envelopeVersion && result != undefined) {
+    volumeEnvelope = result.levels;
+    audioDurationSeconds = result.duration;
   }
 }
 
@@ -179,7 +280,12 @@ export const audioPlayerStore = createPartialStore<AudioPlayerStoreTypes>({
     mutation(_, { audioBlob }: { audioBlob: Blob }) {
       playbackBlob.value = audioBlob;
       scheduledClock = undefined;
-      getAudioElement().src = URL.createObjectURL(audioBlob);
+      if (currentObjectUrl != undefined) {
+        URL.revokeObjectURL(currentObjectUrl);
+        currentObjectUrl = undefined;
+      }
+      currentObjectUrl = URL.createObjectURL(audioBlob);
+      getAudioElement().src = currentObjectUrl;
       void prepareVolumeEnvelope(audioBlob);
     },
   },

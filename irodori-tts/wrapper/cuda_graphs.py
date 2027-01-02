@@ -279,7 +279,9 @@ class GraphedCall:
         side.wait_stream(stream)
         with torch.cuda.stream(side):
             # Warm up outside the capture: lazy initialisation, cuBLAS handles.
-            for _ in range(2):
+            # After the first capture on this wrapper, a single warmup pass suffices.
+            warmup_runs = 2 if self.captures == 0 else 1
+            for _ in range(warmup_runs):
                 run()
         stream.wait_stream(side)
         graph = torch.cuda.CUDAGraph()
@@ -582,15 +584,23 @@ def _install_v5_continuation_project_context(model, kv_wrap: GraphedCall, log=No
         ))
         present = tuple(bool(v) for v in flags.tolist())
         if not present[4]:
-            return original(conditions)
+            try:
+                return original(conditions, _present=present)
+            except TypeError:
+                return original(conditions)
         t_len = int(conditions.text.shape[1])
+        spk_len = int(conditions.speaker.shape[1])
         v_len = int(conditions.voice.shape[1])
         s_len = int(conditions.style.shape[1])
         t_b = _bucket_len(t_len, _TEXT_BUCKETS)
+        spk_b = _bucket_len(spk_len, (16, 64, 128, 256, 384)) if present[1] else 1
         v_b = _bucket_len(v_len, _CAPTION_BUCKETS) if present[2] else 1
         s_b = _bucket_len(s_len, _CAPTION_BUCKETS) if present[3] else 1
         text_in = F.pad(conditions.text, (0, 0, 0, t_b - t_len)) if t_b > t_len else conditions.text
-        spk_in = conditions.speaker if present[1] else conditions.speaker[:, :1]
+        spk_in = (
+            (F.pad(conditions.speaker, (0, 0, 0, spk_b - spk_len)) if spk_b > spk_len else conditions.speaker)
+            if present[1] else conditions.speaker[:, :1]
+        )
         voice_in = (
             (F.pad(conditions.voice, (0, 0, 0, v_b - v_len)) if v_b > v_len else conditions.voice)
             if present[2] else conditions.voice[:, :1]
@@ -620,7 +630,10 @@ def _install_v5_continuation_project_context(model, kv_wrap: GraphedCall, log=No
         result = []
         for layer, (kp, vp) in zip(static_layers, prefix_kvs):
             kt, vt = layer[0][:, :t_len], layer[1][:, :t_len]
-            ks, vs = (layer[2], layer[3]) if present[1] else (spk_zeros, spk_zeros)
+            ks, vs = (
+                (layer[2][:, :spk_len], layer[3][:, :spk_len])
+                if present[1] else (spk_zeros, spk_zeros)
+            )
             kv_c, vv_c = (
                 (layer[4][:, :v_len], layer[5][:, :v_len]) if present[2] else (voice_zeros, voice_zeros)
             )
@@ -753,7 +766,7 @@ def install(model, log=None):
                 if tail_wrap is not None:
                     wrappers['duration_tail'] = tail_wrap
         if hasattr(model, '_project_context_static'):
-            kv_wrap = GraphedCall(model._project_context_static, 'v5_context_kv', max_graphs=8, log=log)
+            kv_wrap = GraphedCall(model._project_context_static, 'v5_context_kv', max_graphs=16, log=log)
             model._project_context_static = kv_wrap
             prefix_kv_wrap = _install_v5_continuation_project_context(model, kv_wrap, log=log)
             wrappers['context_kv'] = kv_wrap

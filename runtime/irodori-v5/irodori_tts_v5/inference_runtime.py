@@ -22,6 +22,7 @@ import hashlib
 import math
 import secrets
 import threading
+import time
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -48,6 +49,7 @@ from .config import ModelConfig
 from .dataset import pad_latents
 from .devices import (
     default_runtime_device,
+    AsyncTimer,
     elapsed_seconds,
     list_available_runtime_devices,
     list_available_runtime_precisions,
@@ -393,7 +395,7 @@ class InferenceRuntime:
         check_batch_compatible(requests, tag_scale=tag_scale)
 
         plans = [self._plan_request(req, log_fn=log) for req in requests]
-        started = start_timer(self.model_device, self.codec_device)
+        started = time.perf_counter()
         lora_messages: list[str] = []
         lora_timings: list[tuple[str, float]] = []
         with (
@@ -555,21 +557,21 @@ class InferenceRuntime:
         """Token ids and mask, (candidates, tokens), of the new text alone. The Duration
         Predictor reads them: the model is conditioned on ``original_text + text``, but
         only the new part is generated."""
-        start = start_timer(self.model_device)
+        start = time.perf_counter()
         text_ids, text_mask = encode_strict(
             self.tokenizer,
             [plan.normalized_text.strip()] * plan.num_candidates,
             plan.max_text_len,
             "text",
         )
-        _record_stage([plan], "tokenize_text", elapsed_seconds(start, self.model_device), log_fn)
+        _record_stage([plan], "tokenize_text", time.perf_counter() - start, log_fn)
         return text_ids.to(self.model_device), text_mask.to(self.model_device)
 
     def _load_speaker(self, plan: RequestPlan, *, log_fn: LogFn) -> dict[str, torch.Tensor | None]:
         """The speaker condition of every candidate: a Speaker Inversion embedding
         (``speaker_state`` / ``speaker_mask``) or a reference latent (``ref_latent`` /
         ``ref_mask``, fully masked without a speaker)."""
-        start = start_timer(self.model_device, self.codec_device)
+        start = AsyncTimer(self.model_device, self.codec_device)
         first_new_message = len(plan.messages)
         speaker_state, speaker_mask = self._load_speaker_embedding_condition(
             req=plan.req, batch_size=plan.num_candidates, messages=plan.messages
@@ -582,7 +584,7 @@ class InferenceRuntime:
                 messages=plan.messages,
                 uses_speaker=plan.uses_speaker,
             )
-        seconds = elapsed_seconds(start, self.model_device, self.codec_device)
+        seconds = start.elapsed()
         plan.stage_timings.append(("prepare_reference", seconds))
         for msg in plan.messages[first_new_message:]:
             log_fn(msg)
@@ -795,7 +797,7 @@ class InferenceRuntime:
         log_fn: LogFn,
     ) -> tuple[int, int]:
         hop_length = self._hop_length
-        start = start_timer(self.model_device)
+        start = AsyncTimer(self.model_device)
         # Same conditions as for generation, but only the new text.
         cond_batch = plan.condition_batch
         rows = int(new_text_ids.shape[0])
@@ -805,6 +807,9 @@ class InferenceRuntime:
             "text_mask": new_text_mask,
         }
         same_text = (
+            new_text_ids is cond_batch["text_ids"]
+            and new_text_mask is cond_batch["text_mask"]
+        ) or (
             new_text_ids.shape == cond_batch["text_ids"].shape
             and bool(torch.equal(new_text_ids, cond_batch["text_ids"]))
             and bool(torch.equal(new_text_mask, cond_batch["text_mask"]))
@@ -914,7 +919,7 @@ class InferenceRuntime:
         # The minimum and maximum can fall inside the same codec frame.
         if max_samples is not None:
             target_samples = min(target_samples, max_samples)
-        seconds = elapsed_seconds(start, self.model_device)
+        seconds = start.elapsed()
         plan.stage_timings.append(("predict_duration", seconds))
         msg = (
             f"info: predicted duration frames={predicted_frames:.1f}, "
@@ -946,7 +951,7 @@ class InferenceRuntime:
         guidance = replace(
             first.guidance, scale_tag=DEFAULT_TAG_SCALE if tag_scale is None else tag_scale
         )
-        start = start_timer(self.model_device)
+        start = AsyncTimer(self.model_device)
         batch = {
             key: _right_pad_cat([plan.condition_batch[key] for plan in plans])
             for key in first.condition_batch
@@ -987,7 +992,7 @@ class InferenceRuntime:
             preencoded_untagged=preencoded_untagged,
         )
         stage = "sample_meanflow" if self.is_meanflow else "sample_rf"
-        _record_stage(plans, stage, elapsed_seconds(start, self.model_device), log_fn)
+        _record_stage(plans, stage, start.elapsed(), log_fn)
         return latents
 
     # --------------------------------------------------------------------- 4. finishing
@@ -1003,13 +1008,13 @@ class InferenceRuntime:
     ) -> SamplingResult:
         """Turn the generated latents of a plan, (candidates, frames, latent_dim), into its
         result. ``started`` is the ``start_timer`` value of the whole call."""
-        start = start_timer(self.model_device, self.codec_device)
+        start = AsyncTimer(self.model_device, self.codec_device)
         target_latents = latents[:, : plan.target_frames]
         audios, kept_latents, hit_cutoff, tail_sil = self._decode_candidates(plan, target_latents)
         _record_stage(
             [plan],
             "decode_latent",
-            elapsed_seconds(start, self.model_device, self.codec_device),
+            start.elapsed(),
             log_fn,
             detail=f" ({plan.decode_mode})",
         )
@@ -1041,14 +1046,14 @@ class InferenceRuntime:
             retry_latents = self._generate(
                 [plan], tag_scale=tag_scale, step_callback=None, log_fn=log_fn
             )
-            retry_decode_start = start_timer(self.model_device, self.codec_device)
+            retry_decode_start = AsyncTimer(self.model_device, self.codec_device)
             audios, kept_latents, hit_cutoff, tail_sil = self._decode_candidates(
                 plan, retry_latents[:, : plan.target_frames]
             )
             _record_stage(
                 [plan],
                 "decode_latent_retry",
-                elapsed_seconds(retry_decode_start, self.model_device, self.codec_device),
+                retry_decode_start.elapsed(),
                 log_fn,
                 detail=f" ({plan.decode_mode})",
             )
@@ -1056,12 +1061,12 @@ class InferenceRuntime:
         if bool(plan.req.watermark):
             watermarker = self._ensure_watermarker()
             if watermarker.ready:
-                start = start_timer(self.codec_device)
+                wm_start = AsyncTimer(self.codec_device)
                 audios = watermarker.encode_batch(audios, sample_rate=int(self.codec.sample_rate))
                 _record_stage(
                     [plan],
                     "silentcipher_watermark",
-                    elapsed_seconds(start, self.codec_device),
+                    wm_start.elapsed(),
                     log_fn,
                 )
             else:
@@ -1072,7 +1077,7 @@ class InferenceRuntime:
                 plan.messages.append(msg)
                 log_fn(msg)
 
-        total_to_decode = elapsed_seconds(started, self.model_device, self.codec_device)
+        total_to_decode = time.perf_counter() - started
         log_fn(f"[runtime] total_to_decode: {total_to_decode:.3f} s")
         return SamplingResult(
             audio=audios[0],
@@ -1116,10 +1121,25 @@ class InferenceRuntime:
         """Decode each candidate and cut it to its length: one (1, samples) tensor each,
         plus the corresponding trimmed latent (frames, latent_dim) on CPU, and whether the
         first candidate hit the frame ceiling without flattening while still speaking."""
+        sr = int(self.codec.sample_rate)
+        hop = self._hop_length
+        # Find each candidate's flattening point BEFORE running the vocoder so flat
+        # trailing frames are not decoded just to be discarded. Keep a 10-frame right
+        # context margin so the waveform at the cut boundary matches a full decode.
+        kept_samples_list = [self._kept_samples(plan, latent) for latent in latents]
+        margin = 10
+        needed_frames_list = [
+            max(1, min(int(latent.shape[0]), math.ceil(ks / hop) + margin))
+            for latent, ks in zip(latents, kept_samples_list, strict=True)
+        ]
         if plan.decode_mode == "batch":
-            decoded = iter(self._decode(plan, latents))
+            max_needed = max(needed_frames_list) if needed_frames_list else int(latents.shape[1])
+            decoded = iter(self._decode(plan, latents[:, :max_needed]))
         else:
-            decoded = (self._decode(plan, latents[i : i + 1])[0] for i in range(len(latents)))
+            decoded = (
+                self._decode(plan, latents[i : i + 1, : needed_frames_list[i]])[0]
+                for i in range(len(latents))
+            )
         audios: list[torch.Tensor] = []
         kept_latents: list[torch.Tensor] = []
         gap_max = plan.req.continuation_gap_max
@@ -1127,15 +1147,14 @@ class InferenceRuntime:
         continues = plan.history_latent is not None and len(plan.history_latent) > 0
         trim_cont_lead = gap_max is not None and continues
         trim_cont_tail = tail_max is not None and continues and plan.manual_seconds is None
-        sr = int(self.codec.sample_rate)
-        hop = self._hop_length
         fps = sr / float(hop)
         prev_tail = max(0.0, float(plan.req.continuation_tail_seconds))
         tail_threshold = max(0.0, float(plan.req.continuation_retry_tail_threshold))
         hit_cutoff = False
         first_tail_sil = 0.0
-        for idx, (audio, latent) in enumerate(zip(decoded, latents, strict=True)):
-            kept_samples = self._kept_samples(plan, latent)
+        for idx, (audio, latent, kept_samples) in enumerate(
+            zip(decoded, latents, kept_samples_list, strict=True)
+        ):
             trimmed_early = kept_samples < plan.target_samples
             audio = audio[:, :kept_samples]
             if idx == 0:

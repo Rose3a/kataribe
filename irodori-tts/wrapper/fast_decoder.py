@@ -87,22 +87,65 @@ class FastDecoder(nn.Module):
             x = layer(x, cos, sin, mask)
         return m.head(m.norm(x))
 
+    def _envelope(self, count: int, size: int, device: torch.device) -> torch.Tensor:
+        trim = (self.n_fft - self.hop) // 2
+        length = size - 2 * trim
+        cache = getattr(self, "_env_cache", None)
+        if cache is None:
+            cache = self._env_cache = {}
+        key = (device, count)
+        env = cache.get(key)
+        if env is not None:
+            return env
+        # For n_fft == 4 * hop, the interior Hann-squared overlap-add sum is a constant 1.5.
+        if self.n_fft == 4 * self.hop and length > 2 * self.n_fft:
+            fold = dict(output_size=(1, size), kernel_size=(1, self.n_fft), stride=(1, self.hop))
+            edge_key = (device, "edge")
+            edge = cache.get(edge_key)
+            if edge is None:
+                e_count = max(8, 2 * (self.n_fft // self.hop))
+                e_size = (e_count - 1) * self.hop + self.n_fft
+                e_fold = dict(output_size=(1, e_size), kernel_size=(1, self.n_fft), stride=(1, self.hop))
+                full_e = F.fold(self.window.square().expand(1, e_count, -1).transpose(1, 2), **e_fold)[0, 0, 0]
+                full_e = full_e[trim:e_size - trim]
+                edge = (full_e[:self.n_fft].contiguous(), full_e[-self.n_fft:].contiguous())
+                cache[edge_key] = edge
+            env = torch.full((length,), float(edge[0][-1].item()), device=device, dtype=self.window.dtype)
+            env[:self.n_fft] = edge[0]
+            env[-self.n_fft:] = edge[1]
+        else:
+            fold = dict(output_size=(1, size), kernel_size=(1, self.n_fft), stride=(1, self.hop))
+            env = F.fold(self.window.square().expand(1, count, -1).transpose(1, 2), **fold)[0, 0, 0]
+            env = env[trim:size - trim].contiguous()
+        if len(cache) > 16:
+            cache.clear()
+        cache[key] = env
+        return env
+
     def synthesize(self, head: torch.Tensor) -> torch.Tensor:
         """Inverse STFT of ``head`` at 48 kHz, with the framing of ``LFMDecoder._istft``."""
         m = self.lfm
-        log_mag, phase = head.float().transpose(1, 2).chunk(2, dim=1)
+        log_mag, phase = head.float().chunk(2, dim=-1)
         spec = torch.polar(log_mag.clamp(max=m.max_log_magnitude).exp(), phase)
         # irfft reads only the real part of the last bin and counts it once; inside a longer
         # spectrum it stands for a pair, hence the half.
-        spec = torch.cat((spec[:, :-1], (spec[:, -1:].real * 0.5).to(spec.dtype)), dim=1)
-        batch, _, count = spec.shape
-        frames = torch.fft.irfft(spec, self.n_fft, dim=1) * self.ratio * self.window[None, :, None]
+        spec = torch.cat((spec[..., :-1], (spec[..., -1:].real * 0.5).to(spec.dtype)), dim=-1)
+        batch, count, bins = spec.shape
+        # Pad count to a multiple of 64 and run irfft on contiguous dim=-1 to reuse cuFFT plans.
+        fft_rows = 64
+        padded = ((count + fft_rows - 1) // fft_rows) * fft_rows if spec.is_cuda else count
+        if padded > count:
+            spec = F.pad(spec, (0, 0, 0, padded - count))
+        frames = torch.fft.irfft(spec, self.n_fft, dim=-1)
+        if padded > count:
+            frames = frames[:, :count]
+        frames = (frames * (self.ratio * self.window)).transpose(1, 2).contiguous()
         size = (count - 1) * self.hop + self.n_fft
         fold = dict(output_size=(1, size), kernel_size=(1, self.n_fft), stride=(1, self.hop))
         audio = F.fold(frames, **fold)[:, 0, 0]
-        envelope = F.fold(self.window.square().expand(1, count, -1).transpose(1, 2), **fold)[0, 0, 0]
         trim = (self.n_fft - self.hop) // 2
-        audio = audio[:, trim:size - trim] / envelope[trim:size - trim]
+        envelope = self._envelope(count, size, audio.device)
+        audio = audio[:, trim:size - trim] / envelope
         return soft_limit(audio.unsqueeze(1) * m.output_gain)
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:

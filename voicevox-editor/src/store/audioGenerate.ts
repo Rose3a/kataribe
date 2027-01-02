@@ -79,6 +79,10 @@ function trimAudioCache() {
   }
 }
 
+export function hasCachedAudio(id: string): boolean {
+  return audioBlobCache.has(id);
+}
+
 function getCachedAudio(id: string): Blob | undefined {
   const blob = audioBlobCache.get(id);
   if (blob != undefined) {
@@ -130,14 +134,30 @@ export function forgetLineAudio(audioKey: AudioKey) {
   }
 }
 
-/** リアクティブに直前行の採用音声 ID を取得する（UI で続き生成のズレ検知に使う）。 */
+/** リアクティブに直前行の採用音声 ID を取得する（UI で続き生成のズレ検知に使う）。LRU 順は変えない。 */
 export function currentPreviousLineContextId(
   state: AudioStoreState,
   audioKey: AudioKey,
 ): string | undefined {
   // リアクティブ依存を登録する
   void lineAudioContextVersion.value;
-  return previousLineContext(state, audioKey)?.id;
+  if (!irodoriBlockwise.value) return undefined;
+  const index = state.audioKeys.indexOf(audioKey);
+  if (index <= 0) return undefined;
+  const previousKey = state.audioKeys[index - 1];
+  const current = state.audioItems[audioKey];
+  const previous = state.audioItems[previousKey];
+  if (
+    current == undefined ||
+    previous == undefined ||
+    previous.morphingInfo != undefined ||
+    previous.voice.engineId !== current.voice.engineId ||
+    previous.voice.styleId !== current.voice.styleId
+  )
+    return undefined;
+  const id = lastAudioIds.get(previousKey);
+  if (id == undefined || !audioBlobCache.has(id)) return undefined;
+  return id;
 }
 
 /**
@@ -204,10 +224,21 @@ export function nextLineText(
   return text === "" ? undefined : text;
 }
 
+const contextAudioCache = new WeakMap<
+  Blob,
+  Promise<{ dataUrl: string }>
+>();
+
 async function contextAudio(context: IrodoriLineContext | undefined) {
   if (context == undefined) return undefined;
-  const bytes = new Uint8Array(await context.blob.arrayBuffer());
-  return { dataUrl: `data:audio/wav;base64,${await toBase64(bytes)}` };
+  const cached = contextAudioCache.get(context.blob);
+  if (cached != undefined) return cached;
+  const task = (async () => {
+    const bytes = new Uint8Array(await context.blob.arrayBuffer());
+    return { dataUrl: `data:audio/wav;base64,${await toBase64(bytes)}` };
+  })();
+  contextAudioCache.set(context.blob, task);
+  return task;
 }
 
 type Instance = {
@@ -604,13 +635,15 @@ async function generateUniqueIdAndQuery(
   /** 次のセリフも読んで生成するときの、次のセリフの文。 */
   nextText?: string,
 ): Promise<[string, EditorAudioQuery | undefined, string]> {
-  audioItem = JSON.parse(JSON.stringify(audioItem)) as AudioItem;
-  const audioQuery = audioItem.query;
-  if (audioQuery != undefined) {
-    audioQuery.outputSamplingRate =
-      state.engineSettings[audioItem.voice.engineId].outputSamplingRate;
-    audioQuery.outputStereo = state.savingSetting.outputStereo;
-  }
+  const audioQuery =
+    audioItem.query != undefined
+      ? {
+          ...audioItem.query,
+          outputSamplingRate:
+            state.engineSettings[audioItem.voice.engineId].outputSamplingRate,
+          outputStereo: state.savingSetting.outputStereo,
+        }
+      : undefined;
 
   const irodoriWithoutSeed = normalizeIrodoriWithoutSeed(audioItem.irodori);
   const conditionParts = [
@@ -627,7 +660,7 @@ async function generateUniqueIdAndQuery(
     ...(nextText != undefined ? [{ nextText }] : []),
   ];
   const conditionKey = await generateTempUniqueId(conditionParts);
-  const id = await generateTempUniqueId([...conditionParts, { effectiveSeed }]);
+  const id = await generateTempUniqueId([conditionKey, { effectiveSeed }]);
   return [id, audioQuery, conditionKey];
 }
 

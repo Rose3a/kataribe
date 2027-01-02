@@ -62,7 +62,7 @@ Copy-Item -LiteralPath (Join-Path $editorDir 'IRODORI_EDITOR.md') -Destination (
 # Runtime files come from git so that new modules are picked up automatically and
 # local experiments, caches and tests stay out. Development-only files are skipped.
 $include = '^(LICENSE|LICENSES\.md|setup\.bat|bat/|irodori-tts/|runtime/|licenses/|models/|speakers/|tools/|voicevox-editor/public/[^/]*licenses\.json$)'
-$exclude = '^(irodori-tts/tests/|tools/(linux/|Launcher\.cs|build_portable_zip\.ps1|build_english_dictionary\.py|bench_[^/]*|test_[^/]*|setup_colab\.sh|release/)|models/\.gitattributes$)'
+$exclude = '^(irodori-tts/tests/|bat/verify\.bat$|bat/rebuild_and_open_editor\.bat$|tools/(linux/|Launcher\.cs|build_portable_zip\.ps1|build_english_dictionary\.py|bench_[^/]*|test_[^/]*|verify[^/]*|setup_colab\.sh|release/)|models/\.gitattributes$)'
 $files = @(& git -C $box -c core.quotepath=false ls-files) | Where-Object { $_ -match $include -and $_ -notmatch $exclude }
 if ($LASTEXITCODE -ne 0 -or !$files.Count) { throw 'git ls-files failed.' }
 foreach ($file in $files) {
@@ -92,6 +92,7 @@ Write-Host '[4/5] Checking the layout...' -ForegroundColor Cyan
 foreach ($required in @('kataribe.exe','START_HERE.bat','setup.bat','tools\setup.ps1','tools\prepare.py',
                          'editor\kataribe.exe','editor\irodori-engine.exe','editor\irodori-engine-path.txt',
                          'irodori-tts\wrapper\editor_engine.py','runtime\trt-lab\repo\irodori_tts\model.py',
+                         'runtime\irodori-v5\irodori_tts_v5\model.py','irodori-tts\wrapper\data\cmudict.txt.gz',
                          'speakers\tsukuyomi\tsukuyomi.speaker.safetensors')) {
     if (!(Test-Path -LiteralPath (Join-Path $stage $required))) { throw "Missing from the package: $required" }
 }

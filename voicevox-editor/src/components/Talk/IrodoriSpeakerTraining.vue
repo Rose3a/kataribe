@@ -1524,15 +1524,27 @@ function pickSettings(params: TrainRequest): Settings {
 
 let wasRunning = false;
 let firstPoll = true;
+let pollInFlight = false;
+let lastStatusJson = "";
+let disposed = false;
+
 async function poll() {
+  if (pollInFlight) return;
+  pollInFlight = true;
   now.value = Date.now() / 1000;
   try {
     const value = await fetchSpeakerTrainStatus(props.endpoint);
-    status.value = value;
+    const json = JSON.stringify(value);
+    if (json !== lastStatusJson) {
+      lastStatusJson = json;
+      status.value = value;
+    }
     if (firstPoll && value.params && value.state !== "idle")
       restoreFromParams(value.params);
     firstPoll = false;
-    if (wasRunning && value.state === "done") {
+    const finished = wasRunning && value.state === "done";
+    wasRunning = value.state === "running";
+    if (finished) {
       // 新しい話者を一覧に出す（エンジンは学習の終わりに一覧を作り直している）
       try {
         await refreshIrodoriSpeakers(props.endpoint);
@@ -1542,10 +1554,19 @@ async function poll() {
       }
       void loadOptions();
     }
-    wasRunning = value.state === "running";
   } catch {
     // エンジンの再起動中など。次の問い合わせで戻る
+  } finally {
+    pollInFlight = false;
+    schedulePoll();
   }
+}
+
+function schedulePoll() {
+  if (disposed) return;
+  if (timer) clearTimeout(timer);
+  const delay = status.value?.state === "running" ? 1500 : 10000;
+  timer = setTimeout(() => void poll(), delay);
 }
 
 async function start() {
@@ -1565,6 +1586,8 @@ async function start() {
     });
     wasRunning = true;
     hoverStep.value = null;
+    lastStatusJson = JSON.stringify(status.value);
+    schedulePoll();
   } catch (cause) {
     error.value = message(cause);
   } finally {
@@ -1618,19 +1641,20 @@ watch(compareName, async (value) => {
 });
 watch(learnSpeed, () => (notice.value = ""));
 
-let timer: ReturnType<typeof setInterval> | undefined;
+let timer: ReturnType<typeof setTimeout> | undefined;
 onMounted(() => {
   void loadOptions();
   void poll();
-  timer = setInterval(() => void poll(), 1500);
 });
 onUnmounted(() => {
-  if (timer) clearInterval(timer);
+  disposed = true;
+  if (timer) clearTimeout(timer);
 });
 watch(
   () => props.endpoint,
   () => {
     firstPoll = true;
+    lastStatusJson = "";
     void loadOptions();
     void poll();
   },

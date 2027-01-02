@@ -18,8 +18,10 @@ import io
 import struct
 import threading
 from collections import OrderedDict
+from typing import TYPE_CHECKING
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 # 30 秒の latent でも 750 × 32 の float32（約 96KB）。数十件なら数 MB で済む。
 DEFAULT_LIMIT = 64
@@ -103,16 +105,26 @@ def trailing_silence_seconds(wav: bytes, floor_db: float = -40.0) -> float:
     """前のセリフの末尾の無音の長さ（秒）。続きの行との間を測るのに使う（runtime の
     leading_silence_seconds と同じく、10ms ごとの RMS が最大より floor_db 下回る間を無音とみなす）。"""
     import numpy as np
-    pcm = _read_pcm16(wav)
-    if pcm is None:
-        return 0.0
-    samples, rate = pcm
+    span = _plain_pcm16_span(wav)
+    if span is not None:
+        samples = np.frombuffer(wav, dtype="<i2", count=span[0], offset=44)
+        rate = span[1]
+    else:
+        pcm = _read_pcm16(wav)
+        if pcm is None:
+            return 0.0
+        samples, rate = pcm
     window = max(1, int(rate * 0.01))
     count = len(samples) // window
     if count == 0:
         return 0.0
-    frames = samples[: count * window].astype(np.float32).reshape(count, window)
-    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    # Compute window RMS in chunks to avoid copying/converting an entire 40 MB WAV to float32.
+    chunk_windows = 256
+    rms = np.empty(count, dtype=np.float32)
+    for start in range(0, count, chunk_windows):
+        stop = min(count, start + chunk_windows)
+        view = samples[start * window : stop * window].reshape(stop - start, window).astype(np.float32)
+        rms[start:stop] = np.sqrt(np.mean(view * view, axis=1))
     loud = np.nonzero(rms > rms.max() * 10.0 ** (floor_db / 20.0))[0]
     return (count - 1 - int(loud[-1]) if loud.size else count) * window / float(rate)
 
@@ -150,13 +162,17 @@ class ContextLatentStore:
         if value is not None:
             self.put(other, *value, tail_text=tail_text)
 
+    def tail_text_for_digest(self, digest: str | None) -> str | None:
+        if digest is None or not self._tail_texts:
+            return None
+        with self._lock:
+            return self._tail_texts.get(digest)
+
     def tail_text(self, wav: bytes) -> str | None:
         """分けて作った長い行の音声なら、覚えている latent（最後の塊）の文。"""
         if not self._tail_texts:
             return None
-        digest = pcm_digest(wav)
-        with self._lock:
-            return self._tail_texts.get(digest)
+        return self.tail_text_for_digest(pcm_digest(wav))
 
     def get(self, digest: str | None):
         if digest is None:
@@ -173,27 +189,39 @@ class ContextLatentStore:
             self._tail_texts.clear()
 
 
-def context_latent(store: ContextLatentStore, raw: bytes, runtime, log=print):
+def context_latent(store: ContextLatentStore, raw: bytes, runtime, log=print, *, digest: str | None = None):
     """前のセリフの音声から prefix 用の latent を得る。返り値: (latent (フレーム数, D), 透かしが要るか)。"""
-    pcm = _read_pcm16(raw)
-    if pcm is not None:
-        hit = store.get(pcm_digest_of_samples(pcm[0].tobytes()))
+    key = digest if digest is not None else pcm_digest(raw)
+    if key is not None:
+        hit = store.get(key)
         if hit is not None:
             log("[blockwise] continuing from the remembered latent of the previous line")
             return hit
+    import numpy as np
+    import torch
     # 覚えていない音声: 末尾だけを codec でエンコードし直す（このエンジンの出力か確かめられないので透かし付き）
-    if pcm is not None:
-        samples, rate = pcm
-        wav = torch.from_numpy(samples.astype("float32") / 32768.0)
+    span = _plain_pcm16_span(raw)
+    if span is not None:
+        total, rate = span
+        tail = int(ENCODE_TAIL_SECONDS * rate)
+        start = max(0, total - tail)
+        samples = np.frombuffer(raw, dtype="<i2", count=total - start, offset=44 + 2 * start)
+        wav = torch.from_numpy(samples.astype(np.float32) / 32768.0)
     else:
-        import soundfile as sf
-        try:
-            audio, rate = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
-        except Exception as exc:  # noqa: BLE001
-            raise ValueError("前のセリフの音声を読めませんでした") from exc
-        wav = torch.from_numpy(audio.mean(axis=1))
-    tail = int(ENCODE_TAIL_SECONDS * rate)
-    wav = wav[-tail:].view(1, 1, -1)
+        pcm = _read_pcm16(raw)
+        if pcm is not None:
+            samples, rate = pcm
+            tail = int(ENCODE_TAIL_SECONDS * rate)
+            wav = torch.from_numpy(samples[-tail:].astype(np.float32) / 32768.0)
+        else:
+            import soundfile as sf
+            try:
+                audio, rate = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError("前のセリフの音声を読めませんでした") from exc
+            tail = int(ENCODE_TAIL_SECONDS * rate)
+            wav = torch.from_numpy(audio[-tail:].mean(axis=1))
+    wav = wav.view(1, 1, -1)
     if wav.shape[-1] == 0:
         return None
     codec = runtime.codec

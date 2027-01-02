@@ -205,7 +205,7 @@ def _get_triton_kernels():
         return _TRITON_KERNELS
     triton, tl = _import_triton()
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["T", "W"])
     def _split_kv_gated_attn_kernel(
         Q_ptr, K_ptr, JOINT_ptr,
         CK_ptr, CV_ptr,
@@ -246,26 +246,27 @@ def _get_triton_kernels():
             offs_n = start_n + tl.arange(0, BLOCK_N)
             n_valid = offs_n < T
             k_mask = tl.load(ms_base + offs_n, mask=n_valid, other=0) != 0
-            k_ptrs = k_base + offs_n[None, :] * stride_qt + offs_d[:, None]
-            k = tl.load(k_ptrs, mask=n_valid[None, :], other=0.0)
-            qk = tl.dot(q, k, out_dtype=tl.float32) * sm_scale
-            qk = tl.where(k_mask[None, :], qk, -float("inf"))
+            if tl.max(k_mask.to(tl.int32), 0) != 0:
+                k_ptrs = k_base + offs_n[None, :] * stride_qt + offs_d[:, None]
+                k = tl.load(k_ptrs, mask=n_valid[None, :], other=0.0)
+                qk = tl.dot(q, k, out_dtype=tl.float32) * sm_scale
+                qk = tl.where(k_mask[None, :], qk, -float("inf"))
 
-            m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            m_ij_safe = tl.where(m_ij == -float("inf"), 0.0, m_ij)
-            alpha = tl.math.exp2(m_i - m_ij_safe)
-            alpha = tl.where(m_i == -float("inf"), 0.0, alpha)
-            p = tl.math.exp2(qk - m_ij_safe[:, None])
-            p = tl.where(k_mask[None, :], p, 0.0)
+                m_ij = tl.maximum(m_i, tl.max(qk, 1))
+                m_ij_safe = tl.where(m_ij == -float("inf"), 0.0, m_ij)
+                alpha = tl.math.exp2(m_i - m_ij_safe)
+                alpha = tl.where(m_i == -float("inf"), 0.0, alpha)
+                p = tl.math.exp2(qk - m_ij_safe[:, None])
+                p = tl.where(k_mask[None, :], p, 0.0)
 
-            l_i = l_i * alpha + tl.sum(p, 1)
-            acc = acc * alpha[:, None]
-            v_ptrs = v_base + offs_n[:, None] * stride_jt + offs_d[None, :]
-            v = tl.load(v_ptrs, mask=n_valid[:, None], other=0.0)
-            acc = tl.dot(p.to(tl.float16), v, acc, out_dtype=tl.float32)
-            m_i = m_ij
+                l_i = l_i * alpha + tl.sum(p, 1)
+                acc = acc * alpha[:, None]
+                v_ptrs = v_base + offs_n[:, None] * stride_jt + offs_d[None, :]
+                v = tl.load(v_ptrs, mask=n_valid[:, None], other=0.0)
+                acc = tl.dot(p.to(tl.float16), v, acc, out_dtype=tl.float32)
+                m_i = m_ij
 
-        # Loop 2: context K/V (directly from slot.k[i] / slot.v[i])
+        # Loop 2: context K/V (directly from slot.k[i] / slot.v[i]; stride_cb==0 broadcasts B=1)
         ck_base = CK_ptr + b * stride_cb + h * stride_ch
         cv_base = CV_ptr + b * stride_cb + h * stride_ch
         mc_base = M_CTX_ptr + b * W
@@ -273,24 +274,25 @@ def _get_triton_kernels():
             offs_n = start_n + tl.arange(0, BLOCK_N)
             n_valid = offs_n < W
             c_mask = tl.load(mc_base + offs_n, mask=n_valid, other=0) != 0
-            ck_ptrs = ck_base + offs_n[None, :] * stride_cw + offs_d[:, None]
-            ck = tl.load(ck_ptrs, mask=n_valid[None, :], other=0.0)
-            qk = tl.dot(q, ck, out_dtype=tl.float32) * sm_scale
-            qk = tl.where(c_mask[None, :], qk, -float("inf"))
+            if tl.max(c_mask.to(tl.int32), 0) != 0:
+                ck_ptrs = ck_base + offs_n[None, :] * stride_cw + offs_d[:, None]
+                ck = tl.load(ck_ptrs, mask=n_valid[None, :], other=0.0)
+                qk = tl.dot(q, ck, out_dtype=tl.float32) * sm_scale
+                qk = tl.where(c_mask[None, :], qk, -float("inf"))
 
-            m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            m_ij_safe = tl.where(m_ij == -float("inf"), 0.0, m_ij)
-            alpha = tl.math.exp2(m_i - m_ij_safe)
-            alpha = tl.where(m_i == -float("inf"), 0.0, alpha)
-            p = tl.math.exp2(qk - m_ij_safe[:, None])
-            p = tl.where(c_mask[None, :], p, 0.0)
+                m_ij = tl.maximum(m_i, tl.max(qk, 1))
+                m_ij_safe = tl.where(m_ij == -float("inf"), 0.0, m_ij)
+                alpha = tl.math.exp2(m_i - m_ij_safe)
+                alpha = tl.where(m_i == -float("inf"), 0.0, alpha)
+                p = tl.math.exp2(qk - m_ij_safe[:, None])
+                p = tl.where(c_mask[None, :], p, 0.0)
 
-            l_i = l_i * alpha + tl.sum(p, 1)
-            acc = acc * alpha[:, None]
-            cv_ptrs = cv_base + offs_n[:, None] * stride_cw + offs_d[None, :]
-            cv = tl.load(cv_ptrs, mask=n_valid[:, None], other=0.0)
-            acc = tl.dot(p.to(tl.float16), cv, acc, out_dtype=tl.float32)
-            m_i = m_ij
+                l_i = l_i * alpha + tl.sum(p, 1)
+                acc = acc * alpha[:, None]
+                cv_ptrs = cv_base + offs_n[:, None] * stride_cw + offs_d[None, :]
+                cv = tl.load(cv_ptrs, mask=n_valid[:, None], other=0.0)
+                acc = tl.dot(p.to(tl.float16), cv, acc, out_dtype=tl.float32)
+                m_i = m_ij
 
         # Normalize (guard all-masked rows) and fuse sigmoid(gate) from joint[:, :, 3840:]
         inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
@@ -301,7 +303,7 @@ def _get_triton_kernels():
         o_ptrs = OUT_ptr + b * stride_ob + offs_m[:, None] * stride_ot + h * HEAD_D + offs_d[None, :]
         tl.store(o_ptrs, out.to(tl.float16), mask=m_valid[:, None])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["M"])
     def _w8a8_gemm_kernel(
         A_ptr, B_ptr, C_ptr,
         AS_ptr, BS_ptr,
@@ -313,6 +315,8 @@ def _get_triton_kernels():
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
         GROUP_M: tl.constexpr,
+        EVEN_K: tl.constexpr,
+        EVEN_N: tl.constexpr,
     ):
         pid = tl.program_id(0)
         num_pid_m = tl.cdiv(M, BLOCK_M)
@@ -333,22 +337,130 @@ def _get_triton_kernels():
 
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
         m_mask = offs_m[:, None] < M
-        n_mask = offs_n[None, :] < N
-        for k in range(0, tl.cdiv(K, BLOCK_K)):
-            k_rem = K - k * BLOCK_K
-            a = tl.load(a_ptrs, mask=m_mask & (offs_k[None, :] < k_rem), other=0)
-            b = tl.load(b_ptrs, mask=n_mask & (offs_k[:, None] < k_rem), other=0)
-            acc = tl.dot(a, b, acc, out_dtype=tl.int32)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+        if EVEN_N:
+            for k in range(0, tl.cdiv(K, BLOCK_K)):
+                if EVEN_K:
+                    a = tl.load(a_ptrs, mask=m_mask, other=0)
+                    b = tl.load(b_ptrs)
+                else:
+                    k_rem = K - k * BLOCK_K
+                    a = tl.load(a_ptrs, mask=m_mask & (offs_k[None, :] < k_rem), other=0)
+                    b = tl.load(b_ptrs, mask=offs_k[:, None] < k_rem, other=0)
+                acc = tl.dot(a, b, acc, out_dtype=tl.int32)
+                a_ptrs += BLOCK_K * stride_ak
+                b_ptrs += BLOCK_K * stride_bk
+            a_scale = tl.load(AS_ptr + offs_m, mask=offs_m < M, other=0.0)
+            b_scale = tl.load(BS_ptr + offs_n)
+            c = acc.to(tl.float32) * (a_scale[:, None] * b_scale[None, :])
+            c_ptrs = C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+            tl.store(c_ptrs, c.to(tl.float16), mask=m_mask)
+        else:
+            n_mask = offs_n[None, :] < N
+            for k in range(0, tl.cdiv(K, BLOCK_K)):
+                if EVEN_K:
+                    a = tl.load(a_ptrs, mask=m_mask, other=0)
+                    b = tl.load(b_ptrs, mask=n_mask, other=0)
+                else:
+                    k_rem = K - k * BLOCK_K
+                    a = tl.load(a_ptrs, mask=m_mask & (offs_k[None, :] < k_rem), other=0)
+                    b = tl.load(b_ptrs, mask=n_mask & (offs_k[:, None] < k_rem), other=0)
+                acc = tl.dot(a, b, acc, out_dtype=tl.int32)
+                a_ptrs += BLOCK_K * stride_ak
+                b_ptrs += BLOCK_K * stride_bk
+            a_scale = tl.load(AS_ptr + offs_m, mask=offs_m < M, other=0.0)
+            b_scale = tl.load(BS_ptr + offs_n, mask=offs_n < N, other=0.0)
+            c = acc.to(tl.float32) * (a_scale[:, None] * b_scale[None, :])
+            c_ptrs = C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+            tl.store(c_ptrs, c.to(tl.float16), mask=m_mask & n_mask)
 
-        a_scale = tl.load(AS_ptr + offs_m, mask=offs_m < M, other=0.0)
-        b_scale = tl.load(BS_ptr + offs_n, mask=offs_n < N, other=0.0)
-        c = acc.to(tl.float32) * (a_scale[:, None] * b_scale[None, :])
-        c_ptrs = C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
-        tl.store(c_ptrs, c.to(tl.float16), mask=m_mask & n_mask)
+    @triton.jit(do_not_specialize=["M"])
+    def _w8a8_up_swiglu_kernel(
+        A_ptr, B_ptr, C_ptr,
+        AS_ptr, BS_ptr,
+        M, H, K,
+        stride_am, stride_ak,
+        stride_bn, stride_bk,
+        stride_cm, stride_cn,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+        EVEN_K: tl.constexpr,
+        EVEN_N: tl.constexpr,
+    ):
+        """Paired INT8 GEMM for [w1; w3] + SwiGLU(a) * b -> FP16 [M, H] without HBM intermediate."""
+        pid = tl.program_id(0)
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(H, BLOCK_N)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
 
-    _TRITON_KERNELS = (_split_kv_gated_attn_kernel, _w8a8_gemm_kernel)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        a_ptrs = A_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
+        b1_ptrs = B_ptr + (offs_n[None, :] * stride_bn + offs_k[:, None] * stride_bk)
+        b3_ptrs = b1_ptrs + H * stride_bn
+
+        acc1 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+        acc3 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+        m_mask = offs_m[:, None] < M
+        if EVEN_N:
+            for k in range(0, tl.cdiv(K, BLOCK_K)):
+                if EVEN_K:
+                    a = tl.load(a_ptrs, mask=m_mask, other=0)
+                    b1 = tl.load(b1_ptrs)
+                    b3 = tl.load(b3_ptrs)
+                else:
+                    k_rem = K - k * BLOCK_K
+                    a = tl.load(a_ptrs, mask=m_mask & (offs_k[None, :] < k_rem), other=0)
+                    b1 = tl.load(b1_ptrs, mask=offs_k[:, None] < k_rem, other=0)
+                    b3 = tl.load(b3_ptrs, mask=offs_k[:, None] < k_rem, other=0)
+                acc1 = tl.dot(a, b1, acc1, out_dtype=tl.int32)
+                acc3 = tl.dot(a, b3, acc3, out_dtype=tl.int32)
+                a_ptrs += BLOCK_K * stride_ak
+                b1_ptrs += BLOCK_K * stride_bk
+                b3_ptrs += BLOCK_K * stride_bk
+            a_scale = tl.load(AS_ptr + offs_m, mask=offs_m < M, other=0.0)
+            bs1 = tl.load(BS_ptr + offs_n)
+            bs3 = tl.load(BS_ptr + offs_n + H)
+            c1 = acc1.to(tl.float32) * (a_scale[:, None] * bs1[None, :])
+            c3 = acc3.to(tl.float32) * (a_scale[:, None] * bs3[None, :])
+            out = (c1 * tl.sigmoid(c1)) * c3
+            c_ptrs = C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+            tl.store(c_ptrs, out.to(tl.float16), mask=m_mask)
+        else:
+            n_mask = offs_n[None, :] < H
+            for k in range(0, tl.cdiv(K, BLOCK_K)):
+                if EVEN_K:
+                    a = tl.load(a_ptrs, mask=m_mask, other=0)
+                    b1 = tl.load(b1_ptrs, mask=n_mask, other=0)
+                    b3 = tl.load(b3_ptrs, mask=n_mask, other=0)
+                else:
+                    k_rem = K - k * BLOCK_K
+                    a = tl.load(a_ptrs, mask=m_mask & (offs_k[None, :] < k_rem), other=0)
+                    b1 = tl.load(b1_ptrs, mask=n_mask & (offs_k[:, None] < k_rem), other=0)
+                    b3 = tl.load(b3_ptrs, mask=n_mask & (offs_k[:, None] < k_rem), other=0)
+                acc1 = tl.dot(a, b1, acc1, out_dtype=tl.int32)
+                acc3 = tl.dot(a, b3, acc3, out_dtype=tl.int32)
+                a_ptrs += BLOCK_K * stride_ak
+                b1_ptrs += BLOCK_K * stride_bk
+                b3_ptrs += BLOCK_K * stride_bk
+            a_scale = tl.load(AS_ptr + offs_m, mask=offs_m < M, other=0.0)
+            bs1 = tl.load(BS_ptr + offs_n, mask=offs_n < H, other=0.0)
+            bs3 = tl.load(BS_ptr + offs_n + H, mask=offs_n < H, other=0.0)
+            c1 = acc1.to(tl.float32) * (a_scale[:, None] * bs1[None, :])
+            c3 = acc3.to(tl.float32) * (a_scale[:, None] * bs3[None, :])
+            out = (c1 * tl.sigmoid(c1)) * c3
+            c_ptrs = C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+            tl.store(c_ptrs, out.to(tl.float16), mask=m_mask & n_mask)
+
+    _TRITON_KERNELS = (_split_kv_gated_attn_kernel, _w8a8_gemm_kernel, _w8a8_up_swiglu_kernel)
     return _TRITON_KERNELS
 
 
@@ -362,7 +474,7 @@ def split_kv_gated_attn(q, k, joint, ck, cv, mask_self, mask_ctx, out=None,
     mask_self: (B, T) bool/uint8, mask_ctx: (B, W) bool/uint8
     """
     triton, _ = _import_triton()
-    attn_kernel, _ = _get_triton_kernels()
+    attn_kernel = _get_triton_kernels()[0]
     rows, frames, heads, head_dim = q.shape
     width = ck.shape[1]
     if out is None:
@@ -372,6 +484,7 @@ def split_kv_gated_attn(q, k, joint, ck, cv, mask_self, mask_ctx, out=None,
     if block_n is None:
         block_n = 32 if frames <= 256 else 64
     sm_scale = (1.0 / math.sqrt(head_dim)) * 1.4426950408889634
+    stride_cb = 0 if ck.shape[0] == 1 else ck.stride(0)
     grid = (triton.cdiv(frames, block_m), rows * heads)
     attn_kernel[grid](
         q, k, joint, ck, cv,
@@ -379,7 +492,7 @@ def split_kv_gated_attn(q, k, joint, ck, cv, mask_self, mask_ctx, out=None,
         out,
         q.stride(0), q.stride(1), q.stride(2),
         joint.stride(0), joint.stride(1),
-        ck.stride(0), ck.stride(1), ck.stride(2),
+        stride_cb, ck.stride(1), ck.stride(2),
         out.stride(0), out.stride(1),
         frames, width,
         sm_scale,
@@ -391,10 +504,10 @@ def split_kv_gated_attn(q, k, joint, ck, cv, mask_self, mask_ctx, out=None,
 
 
 def w8a8_gemm(a_q, a_scale, b_q, b_scale, out=None,
-              *, block_m=None, block_n=None, block_k=64, num_warps=8, num_stages=3):
+              *, block_m=None, block_n=None, block_k=64, num_warps=None, num_stages=3):
     """Triton INT8 Tensor Core GEMM: (M, K) int8 @ (N, K)^T int8 -> (M, N) fp16。"""
     triton, _ = _import_triton()
-    _, gemm_kernel = _get_triton_kernels()
+    gemm_kernel = _get_triton_kernels()[1]
     m, k = a_q.shape
     n = b_q.shape[0]
     if out is None:
@@ -403,6 +516,8 @@ def w8a8_gemm(a_q, a_scale, b_q, b_scale, out=None,
         block_m = 32 if m <= 128 else 64
     if block_n is None:
         block_n = 64 if m <= 128 else 128
+    if num_warps is None:
+        num_warps = 4 if m <= 128 else 8
     grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
     gemm_kernel[grid](
         a_q, b_q, out,
@@ -412,6 +527,37 @@ def w8a8_gemm(a_q, a_scale, b_q, b_scale, out=None,
         b_q.stride(0), b_q.stride(1),
         out.stride(0), out.stride(1),
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
+        EVEN_K=(k % block_k == 0), EVEN_N=(n % block_n == 0),
+        num_warps=num_warps, num_stages=num_stages,
+    )
+    return out
+
+
+def w8a8_up_swiglu(a_q, a_scale, b_q, b_scale, out=None,
+                   *, block_m=None, block_n=None, block_k=64, num_warps=None, num_stages=3):
+    """Fused Triton INT8 GEMM for [w1; w3] + SwiGLU(a)*b -> FP16 (M, H)."""
+    triton, _ = _import_triton()
+    up_kernel = _get_triton_kernels()[2]
+    m, k = a_q.shape
+    h = b_q.shape[0] // 2
+    if out is None:
+        out = torch.empty((m, h), device=a_q.device, dtype=torch.float16)
+    if block_m is None:
+        block_m = 32 if m <= 128 else 64
+    if block_n is None:
+        block_n = 32 if m <= 128 else 64
+    if num_warps is None:
+        num_warps = 4
+    grid = (triton.cdiv(m, block_m) * triton.cdiv(h, block_n),)
+    up_kernel[grid](
+        a_q, b_q, out,
+        a_scale, b_scale,
+        m, h, k,
+        a_q.stride(0), a_q.stride(1),
+        b_q.stride(0), b_q.stride(1),
+        out.stride(0), out.stride(1),
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
+        EVEN_K=(k % block_k == 0), EVEN_N=(h % block_n == 0),
         num_warps=num_warps, num_stages=num_stages,
     )
     return out
@@ -582,6 +728,9 @@ def _read_bf16_activation_leaves(checkpoint: Path | str | None) -> set[str]:
 class TritonFusedVelocityGraphs(velocity_graphs.FusedVelocityGraphs):
     """FP16 DiT + Triton Split-KV Gated FlashAttention + adaLN 事前計算テーブル。"""
 
+    supports_broadcast_kv = True
+    velocity_input_dtype = torch.float16
+
     def __init__(self, model, checkpoint=None, log=None):
         self.qk_rope_compact, = gpu_kernels.build(_COMPACT_KERNELS, "qk_rope_compact")
         # 事前に Triton カーネルをロードして失敗時は上位でフォールバックさせる
@@ -662,7 +811,7 @@ class TritonFusedVelocityGraphs(velocity_graphs.FusedVelocityGraphs):
                 self.skipped += 1
                 return self._core_precomputed(x_t.half(), shift, scale, gate, latent_mask,
                                               conditions.target_start, slot)
-            width = velocity_graphs._round_up(frames, FRAME_STEP)
+            width = velocity_graphs._round_frames(frames)
             out = self._pre_call(F.pad(x_t.half(), (0, 0, 0, width - frames)),
                                  shift, scale, gate,
                                  F.pad(latent_mask, (0, width - frames)),
@@ -695,6 +844,8 @@ class TritonW8A8VelocityGraphs(velocity_graphs.VelocityGraphs):
     """v5 W8A8 モデル用: DiT 96 層を Triton INT8 Tensor Core GEMM で流す（mlp.w2 は FP16）。"""
 
     kv_dtype = torch.float16
+    supports_broadcast_kv = True
+    velocity_input_dtype = torch.float16
 
     def __init__(self, model, checkpoint=None, log=None):
         self.add_norm, self.swiglu = gpu_kernels.build(velocity_graphs._KERNELS, "add_norm", "swiglu")
@@ -826,8 +977,8 @@ class TritonW8A8VelocityGraphs(velocity_graphs.VelocityGraphs):
         gated = torch.empty_like(residual)
         qkvg_out = x.new_empty(total, 5120)
         hidden_dim = self.up_q[0].shape[0] // 2
-        up_out = x.new_empty(total, hidden_dim * 2)
         mlp_gated = x.new_empty(rows, frames, hidden_dim)
+        mlp_gated_2d = mlp_gated.view(total, hidden_dim)
         wo_out = x.new_empty(total, DIM)
 
         for i, block in enumerate(self.model.blocks):
@@ -845,8 +996,7 @@ class TritonW8A8VelocityGraphs(velocity_graphs.VelocityGraphs):
 
             self.add_norm_quant(total, 256, residual, update, update_gate,
                                 scale[i, 1], shift[i, 1], xq, xs, 1, float(block.mlp_adaln.eps))
-            w8a8_gemm(xq, xs, self.up_q[i], self.up_s[i], out=up_out)
-            self.swiglu((total * hidden_dim + 1023) // 1024, 256, up_out, mlp_gated, total, hidden_dim)
+            w8a8_up_swiglu(xq, xs, self.up_q[i], self.up_s[i], out=mlp_gated_2d)
             if self.w2_fp16[i] is not None:
                 update = F.linear(mlp_gated, self.w2_fp16[i])
             else:
@@ -875,7 +1025,7 @@ class TritonW8A8VelocityGraphs(velocity_graphs.VelocityGraphs):
                 self.skipped += 1
                 return self._core_precomputed(x_t.half(), shift, scale, gate, latent_mask,
                                               conditions.target_start, slot)
-            width = velocity_graphs._round_up(frames, FRAME_STEP)
+            width = velocity_graphs._round_frames(frames)
             out = self.call(F.pad(x_t.half(), (0, 0, 0, width - frames)),
                             shift, scale, gate,
                             F.pad(latent_mask, (0, width - frames)),
@@ -885,7 +1035,7 @@ class TritonW8A8VelocityGraphs(velocity_graphs.VelocityGraphs):
         if self._cond_call.disabled or frames > MAX_FRAMES or torch.is_grad_enabled():
             self.skipped += 1
             return self._core_cond(x_t.half(), cond_embed, latent_mask, conditions.target_start, slot)
-        width = velocity_graphs._round_up(frames, FRAME_STEP)
+        width = velocity_graphs._round_frames(frames)
         out = self._cond_call(F.pad(x_t.half(), (0, 0, 0, width - frames)), cond_embed,
                               F.pad(latent_mask, (0, width - frames)),
                               conditions.target_start, slot)

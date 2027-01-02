@@ -85,7 +85,7 @@ class OutputFormat:
         import numpy as np
         samples = np.frombuffer(pcm, dtype="<i2")
         if self.volume != 1.0:
-            samples = _pcm16(samples.astype(np.float64) * self.volume)
+            samples = _pcm16(samples.astype(np.float32) * np.float32(self.volume))
         if self.stereo:
             samples = np.repeat(samples, 2)
         return samples.tobytes()
@@ -95,15 +95,35 @@ class OutputFormat:
         if self.unchanged:
             return wav
         import numpy as np
-        import soundfile as sf
-        audio, rate = sf.read(io.BytesIO(wav), dtype="int16", always_2d=True)
-        samples = np.ascontiguousarray(audio[:, 0])
+        from context_latents import _plain_pcm16_span
+        span = _plain_pcm16_span(wav)
+        if span is not None:
+            samples = np.frombuffer(wav, dtype="<i2", count=span[0], offset=44)
+            rate = span[1]
+        else:
+            import soundfile as sf
+            audio, rate = sf.read(io.BytesIO(wav), dtype="int16", always_2d=True)
+            samples = np.ascontiguousarray(audio[:, 0])
         if self.resamples and rate != self.rate:
             import torch
             import torchaudio
             resampled = torchaudio.functional.resample(
                 torch.from_numpy(samples.astype(np.float32)), rate, self.rate)
-            samples, rate = _pcm16(resampled.numpy()), self.rate
-        data = b"".join((self.silence(self.pre, rate), self.chunk(samples.tobytes()),
-                         self.silence(self.post, rate)))
-        return wav_header(rate, self.channels, len(data)) + data
+            arr = resampled.numpy()
+            if self.volume != 1.0:
+                arr = arr * np.float32(self.volume)
+            samples, rate = _pcm16(arr), self.rate
+        elif self.volume != 1.0:
+            samples = _pcm16(samples.astype(np.float32) * np.float32(self.volume))
+        if self.stereo:
+            samples = np.repeat(samples, 2)
+        pre_n = round(self.pre * rate) * self.channels
+        post_n = round(self.post * rate) * self.channels
+        payload_bytes = (pre_n + samples.size + post_n) * 2
+        buf = bytearray(44 + payload_bytes)
+        buf[:44] = wav_header(rate, self.channels, payload_bytes)
+        offset = 44 + pre_n * 2
+        if samples.size:
+            raw = samples.astype("<i2", copy=False).tobytes()
+            buf[offset : offset + len(raw)] = raw
+        return bytes(buf)

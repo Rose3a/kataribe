@@ -55,6 +55,7 @@ import {
 } from "./audioTakes";
 import {
   clampAutoRetakeCount,
+  irodoriBlockwise,
   IRODORI_DEFAULT_SEED,
   IRODORI_MAX_AUTO_RETAKE_COUNT,
   irodoriStreamPlayback,
@@ -353,11 +354,11 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
 
   SELECTED_AUDIO_KEYS: {
     getter(state) {
-      return (
-        //  undo/redoで消えていることがあるためフィルタする
-        state._selectedAudioKeys?.filter((audioKey) =>
-          state.audioKeys.includes(audioKey),
-        ) || []
+      if (!state._selectedAudioKeys?.length) return [];
+      const keySet = new Set(state.audioKeys);
+      //  undo/redoで消えていることがあるためフィルタする
+      return state._selectedAudioKeys.filter((audioKey) =>
+        keySet.has(audioKey),
       );
     },
   },
@@ -751,18 +752,18 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
           styleType,
         );
       }
+      const orderIndex = new Map<SpeakerId, number>();
+      state.userCharacterOrder.forEach((speakerUuid, index) => {
+        if (!orderIndex.has(speakerUuid)) orderIndex.set(speakerUuid, index);
+      });
       return (
         flattenCharacterInfos
           // ユーザーが並び替えた順番に並び替え（未登録の新話者は末尾に並べる）
           .sort((a, b) => {
-            const indexA = state.userCharacterOrder.indexOf(
-              a.metas.speakerUuid,
-            );
-            const indexB = state.userCharacterOrder.indexOf(
-              b.metas.speakerUuid,
-            );
-            const orderA = indexA === -1 ? Number.MAX_SAFE_INTEGER : indexA;
-            const orderB = indexB === -1 ? Number.MAX_SAFE_INTEGER : indexB;
+            const orderA =
+              orderIndex.get(a.metas.speakerUuid) ?? Number.MAX_SAFE_INTEGER;
+            const orderB =
+              orderIndex.get(b.metas.speakerUuid) ?? Number.MAX_SAFE_INTEGER;
             return orderA - orderB;
           })
       );
@@ -1111,6 +1112,22 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
         irodori,
       }: { audioKey: AudioKey; irodori: AudioItem["irodori"] },
     ) {
+      const prev = state.audioItems[audioKey].irodori;
+      const nonSeedChanged = (() => {
+        if (prev === irodori) return false;
+        const keys = new Set([
+          ...Object.keys(prev ?? {}),
+          ...Object.keys(irodori ?? {}),
+        ]);
+        for (const k of keys) {
+          if (k === "seed") continue;
+          const a = (prev as Record<string, unknown> | undefined)?.[k];
+          const b = (irodori as Record<string, unknown> | undefined)?.[k];
+          if (JSON.stringify(a) !== JSON.stringify(b)) return true;
+        }
+        return false;
+      })();
+      if (nonSeedChanged) removeAudioTakes(audioKey);
       if (irodori == undefined) delete state.audioItems[audioKey].irodori;
       else state.audioItems[audioKey].irodori = irodori;
     },
@@ -2004,20 +2021,30 @@ export const audioStore = createPartialStore<AudioStoreTypes>({
         }
 
         let finishedCount = 0;
-
-        const promises = audioKeys.map((audioKey) => {
-          const name = getters.DEFAULT_AUDIO_FILE_NAME(audioKey);
-          return actions
-            .GENERATE_AND_SAVE_AUDIO({
+        const concurrency = irodoriBlockwise.value ? 1 : 2;
+        const results: Awaited<
+          ReturnType<typeof actions.GENERATE_AND_SAVE_AUDIO>
+        >[] = new Array(audioKeys.length);
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < audioKeys.length) {
+            const idx = cursor++;
+            const audioKey = audioKeys[idx];
+            const name = getters.DEFAULT_AUDIO_FILE_NAME(audioKey);
+            results[idx] = await actions.GENERATE_AND_SAVE_AUDIO({
               audioKey,
               filePath: path.join(dirPath, name),
-            })
-            .then((value) => {
-              callback?.(++finishedCount);
-              return value;
             });
-        });
-        return Promise.all(promises);
+            callback?.(++finishedCount);
+          }
+        };
+        await Promise.all(
+          Array.from(
+            { length: Math.min(concurrency, audioKeys.length) },
+            worker,
+          ),
+        );
+        return results;
       },
     ),
   },

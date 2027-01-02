@@ -45,39 +45,69 @@ def connection_closed(sock) -> bool:
 class SynthesisQueue:
     def __init__(self, limit: int = QUEUE_LIMIT):
         self.limit = limit
-        self._cond = threading.Condition()
-        self._waiting: deque[object] = deque()
+        self._lock = threading.Lock()
+        self._high: deque[threading.Event] = deque()
+        self._low: deque[threading.Event] = deque()
         self._running = False
 
     @property
     def waiting(self) -> int:
-        with self._cond:
-            return len(self._waiting)
+        with self._lock:
+            return len(self._high) + len(self._low)
+
+    def _wake_next_locked(self) -> None:
+        if self._running:
+            return
+        if self._high:
+            self._high[0].set()
+        elif self._low:
+            self._low[0].set()
 
     @contextmanager
-    def turn(self, gone=lambda: False):
-        """順番が来たら合成してよい。gone() が真になったら ClientGone で抜ける。"""
-        me = object()
-        with self._cond:
-            if len(self._waiting) >= self.limit:
+    def turn(self, gone=lambda: False, *, priority: str = "high"):
+        """順番が来たら合成してよい。gone() が真になったら ClientGone で抜ける。
+
+        priority="high" (interactive) runs ahead of priority="low" (prefetch / batch export),
+        preserving FIFO order within each level.
+        """
+        event = threading.Event()
+        bucket = self._low if priority == "low" else self._high
+        with self._lock:
+            if len(self._high) + len(self._low) >= self.limit:
                 raise QueueFull()
-            self._waiting.append(me)
-            try:
-                while self._running or self._waiting[0] is not me:
-                    self._cond.wait(POLL_SECONDS)
+            bucket.append(event)
+            if not self._running and bucket is self._high and len(self._high) == 1:
+                event.set()
+            elif not self._running and bucket is self._low and not self._high and len(self._low) == 1:
+                event.set()
+        try:
+            while True:
+                event.wait(POLL_SECONDS)
+                with self._lock:
                     if gone():
+                        try:
+                            bucket.remove(event)
+                        except ValueError:
+                            pass
+                        self._wake_next_locked()
                         raise ClientGone()
-                if gone():
-                    raise ClientGone()
-            except BaseException:
-                self._waiting.remove(me)
-                self._cond.notify_all()
-                raise
-            self._waiting.popleft()
-            self._running = True
+                    head = self._high[0] if self._high else (self._low[0] if self._low else None)
+                    if not self._running and head is event:
+                        bucket.popleft()
+                        self._running = True
+                        break
+                    event.clear()
+        except BaseException:
+            with self._lock:
+                try:
+                    bucket.remove(event)
+                except ValueError:
+                    pass
+                self._wake_next_locked()
+            raise
         try:
             yield
         finally:
-            with self._cond:
+            with self._lock:
                 self._running = False
-                self._cond.notify_all()
+                self._wake_next_locked()

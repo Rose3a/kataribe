@@ -454,12 +454,18 @@ const draftLoaded = ref(false);
 const draftKey = `irodori-speaker-mix:${props.engineId}`;
 const colorFor = (index: number) =>
   `hsl(${(Math.max(0, index) * 137.508 + 12) % 360} 70% 59%)`;
-const speakerIndex = (id: string) =>
-  speakers.value.findIndex((speaker) => speaker.id === id);
+const speakerById = computed(() => {
+  const map = new Map<string, { index: number; name: string }>();
+  speakers.value.forEach((speaker, index) => {
+    map.set(speaker.id, { index, name: speaker.name });
+  });
+  return map;
+});
+const speakerIndex = (id: string) => speakerById.value.get(id)?.index ?? -1;
 const speakerLabel = (name: string) =>
   name.replace(/^orenoyome_dlc_/, "").replaceAll("_", " · ");
 const speakerName = (id: string) =>
-  speakerLabel(speakers.value.find((speaker) => speaker.id === id)?.name ?? id);
+  speakerLabel(speakerById.value.get(id)?.name ?? id);
 const filteredSpeakers = computed(() => {
   const query = speakerSearch.value.trim().toLocaleLowerCase();
   return query
@@ -581,7 +587,9 @@ function makePrimary(id: string) {
     if (entry.speaker === id) entry.strength = 1;
     else
       entry.strength =
-        otherTotal > 0 ? (entry.strength * 0.25) / otherTotal : 0;
+        otherTotal > 0
+          ? Math.round(((entry.strength * 0.25) / otherTotal) * 100) / 100
+          : 0;
   }
 }
 function removeSpeaker(id: string) {
@@ -612,13 +620,14 @@ function updateColumnGain(token: number, next: number) {
   const entries = tokens.value[token];
   if (entries.length === 0) return;
   const current = columnGain(entries);
-  if (current === 0) entries[0].strength = next;
+  if (current === 0)
+    entries[0].strength = Math.round(Math.max(0, Math.min(1, next)) * 100) / 100;
   else
     for (const entry of entries)
-      entry.strength = Math.max(
-        0,
-        Math.min(1, (entry.strength * next) / current),
-      );
+      entry.strength =
+        Math.round(
+          Math.max(0, Math.min(1, (entry.strength * next) / current)) * 100,
+        ) / 100;
   selectedToken.value = token;
 }
 function nudgeColumnGain(token: number, delta: number) {
@@ -796,22 +805,36 @@ onMounted(async () => {
       cause instanceof Error ? cause.message : "話者一覧を取得できませんでした";
   }
 });
+let draftTimer: ReturnType<typeof setTimeout> | undefined;
+let draftDirty = false;
+const flushDraft = () => {
+  if (draftTimer != undefined) {
+    clearTimeout(draftTimer);
+    draftTimer = undefined;
+  }
+  if (!draftDirty || !draftLoaded.value) return;
+  draftDirty = false;
+  try {
+    localStorage.setItem(
+      draftKey,
+      JSON.stringify({ tokens: tokens.value, text: previewText.value }),
+    );
+  } catch {
+    /* The editor still works when local storage is unavailable. */
+  }
+};
 watch(
   [tokens, previewText],
   () => {
     if (!draftLoaded.value) return;
-    try {
-      localStorage.setItem(
-        draftKey,
-        JSON.stringify({ tokens: tokens.value, text: previewText.value }),
-      );
-    } catch {
-      /* The editor still works when local storage is unavailable. */
-    }
+    draftDirty = true;
+    if (draftTimer != undefined) clearTimeout(draftTimer);
+    draftTimer = setTimeout(flushDraft, 300);
   },
   { deep: true },
 );
 onUnmounted(() => {
+  flushDraft();
   for (const item of previewHistory.value) URL.revokeObjectURL(item.url);
 });
 </script>

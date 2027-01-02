@@ -400,11 +400,14 @@ class V5Engine:
         }
         # FP16 の plan には、BF16 のエンコーダとサンプラーが作った入力をこの型に直して渡す
         self.input_dtypes = {name: self.dtype_map[self.engine.get_tensor_dtype(name)] for name in self.input_names}
+        self.output_dtype = self.dtype_map[self.engine.get_tensor_dtype(self.output_name)]
         self.fp16 = self.input_dtypes["x"] == torch.float16
+        self._last_shapes = None
 
     def drop_buffers(self) -> None:
         self.outputs.clear()
         self.scratch = None
+        self._last_shapes = None
 
     def close(self) -> None:
         self.drop_buffers()
@@ -418,35 +421,36 @@ class V5Engine:
             raise ValueError(f"v5 engine expects {len(self.input_names)} inputs, got {len(xs)}")
         context = self.context
         engine = self.engine
-        for name, tensor in zip(self.input_names, xs):
-            expected = self.dtype_map[engine.get_tensor_dtype(name)]
+        shapes = tuple(tuple(t.shape) for t in xs)
+        shapes_changed = shapes != self._last_shapes
+        for name, tensor, shape in zip(self.input_names, xs, shapes):
+            expected = self.input_dtypes[name]
             if not tensor.is_cuda or not tensor.is_contiguous() or tensor.dtype != expected:
                 raise ValueError(f"{name} must be contiguous CUDA {expected}, got {tensor.device}/{tensor.dtype}")
-            if not context.set_input_shape(name, tuple(tensor.shape)):
+            if shapes_changed and not context.set_input_shape(name, shape):
                 low, _, high = engine.get_tensor_profile_shape(name, 0)
-                raise ValueError(f"{name} shape {tuple(tensor.shape)} outside profile {low}..{high}")
+                raise ValueError(f"{name} shape {shape} outside profile {low}..{high}")
             if not context.set_tensor_address(name, tensor.data_ptr()):
                 raise RuntimeError(f"Binding failed for {name}")
 
-        out_shape = tuple(context.get_tensor_shape(self.output_name))
-        if min(out_shape) < 0:
-            raise ValueError(f"Unresolved v5 output shape: {out_shape}")
-        output = self.outputs.get(out_shape)
-        if output is None:
-            output = torch.empty(
-                out_shape,
-                device="cuda",
-                dtype=self.dtype_map[engine.get_tensor_dtype(self.output_name)],
-            )
-            self.outputs[out_shape] = output
+        if shapes_changed:
+            out_shape = tuple(context.get_tensor_shape(self.output_name))
+            if min(out_shape) < 0:
+                raise ValueError(f"Unresolved v5 output shape: {out_shape}")
+            output = self.outputs.get(out_shape)
+            if output is None:
+                output = torch.empty(out_shape, device="cuda", dtype=self.output_dtype)
+                self.outputs[out_shape] = output
+            self._last_output = output
+            need = max(1, int(context.update_device_memory_size_for_shapes()))
+            if self.arena is not None:
+                self.scratch = self.arena.take(need)
+            elif self.scratch is None or self.scratch.numel() < need:
+                self.scratch = torch.empty(need, device="cuda", dtype=torch.uint8)
+            context.set_device_memory(self.scratch.data_ptr(), self.scratch.numel())
+            self._last_shapes = shapes
+        output = self._last_output
         context.set_tensor_address(self.output_name, output.data_ptr())
-
-        need = max(1, int(context.update_device_memory_size_for_shapes()))
-        if self.arena is not None:
-            self.scratch = self.arena.take(need)
-        elif self.scratch is None or self.scratch.numel() < need:
-            self.scratch = torch.empty(need, device="cuda", dtype=torch.uint8)
-        context.set_device_memory(self.scratch.data_ptr(), self.scratch.numel())
 
         if not context.execute_async_v3(torch.cuda.current_stream().cuda_stream):
             raise RuntimeError("v5 TensorRT execution failed")
@@ -550,14 +554,15 @@ def _exact_adaln_weights(cond, weights, checkpoint):
 class V5AdalnPrecompute:
     """v5 DiT 用の adaLN 事前計算器（plan へ渡す mod: (B, L, 2, 3, D) を一括生成）。"""
 
-    def __init__(self, model, low_vram: bool = False, checkpoint: Path | str | None = None):
+    def __init__(self, model, low_vram: bool = False, checkpoint: Path | str | None = None,
+                 target_dtype=None):
         """checkpoint を渡すと、読み込み済みの BF16 ではなく FP32 の重みから FP16 で計算する（FP16 の plan 用）。"""
         import torch
 
         if getattr(model, "delta_cond_module", None) is not None:
             raise RuntimeError("MeanFlow v5 モデルは adaLN 事前計算に対応しません")
         self.device = next(model.parameters()).device
-        self.dtype = next(model.cond_module.parameters()).dtype
+        self.dtype = target_dtype if target_dtype is not None else next(model.cond_module.parameters()).dtype
         self.time_dim = int(model.cfg.timestep_embed_dim)
         self.low_vram = bool(low_vram)
         with torch.inference_mode(False):
@@ -565,6 +570,9 @@ class V5AdalnPrecompute:
             weights = stack_v5_adaln_weights(model)
             if checkpoint is not None:
                 cond, weights = _exact_adaln_weights(cond, weights, checkpoint)
+            if target_dtype is not None:
+                cond = cond.to(dtype=target_dtype)
+                weights = tuple(w.to(dtype=target_dtype) for w in weights)
             for p in cond.parameters():
                 p.requires_grad_(False)
             if self.low_vram:
@@ -655,13 +663,8 @@ class V5AdalnPrecompute:
             state["n"] += 1
             if self.check and not bool((t.to(state["steps"].dtype) == state["steps"][idx]).all()):
                 raise RuntimeError(f"v5 adaLN の表と t が合いません (step {idx}: t={t.tolist()})")
-            wide = state["by_batch"].get(batch)
-            if wide is None:
-                table = state["table"]
-                wide = state["by_batch"][batch] = table[:, None].expand(
-                    table.shape[0], batch, *table.shape[1:]
-                ).contiguous()
-            return wide[idx]
+            table = state["table"]
+            return table[idx : idx + 1].expand(batch, *table.shape[1:]).contiguous()
         # 表を使えない合成（independent 以外の CFG など）は毎ステップ計算する。重みは合成のあいだ載せておく
         loaded = None
         if state is not None:
@@ -783,7 +786,7 @@ def _compute_rope(target_start, seq_len: int, head_dim: int):
     return angle.cos().contiguous(), angle.sin().contiguous()
 
 
-def _pack_context(conditions, context_kv):
+def _pack_context(conditions, context_kv, *, unique_kv: bool = False):
     import torch
 
     ctx_mask = torch.cat(
@@ -796,8 +799,12 @@ def _pack_context(conditions, context_kv):
         ),
         dim=1,
     )
-    ctx_k = torch.stack([torch.cat(layer[0::2], dim=1) for layer in context_kv], dim=0)
-    ctx_v = torch.stack([torch.cat(layer[1::2], dim=1) for layer in context_kv], dim=0)
+    if unique_kv:
+        ctx_k = torch.stack([torch.cat(tuple(t[:1] for t in layer[0::2]), dim=1) for layer in context_kv], dim=0)
+        ctx_v = torch.stack([torch.cat(tuple(t[:1] for t in layer[1::2]), dim=1) for layer in context_kv], dim=0)
+    else:
+        ctx_k = torch.stack([torch.cat(layer[0::2], dim=1) for layer in context_kv], dim=0)
+        ctx_v = torch.stack([torch.cat(layer[1::2], dim=1) for layer in context_kv], dim=0)
     valid = ctx_mask.any(dim=0)
     idx = valid.nonzero(as_tuple=True)[0]
     if idx.numel() == 0:

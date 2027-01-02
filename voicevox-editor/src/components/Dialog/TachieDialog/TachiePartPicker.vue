@@ -182,16 +182,19 @@ const wanted = computed(() => [
     ...(props.readonly ? [] : candidates.value.map(({ path }) => path)),
   ]),
 ]);
-let timer: number | undefined;
-function drawNext() {
-  window.clearTimeout(timer);
-  const frame = partPictureFrame(
+const sampleFrame = computed(() =>
+  partPictureFrame(
     props.document,
     candidates.value.length > 0
       ? candidates.value.map(({ path }) => path)
       : wanted.value,
     props.kind,
-  );
+  ),
+);
+let timer: number | undefined;
+function drawNext() {
+  window.clearTimeout(timer);
+  const frame = sampleFrame.value;
   if (frame == undefined) return;
   // レイヤーの多い立ち絵でも画面が固まらないように、少しずつ描く
   const until = performance.now() + 12;

@@ -757,21 +757,24 @@ class TextToLatentRFDiT(nn.Module):
             out.append(tuple(projected))
         return out
 
-    def project_context(self, conditions: Conditions) -> ContextKV:
+    def project_context(self, conditions: Conditions, _present: tuple[bool, ...] | None = None) -> ContextKV:
         """Every block's projected condition keys/values, to pass to :meth:`velocity` as
         ``context_kv`` when the same conditions are evaluated repeatedly."""
         if self.training:
             return [block.attention.project_context(conditions) for block in self.blocks]
-        flags = torch.stack(
-            (
-                conditions.text_mask.any(),
-                conditions.speaker_mask.any(),
-                conditions.voice_mask.any(),
-                conditions.style_mask.any(),
-                conditions.prefix_mask.any(),
+        if _present is not None:
+            present = _present
+        else:
+            flags = torch.stack(
+                (
+                    conditions.text_mask.any(),
+                    conditions.speaker_mask.any(),
+                    conditions.voice_mask.any(),
+                    conditions.style_mask.any(),
+                    conditions.prefix_mask.any(),
+                )
             )
-        )
-        present = tuple(bool(v) for v in flags.tolist())
+            present = tuple(bool(v) for v in flags.tolist())
         if (
             conditions.text.is_cuda
             and not present[4]
@@ -779,15 +782,21 @@ class TextToLatentRFDiT(nn.Module):
             and len(self.blocks) > 0
         ):
             t_len = int(conditions.text.shape[1])
+            spk_len = int(conditions.speaker.shape[1])
             v_len = int(conditions.voice.shape[1])
             s_len = int(conditions.style.shape[1])
             t_b = _bucket_len(t_len, _TEXT_BUCKETS)
+            spk_b = _bucket_len(spk_len, (16, 64, 128, 256, 384)) if present[1] else 1
             v_b = _bucket_len(v_len, _CAPTION_BUCKETS) if present[2] else 1
             s_b = _bucket_len(s_len, _CAPTION_BUCKETS) if present[3] else 1
             text_in = (
                 F.pad(conditions.text, (0, 0, 0, t_b - t_len)) if t_b > t_len else conditions.text
             )
-            spk_in = conditions.speaker if present[1] else conditions.speaker[:, :1]
+            spk_in = (
+                (F.pad(conditions.speaker, (0, 0, 0, spk_b - spk_len)) if spk_b > spk_len else conditions.speaker)
+                if present[1]
+                else conditions.speaker[:, :1]
+            )
             voice_in = (
                 (F.pad(conditions.voice, (0, 0, 0, v_b - v_len)) if v_b > v_len else conditions.voice)
                 if present[2]
@@ -822,7 +831,11 @@ class TextToLatentRFDiT(nn.Module):
             result: ContextKV = []
             for layer in static_layers:
                 kt, vt = layer[0][:, :t_len], layer[1][:, :t_len]
-                ks, vs = (layer[2], layer[3]) if present[1] else (spk_zeros, spk_zeros)
+                ks, vs = (
+                    (layer[2][:, :spk_len], layer[3][:, :spk_len])
+                    if present[1]
+                    else (spk_zeros, spk_zeros)
+                )
                 kv_c, vv_c = (
                     (layer[4][:, :v_len], layer[5][:, :v_len])
                     if present[2]

@@ -1,8 +1,43 @@
-import { reactive, ref } from "vue";
+import { markRaw, reactive, ref } from "vue";
 import { IRODORI_MAX_AUTO_RETAKE_COUNT } from "@/domain/irodori";
 import type { AudioKey } from "@/type/preload";
 
 const MAX_SEED_VALUE = 2147483647;
+const MAX_TAKE_BLOB_BYTES = 128 * 1024 * 1024;
+const takeBlobLru = new Map<string, { audioKey: AudioKey; takeId: string; size: number }>();
+let takeBlobTotalBytes = 0;
+
+function trackTakeBlob(audioKey: AudioKey, take: AudioTake): void {
+  const key = `${audioKey}\0${take.id}`;
+  const prev = takeBlobLru.get(key);
+  if (prev != undefined) {
+    takeBlobLru.delete(key);
+    takeBlobTotalBytes -= prev.size;
+  }
+  const size = take.blob.size;
+  takeBlobLru.set(key, { audioKey, takeId: take.id, size });
+  takeBlobTotalBytes += size;
+  for (const [oldKey, entry] of takeBlobLru) {
+    if (takeBlobTotalBytes <= MAX_TAKE_BLOB_BYTES) break;
+    if (oldKey === key) continue;
+    const grp = audioTakeGroups[entry.audioKey];
+    if (grp != undefined && grp.selectedTakeId === entry.takeId) continue;
+    takeBlobLru.delete(oldKey);
+    takeBlobTotalBytes -= entry.size;
+    if (grp != undefined) {
+      grp.takes = grp.takes.filter((t) => t.id !== entry.takeId);
+    }
+  }
+}
+
+function untrackTakeGroup(audioKey: AudioKey): void {
+  for (const [key, entry] of takeBlobLru) {
+    if (entry.audioKey === audioKey) {
+      takeBlobLru.delete(key);
+      takeBlobTotalBytes -= entry.size;
+    }
+  }
+}
 
 export type AudioTake = {
   /** テイク識別子（キャッシュ ID と同じ）。 */
@@ -99,7 +134,8 @@ export async function readWavDurationSec(
   blob: Blob,
 ): Promise<number | undefined> {
   try {
-    const buf = await blob.arrayBuffer();
+    const headerSlice = blob.slice(0, 4096);
+    const buf = await headerSlice.arrayBuffer();
     if (buf.byteLength < 44) return undefined;
     const view = new DataView(buf);
     // "RIFF" & "WAVE"
@@ -117,7 +153,7 @@ export async function readWavDurationSec(
         byteRate = view.getUint32(offset + 16, true);
       } else if (chunkId === 0x64617461) {
         // "data"
-        dataSize = Math.min(chunkSize, buf.byteLength - (offset + 8));
+        dataSize = Math.min(chunkSize, Math.max(0, blob.size - (offset + 8)));
         break;
       }
       offset += 8 + chunkSize + (chunkSize % 2);
@@ -138,6 +174,7 @@ export function recordPrimaryTake(
   conditionKey: string,
   take: AudioTake,
 ): AudioLineTakeGroup {
+  take = { ...take, blob: markRaw(take.blob) };
   const existing = audioTakeGroups[audioKey];
   if (existing != undefined && existing.conditionKey === conditionKey) {
     const match = existing.takes.find(
@@ -149,19 +186,23 @@ export function recordPrimaryTake(
       match.contextId = take.contextId;
       if (take.durationSec != undefined) match.durationSec = take.durationSec;
       existing.selectedTakeId = match.id;
+      trackTakeBlob(audioKey, match);
       return existing;
     }
     if (existing.takes.length < IRODORI_MAX_AUTO_RETAKE_COUNT) {
       existing.takes.push(take);
       existing.selectedTakeId = take.id;
+      trackTakeBlob(audioKey, take);
       return existing;
     }
     // すでに上限件数に達しており新しいシードが来た場合は先頭を入れ替える
     existing.takes[0] = take;
     existing.selectedTakeId = take.id;
+    trackTakeBlob(audioKey, take);
     return existing;
   }
 
+  untrackTakeGroup(audioKey);
   const group: AudioLineTakeGroup = {
     conditionKey,
     contextId: take.contextId,
@@ -171,6 +212,7 @@ export function recordPrimaryTake(
     targetCount: 1,
   };
   audioTakeGroups[audioKey] = group;
+  trackTakeBlob(audioKey, take);
   return group;
 }
 
@@ -184,6 +226,7 @@ export function recordRetake(
   conditionKey: string,
   take: AudioTake,
 ): boolean {
+  take = { ...take, blob: markRaw(take.blob) };
   const group = audioTakeGroups[audioKey];
   if (group == undefined || group.conditionKey !== conditionKey) return false;
   if (group.takes.length >= IRODORI_MAX_AUTO_RETAKE_COUNT) return false;
@@ -191,6 +234,7 @@ export function recordRetake(
     return false;
   }
   group.takes.push(take);
+  trackTakeBlob(audioKey, take);
   return true;
 }
 
@@ -232,6 +276,7 @@ export function setGeneratingRetakes(
 
 /** 1 行分のテイク状態を削除する（行削除時など）。 */
 export function removeAudioTakes(audioKey: AudioKey): void {
+  untrackTakeGroup(audioKey);
   delete audioTakeGroups[audioKey];
   if (playingTakeState.value?.audioKey === audioKey) {
     playingTakeState.value = undefined;
@@ -240,6 +285,8 @@ export function removeAudioTakes(audioKey: AudioKey): void {
 
 /** 全行のテイク状態を消去する（キャッシュ全消去・モデル切替時など）。 */
 export function clearAudioTakes(): void {
+  takeBlobLru.clear();
+  takeBlobTotalBytes = 0;
   for (const key of Object.keys(audioTakeGroups)) {
     delete audioTakeGroups[key];
   }

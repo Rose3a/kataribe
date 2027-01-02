@@ -18,13 +18,39 @@ from dataclasses import replace
 CHUNK_CHARS = 100
 PAUSE_SECONDS = 0.3
 _UNIT = re.compile(r"\[[^\[\]]*\]|<[^<>]*>|[\s\S]")
+_MAX_REF_LATENT_FRAMES = 375  # ~15s at 25 fps for speaker-less long text continuation
+
+
+def _scoped_tag_name(unit: str) -> tuple[bool, str | None]:
+    """Return (is_closing, tag_name) for real scoped annotation tags, else (False, None)."""
+    if len(unit) < 3 or not unit.startswith("<") or not unit.endswith(">") or unit.endswith("/>"):
+        return False, None
+    is_close = unit.startswith("</")
+    name = unit[2:-1] if is_close else unit[1:-1]
+    name = name.strip().lower()
+    if not name or not all(ch.isalpha() or ch in "-_" for ch in name):
+        return False, None
+    try:
+        from irodori_tts_v5.text_normalization import SCOPED_ANNOTATION_TAGS
+        known = name in SCOPED_ANNOTATION_TAGS
+    except Exception:  # noqa: BLE001
+        known = True
+    return is_close, (name if known else None)
 
 
 def split_long_text(text: str, duration_scale: float = 1.0) -> list[str]:
     """正規化済みの文を自然な切れ目で分ける。どこでも切れなければ [text]。"""
+    # Pre-scan closing tags so a stray unclosed <tag> never disables splitting for the whole text.
+    close_counts: dict[str, int] = {}
+    for match in _UNIT.finditer(text):
+        is_close, name = _scoped_tag_name(match.group())
+        if name and is_close:
+            close_counts[name] = close_counts.get(name, 0) + 1
+
     # 切ってよい場所: (そこまでの読む文字数, 位置, 優先度（小さいほど良い）)
     cuts = []
-    spoken = scope = brackets = 0
+    spoken = brackets = 0
+    scope_stack: list[str] = []
     priority = 4
     after_tag = False
     for match in _UNIT.finditer(text):
@@ -32,10 +58,17 @@ def split_long_text(text: str, duration_scale: float = 1.0) -> list[str]:
         if after_tag and unit.isspace():
             continue  # タグの後ろの空白で切ると、タグが前の塊に残ってしまう
         if len(unit) > 1:
-            if unit.startswith("</"):
-                scope = max(0, scope - 1)
-            elif unit.startswith("<"):
-                scope += 1
+            is_close, name = _scoped_tag_name(unit)
+            if name is not None:
+                if is_close:
+                    if name in scope_stack:
+                        idx = len(scope_stack) - 1 - scope_stack[::-1].index(name)
+                        del scope_stack[idx:]
+                elif close_counts.get(name, 0) > 0:
+                    close_counts[name] -= 1
+                    scope_stack.append(name)
+                    after_tag = True
+                    continue
             else:
                 after_tag = True
                 continue
@@ -47,6 +80,8 @@ def split_long_text(text: str, duration_scale: float = 1.0) -> list[str]:
             continue  # 空白の後ろの半角の引用符は開きなので、次の文に付ける（本家 #79）
         elif unit in "」』）)】\"'":
             brackets = max(0, brackets - 1)  # 閉じ括弧は前の句に付ける
+            if brackets == 0 and priority == 1:
+                priority = 0  # 「こんにちは。」の閉じ括弧後は外側の文末扱い
         elif unit in "。!?！？…\n" or (unit == "." and text[end:end + 1].isspace()):
             priority = int(brackets > 0)
         elif unit in "、,;:":
@@ -59,7 +94,7 @@ def split_long_text(text: str, duration_scale: float = 1.0) -> list[str]:
         else:
             priority = 4
         after_tag = False
-        if not scope and spoken:
+        if spoken and not scope_stack:
             cuts.append((spoken, end, priority))
 
     limit = max(1, int(CHUNK_CHARS / max(1.0, duration_scale)))
@@ -78,12 +113,28 @@ def split_long_text(text: str, duration_scale: float = 1.0) -> list[str]:
                 break
             best = cuts[i]
         previous, end, _ = best
-        parts.append(text[start:end].strip())
+        chunk = text[start:end].strip()
+        if chunk:
+            parts.append(chunk)
         start = end
         while i and cuts[i - 1][1] > start:
             i -= 1
-    parts.append(text[start:].strip())
-    return parts
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts or [text]
+
+
+def _fade_edges(pcm, rate: int, ms: float = 4.0):
+    """Apply a short cosine fade-out on the tail (for non-streamed chunk joins)."""
+    import numpy as np
+    n = min(len(pcm) // 4, max(0, int(rate * ms / 1000.0)))
+    if n < 2:
+        return pcm
+    out = pcm.copy()
+    ramp = (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, n, dtype=np.float32))))
+    out[-n:] = np.rint(out[-n:].astype(np.float32) * ramp).astype(np.int16)
+    return out
 
 
 def too_long(exc: BaseException) -> bool:
@@ -121,10 +172,15 @@ def synthesize_parts(request, text: str, run, emit=None, notice=None):
             base = replace(base, continuation_latent=None, original_text=None, continuation_tail_seconds=0.0,
                            continuation_gap_max=None, continuation_retry_on_cutoff=False)
             if not request.uses_speaker and result.get("latent") is not None:
-                base = replace(base, ref_latent=result["latent"], voice_caption=None)
+                ref_lat = result["latent"]
+                if len(ref_lat) > _MAX_REF_LATENT_FRAMES:
+                    ref_lat = ref_lat[:_MAX_REF_LATENT_FRAMES]
+                base = replace(base, ref_latent=ref_lat, voice_caption=None)
         if index + 1 < len(texts):
             if sent > len(pcm):  # 末尾の無音を詰める前の窓まで送ってある: 送った長さに合わせる
                 pcm = np.concatenate([pcm, np.zeros(sent - len(pcm), dtype=np.int16)])
+            elif emit is None and sent == 0:
+                pcm = _fade_edges(pcm, rate)
             pcm = np.concatenate([pcm, np.zeros(round(PAUSE_SECONDS * rate), dtype=np.int16)])
             if emit is not None:
                 emit(pcm[sent:].tobytes(), rate)

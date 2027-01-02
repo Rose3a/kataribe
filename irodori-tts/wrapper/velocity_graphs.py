@@ -26,30 +26,52 @@ import trt_v5
 
 FRAME_STEP = 32
 CONTEXT_STEP = 32
+CONTEXT_BUCKETS = (64, 128, 256, 512, 1024)
 MAX_FRAMES = 512
-MAX_GRAPHS = 16
+MAX_GRAPHS = 40
 
 
 def _round_up(size: int, step: int) -> int:
     return max(step, (size + step - 1) // step * step)
 
 
+def _round_frames(frames: int) -> int:
+    """32 step up to 128, then 64 step up to MAX_FRAMES to reduce graph thrashing."""
+    if frames <= 128:
+        return _round_up(frames, 32)
+    return _round_up(frames, 64)
+
+
+def _round_context(size: int) -> int:
+    """Coarse geometric buckets for context KV width (masked tiles are skipped)."""
+    for bucket in CONTEXT_BUCKETS:
+        if size <= bucket:
+            return bucket
+    return _round_up(size, 256)
+
+
 class _ContextSlot:
     """(行数, 文脈の長さ) ごとの固定バッファ。グラフはこの場所を直接読む。"""
 
-    def __init__(self, layers, batch, width, heads, head_dim, device, dtype):
-        shape = (layers, batch, width, heads, head_dim)
+    def __init__(self, layers, batch, width, heads, head_dim, device, dtype, kv_batch=None):
+        kv_b = batch if kv_batch is None else kv_batch
+        shape = (layers, kv_b, width, heads, head_dim)
         self.k = torch.zeros(shape, device=device, dtype=dtype)
         self.v = torch.zeros(shape, device=device, dtype=dtype)
         self.mask = torch.zeros((batch, width), device=device, dtype=torch.bool)
+        self.kv_batch = kv_b
         self.source = None
 
     def load(self, source, mask, k, v):
         width = mask.shape[1]
         self.mask.zero_()
         self.mask[:, :width].copy_(mask)
-        self.k[:, :, :width].copy_(k)
-        self.v[:, :, :width].copy_(v)
+        if self.kv_batch == 1 and k.shape[1] > 1:
+            self.k[:, :, :width].copy_(k[:, :1])
+            self.v[:, :, :width].copy_(v[:, :1])
+        else:
+            self.k[:, :, :width].copy_(k)
+            self.v[:, :, :width].copy_(v)
         # 前の行の値が残っていてもマスクで見えないが、リプレイの結果を行の順に依らせない
         self.k[:, :, width:].zero_()
         self.v[:, :, width:].zero_()
@@ -69,6 +91,8 @@ class VelocityGraphs:
         trt_v5._install_scale_kv_hook()
 
     kv_dtype = None  # 文脈 K/V の固定バッファの型（None は元のまま）
+    supports_broadcast_kv = False
+    velocity_input_dtype = None
 
     replays = property(lambda self: self.call.replays)
     captures = property(lambda self: self.call.captures)
@@ -102,17 +126,23 @@ class VelocityGraphs:
     def _slot(self, conditions, context_kv):
         source = (id(context_kv), id(conditions), trt_v5._KV_MUTATION_EPOCH.get(id(context_kv), 0))
         entry = self.packed.get(source)
+        shared_b1 = bool(self.supports_broadcast_kv and getattr(context_kv, "_shared_batch1", False))
         if entry is None:
-            mask, k, v = trt_v5._pack_context(conditions, context_kv)
+            mask, k, v = trt_v5._pack_context(conditions, context_kv, unique_kv=shared_b1)
             # 参照を持っておく（合成中に id が使い回されないように）。release() で手放す
             entry = self.packed[source] = (conditions, context_kv, mask, k, v)
         _, _, mask, k, v = entry
-        key = (int(mask.shape[0]), _round_up(int(mask.shape[1]), CONTEXT_STEP))
+        batch = int(mask.shape[0])
+        width = _round_context(int(mask.shape[1])) if self.supports_broadcast_kv else _round_up(int(mask.shape[1]), CONTEXT_STEP)
+        kv_batch = 1 if (shared_b1 and k.shape[1] == 1) else batch
+        key = (batch, width, kv_batch) if self.supports_broadcast_kv else (batch, width)
         slot = self.slots.get(key)
         if slot is None:
             with persistent():
-                slot = self.slots[key] = _ContextSlot(k.shape[0], key[0], key[1], k.shape[3], k.shape[4],
-                                                     k.device, self.kv_dtype or k.dtype)
+                slot = self.slots[key] = _ContextSlot(
+                    k.shape[0], batch, width, k.shape[3], k.shape[4],
+                    k.device, self.kv_dtype or k.dtype, kv_batch=kv_batch,
+                )
         if slot.source != source:
             slot.load(source, mask, k, v)
         return slot
@@ -123,7 +153,7 @@ class VelocityGraphs:
                 or torch.is_grad_enabled() or self.model.training):
             self.skipped += 1
             return self.eager_velocity(x_t, t, conditions, latent_mask, delta_t, context_kv)
-        width = _round_up(frames, FRAME_STEP)
+        width = _round_frames(frames)
         cond_embed = self.model._timestep_condition(t, delta_t, x_t.dtype)
         slot = self._slot(conditions, context_kv)
         out = self.call(F.pad(x_t, (0, 0, 0, width - frames)), cond_embed,
@@ -187,14 +217,22 @@ extern "C" __global__ void qk_rope(const half_t* x,const float* wq,const float* 
 }
 // y*sigmoid(g)。g は q/k/v/gate をまとめた積の最後の 1/4
 extern "C" __global__ void gate_attention(const half_t* y,const half_t* x,half_t* out,int rows){
-  long long i=(long long)blockIdx.x*1024+threadIdx.x, n=(long long)rows*1280;
-  for(int k=0;k<4;k++,i+=256) if(i<n) out[i]=f2h(h2f(y[i])/(1.f+expf(-h2f(x[i/1280*5120+3840+i%1280]))));
+  unsigned int i=(unsigned int)blockIdx.x*1024u+threadIdx.x, n=(unsigned int)rows*1280u;
+  for(int k=0;k<4;k++,i+=256u) if(i<n){
+    unsigned int r=i/1280u, c=i-r*1280u;
+    out[i]=f2h(h2f(y[i])/(1.f+__expf(-h2f(x[(long long)r*5120+3840+c]))));
+  }
 }
 // silu(a)*b。a・b は w1/w3 をまとめた積の前半・後半
 extern "C" __global__ void swiglu(const half_t* x,half_t* out,int rows,int W){
-  long long i=(long long)blockIdx.x*1024+threadIdx.x, n=(long long)rows*W;
-  for(int k=0;k<4;k++,i+=256) if(i<n){ long long r=i/W*2*W+i%W; float a=h2f(x[r]);
-    out[i]=f2h(a/(1.f+expf(-a))*h2f(x[r+W])); }
+  unsigned int uW=(unsigned int)W;
+  unsigned int i=(unsigned int)blockIdx.x*1024u+threadIdx.x, n=(unsigned int)rows*uW;
+  for(int k=0;k<4;k++,i+=256u) if(i<n){
+    unsigned int row=i/uW, c=i-row*uW;
+    long long r=(long long)row*2*uW+c;
+    float a=h2f(x[r]);
+    out[i]=f2h(a/(1.f+__expf(-a))*h2f(x[r+uW]));
+  }
 }
 """
 
@@ -234,6 +272,7 @@ class FusedVelocityGraphs(VelocityGraphs):
     """
 
     kv_dtype = torch.float16
+    velocity_input_dtype = torch.float16
 
     def __init__(self, model, checkpoint=None, log=None):
         self.add_norm, self.qk_rope, self.gate_attention, self.swiglu = gpu_kernels.build(
@@ -350,7 +389,7 @@ class FusedVelocityGraphs(VelocityGraphs):
         if self.call.disabled or frames > MAX_FRAMES or torch.is_grad_enabled():
             self.skipped += 1
             return self._core(x_t.half(), cond_embed, latent_mask, conditions.target_start, slot)
-        width = _round_up(frames, FRAME_STEP)
+        width = _round_frames(frames)
         out = self.call(F.pad(x_t.half(), (0, 0, 0, width - frames)), cond_embed,
                         F.pad(latent_mask, (0, width - frames)), conditions.target_start, slot)
         return out[:, :frames]

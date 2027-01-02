@@ -769,17 +769,18 @@ def install_split_encoding(text_tokenizer) -> None:
             texts = list(texts)
             if all(plain(t) for t in texts):
                 return original_batch(texts, max_length=max_length)
-            rows = [encode(t).tolist() for t in texts]
+            rows = [encode(t) for t in texts]
             if max_length is None:
-                max_length = max(max(len(r), 1) for r in rows)
+                max_length = max(max(int(r.numel()), 1) for r in rows)
             if max_length <= 0:
                 raise ValueError(f"max_length must be > 0, got {max_length}")
             batch = torch.full((len(rows), max_length), text_tokenizer.pad_token_id, dtype=torch.long)
             mask = torch.zeros((len(rows), max_length), dtype=torch.bool)
             for index, row in enumerate(rows):
-                row = row[:max_length]
-                batch[index, :len(row)] = torch.tensor(row, dtype=torch.long)
-                mask[index, :len(row)] = True
+                n = min(int(row.numel()), max_length)
+                if n > 0:
+                    batch[index, :n] = row[:n]
+                    mask[index, :n] = True
             return batch, mask
 
         text_tokenizer.batch_encode = batch_encode
@@ -807,11 +808,15 @@ _SCORES: dict[int, dict[int, float]] = {}
 def _scores(tokenizer) -> dict[int, float]:
     """Unigram の各トークンの出現度（logp）。Unigram 以外なら空。"""
     key = id(tokenizer)
-    if key not in _SCORES:
+    with _LOW_LOCK:
+        cached = _SCORES.get(key)
+        if cached is not None:
+            return cached
         model = json.loads(tokenizer.to_str()).get("model", {})
         vocab = model.get("vocab") if model.get("type") == "Unigram" else None
-        _SCORES[key] = {i: float(v[1]) for i, v in enumerate(vocab or [])}
-    return _SCORES[key]
+        result = {i: float(v[1]) for i, v in enumerate(vocab or [])}
+        _SCORES[key] = result
+        return result
 
 
 _FALLBACK = None

@@ -75,12 +75,10 @@ registerHotkeyWithCleanup({
   editor,
   name: "連続再生/停止",
   callback: () => {
-    if (!uiLocked.value) {
-      if (nowPlayingContinuously.value) {
-        stop();
-      } else {
-        void playContinuously();
-      }
+    if (nowPlayingContinuously.value) {
+      stop();
+    } else if (!uiLocked.value) {
+      void playContinuously();
     }
   },
 });
@@ -157,7 +155,12 @@ const usableButtons: Record<
   },
   STOP: {
     click: stop,
-    disable: computed(() => !store.getters.NOW_PLAYING),
+    disable: computed(
+      () =>
+        !store.getters.NOW_PLAYING &&
+        !nowPlayingContinuously.value &&
+        !uiLocked.value,
+    ),
   },
   EXPORT_AUDIO_SELECTED: {
     click: generateAndSaveSelectedAudio,

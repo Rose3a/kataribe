@@ -228,6 +228,7 @@ class WarmupJob:
     def _run(self, scope, todo, run_step, log, has_graph=None, vram_mb=None):
         log = log or (lambda message: None)
         wavs = {}
+        needed_contexts = {(s.speaker_id, s.context_key) for s in todo if s.context_key is not None}
         result, message = "done", None
         captured_total = 0
         before = _measure(vram_mb)
@@ -258,18 +259,20 @@ class WarmupJob:
                         context, _, _ = run_step(Step(step.speaker_id, step.speaker_name, step.context_key), None)
                         if context is None:
                             break
-                        wavs[(step.speaker_id, step.context_key)] = context
+                        if (step.speaker_id, step.context_key) in needed_contexts:
+                            wavs[(step.speaker_id, step.context_key)] = context
                 started = time.perf_counter()
                 wav, captures, kv_key = run_step(step, context)
                 if wav is None:  # 止められた（合成が来た・モデルが替わった）
                     break
                 captured_total += captures
-                wavs[(step.speaker_id, step.text_key)] = wav
+                if (step.speaker_id, step.text_key) in needed_contexts:
+                    wavs[(step.speaker_id, step.text_key)] = wav
                 if kv_key is not None:
                     # 続き生成の段も文脈 K/V の形は同じ長さの文と同じ
                     self._kv_keys.setdefault((step.speaker_id, step.text_key), kv_key)
                 elapsed_ms = (time.perf_counter() - started) * 1000
-                now = _measure(vram_mb) if captures else previous
+                now = _measure(vram_mb) if (captures and not self._cancel.is_set()) else previous
                 grown_mb = (None if now is None or previous is None else round(now - previous, 1))
                 previous = now if now is not None else previous
                 log(f"[warmup] {step.label}: {captures} graphs recorded ({elapsed_ms:.0f} ms"
@@ -285,7 +288,7 @@ class WarmupJob:
             result, message = "error", str(exc)
             log(f"[warmup] failed: {exc}")
         finally:
-            after = _measure(vram_mb)
+            after = None if self._cancel.is_set() else _measure(vram_mb)
             grown = ("" if before is None or after is None
                      else f"・VRAM {after - before:+.0f} MB")
             with self._lock:

@@ -97,13 +97,14 @@ class PointerRecorder:
     いちばん強く見ているか（ヘッドごとの argmax の大きい方）を残す。呼ばれるたびに上書きするので、
     合成が終わったときには最後のステップの値が残る。"""
 
-    def __init__(self, model, on_call=None):
+    def __init__(self, model, on_call=None, watch_calls=None):
         self.attention = model.blocks[POINTER_LAYER].attention
         self.pointer: torch.Tensor | None = None
         self.text_len = 0
         self.calls = 0
         # 呼び出しごとに on_call(self)。例外を投げると合成がそこで止まる（_Stop）
         self.on_call = on_call
+        self.watch_calls = set(watch_calls) if watch_calls else None
         self.handle = self.attention.register_forward_pre_hook(self._hook, with_kwargs=True)
 
     def close(self) -> None:
@@ -111,6 +112,9 @@ class PointerRecorder:
 
     @torch.no_grad()
     def _hook(self, mod, args, kwargs):
+        self.calls += 1
+        if self.watch_calls is not None and self.calls not in self.watch_calls:
+            return
         x = kwargs["x"][:1]
         seq_len = x.shape[1]
         q = mod.wq(x).reshape(1, seq_len, mod.heads, mod.head_dim)
@@ -130,9 +134,11 @@ class PointerRecorder:
         logits = logits.masked_fill(~valid[None, None, None, :], float("-inf"))
         self.pointer = logits.argmax(-1).amax(1)[0]  # (S,)
         self.text_len = int(valid.sum())
-        self.calls += 1
         if self.on_call is not None:
             self.on_call(self)
+
+
+_ORIGINAL_POINTER_RECORDER = PointerRecorder
 
 
 class EnginePointer:
@@ -377,8 +383,12 @@ def synthesize(runtime, request, log_fn=None, stream_decoder=None, engine=None):
             if getattr(request, "prefix_latent", None) is not None
             and getattr(runtime, "supports_prefix", False) else 0)
 
-    def watch(on_call):
-        return EnginePointer(engine, on_call) if engine is not None else PointerRecorder(runtime.model, on_call)
+    def watch(on_call, watch_calls=None):
+        if engine is not None:
+            return EnginePointer(engine, on_call)
+        if watch_calls is not None and PointerRecorder is _ORIGINAL_POINTER_RECORDER:
+            return PointerRecorder(runtime.model, on_call, watch_calls=watch_calls)
+        return PointerRecorder(runtime.model, on_call)
 
     def shrink_to(recorder):
         """(見積もり, 1 回目の長さ)。作り直すほど短くならなければ見積もりは None。"""
@@ -413,7 +423,12 @@ def synthesize(runtime, request, log_fn=None, stream_decoder=None, engine=None):
             frames, first_frames = preview
             stopped_at = f"preview{PREVIEW_STEPS}"
         else:
-            recorder = watch(early)
+            watch_calls = set()
+            if EARLY_CALL is not None:
+                watch_calls.add(EARLY_CALL)
+            if steps is not None:
+                watch_calls.add(steps)
+            recorder = watch(early, watch_calls=watch_calls or None)
             try:
                 first = runtime.synthesize(first_request, log_fn=log_fn)
             except _Stop as stop:

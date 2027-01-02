@@ -52,9 +52,10 @@ def windows(total: int, first: int = FIRST_FRAMES, sizes=NEXT_FRAMES):
 
 
 def to_pcm16(audio: torch.Tensor) -> bytes:
-    """(…, samples) float waveform -> little-endian int16 bytes."""
-    clipped = audio.detach().float().reshape(-1).clamp(-1.0, 1.0)
-    return clipped.mul(32767.0).round().to(torch.int16).cpu().numpy().tobytes()
+    """(…, samples) float waveform -> little-endian int16 bytes (matches libsndfile / float_to_pcm16)."""
+    v = audio.detach().float().reshape(-1) * 2147483648.0
+    v.round_().mul_(1.0 / 65536.0).floor_()
+    return v.nan_to_num_(nan=-32768.0).clamp_(-32768.0, 32767.0).to(torch.int16).cpu().numpy().tobytes()
 
 
 class StreamingDecode:

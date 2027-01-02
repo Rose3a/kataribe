@@ -74,16 +74,48 @@ class Launcher {
     process.Refresh();
     if (process.MainWindowHandle != IntPtr.Zero) return;
    } catch (InvalidOperationException) { return; }
-   Thread.Sleep(250);
+   Thread.Sleep(100);
   }
+ }
+
+ // Fast native check (C# 5) for already-completed setups so normal launches avoid spawning
+ // PowerShell + WMI + Python (~3-8s). Returns false whenever setup.ps1 should verify/repair.
+ static bool FastSetupReady(string box) {
+  try {
+   string local = Path.Combine(box, ".local");
+   string setupJson = Path.Combine(local, "setup.json");
+   string python = Path.Combine(local, "venv", "Scripts", "python.exe");
+   if (!File.Exists(setupJson) || !File.Exists(python)) return false;
+   string prebuilt = Path.Combine(box, "editor", "kataribe.exe");
+   string asset = Path.Combine(box, "voicevox-editor", "node_modules", "@quasar", "extras", "material-icons", "material-icons.css");
+   if (!File.Exists(prebuilt) && !File.Exists(asset)) return false;
+   string text = File.ReadAllText(setupJson);
+   string normBox = box.TrimEnd('\\', '/').Replace("\\", "\\\\");
+   if (text.IndexOf("\"setup-v2\"", StringComparison.OrdinalIgnoreCase) < 0) return false;
+   if (text.IndexOf(normBox, StringComparison.OrdinalIgnoreCase) < 0) return false;
+   if (text.IndexOf("\"watermarkReady\": true", StringComparison.OrdinalIgnoreCase) < 0
+       && text.IndexOf("\"watermarkReady\":true", StringComparison.OrdinalIgnoreCase) < 0) return false;
+   string comp = Path.Combine(local, "components.json");
+   if (File.Exists(comp)) {
+    string ct = File.ReadAllText(comp);
+    if (ct.IndexOf("\"removed\": true", StringComparison.OrdinalIgnoreCase) >= 0
+        || ct.IndexOf("\"removed\":true", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+   }
+   string sp = Path.Combine(local, "venv", "Lib", "site-packages");
+   if (!Directory.Exists(Path.Combine(sp, "fugashi"))
+       || !Directory.Exists(Path.Combine(sp, "unidic_lite"))
+       || !Directory.Exists(Path.Combine(sp, "silentcipher"))) return false;
+   return true;
+  } catch { return false; }
  }
 
  // 起動画面の裏で動く本体。失敗したときは error に案内を入れて 1 を返す（表示は Main が画面を閉じてから）。
  static int Start(string box, Splash splash, out string error) {
   error = null;
   splash.SetStatus("セットアップを確認しています…");
-  bool ready = File.Exists(Path.Combine(box,".local","setup.json")) && File.Exists(Path.Combine(box,".local","venv","Scripts","python.exe"));
-  int code = ready ? RunSetup(box, false) : 1;
+  int code = FastSetupReady(box) ? 0 : (
+   File.Exists(Path.Combine(box,".local","setup.json")) && File.Exists(Path.Combine(box,".local","venv","Scripts","python.exe"))
+    ? RunSetup(box, false) : 1);
   if (code != 0) {
    // 進み具合はセットアップの窓に出るので、その間は起動画面をしまう
    splash.HideWindow();

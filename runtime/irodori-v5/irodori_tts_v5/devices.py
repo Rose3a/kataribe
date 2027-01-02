@@ -136,18 +136,62 @@ def _synchronize_each(devices: tuple[torch.device, ...]) -> None:
             seen.add(key)
 
 
-def start_timer(*devices: torch.device) -> float:
+def start_timer(*devices: torch.device, sync: bool = True) -> float:
     """Start timing a stage. The devices finish their queued work first, so the stage is
     not charged for what was launched before it."""
-    _synchronize_each(devices)
+    if sync:
+        _synchronize_each(devices)
     return time.perf_counter()
 
 
-def elapsed_seconds(start: float, *devices: torch.device) -> float:
+def elapsed_seconds(start: float, *devices: torch.device, sync: bool = True) -> float:
     """Seconds since ``start_timer`` returned ``start``, once the devices have finished the
     work of the stage."""
-    _synchronize_each(devices)
+    if sync:
+        _synchronize_each(devices)
     return time.perf_counter() - start
+
+
+class AsyncTimer:
+    """Non-blocking stage timer using CUDA Events on single-GPU pipelines.
+
+    Falls back to wall-clock timing on CPU or multi-device pipelines without
+    calling ``torch.cuda.synchronize()`` between stages.
+    """
+
+    def __init__(self, *devices: torch.device):
+        cuda_indices = {d.index if d.index is not None else 0 for d in devices if d.type == "cuda"}
+        self.use_cuda_events = (
+            len(cuda_indices) == 1
+            and all(d.type in ("cuda", "cpu") for d in devices)
+            and torch.cuda.is_available()
+        )
+        self.device = next((d for d in devices if d.type == "cuda"), None)
+        self._start_ev = None
+        self._end_ev = None
+        self._start_wall = time.perf_counter()
+        self._end_wall: float | None = None
+        if self.use_cuda_events:
+            ev = torch.cuda.Event(enable_timing=True)
+            ev.record()
+            self._start_ev = ev
+
+    def stop(self) -> AsyncTimer:
+        if self.use_cuda_events and self._end_ev is None:
+            ev = torch.cuda.Event(enable_timing=True)
+            ev.record()
+            self._end_ev = ev
+        elif self._end_wall is None:
+            self._end_wall = time.perf_counter()
+        return self
+
+    def elapsed(self) -> float:
+        self.stop()
+        if self.use_cuda_events and self._start_ev is not None and self._end_ev is not None:
+            self._end_ev.synchronize()
+            return self._start_ev.elapsed_time(self._end_ev) / 1000.0
+        end = self._end_wall if self._end_wall is not None else time.perf_counter()
+        return end - self._start_wall
 
 
 def release_device_memory(*devices: torch.device) -> None:

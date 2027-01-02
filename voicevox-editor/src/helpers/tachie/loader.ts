@@ -12,7 +12,17 @@ import {
 /** 画面に出す大きさには十分な高さ。大きな PSD は、読み込むときにここまで縮める。 */
 export const MAX_TACHIE_HEIGHT = 1600;
 
-function toCanvas(pixels: PixelData): OffscreenCanvas | undefined {
+function releaseCanvas(canvas: OffscreenCanvas | undefined): void {
+  if (canvas != undefined) {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+function toCanvas(
+  pixels: PixelData,
+  alphaFromRed = false,
+): { canvas: OffscreenCanvas; area: number } | undefined {
   const { width, height, data } = pixels;
   if (width <= 0 || height <= 0) return undefined;
   const canvas = new OffscreenCanvas(width, height);
@@ -22,10 +32,17 @@ function toCanvas(pixels: PixelData): OffscreenCanvas | undefined {
   else if (data instanceof Float32Array)
     for (let i = 0; i < bytes.length; i++) bytes[i] = data[i] * 255;
   else bytes.set(data);
+  let area = 0;
+  if (alphaFromRed) {
+    for (let i = 0; i < bytes.length; i += 4) bytes[i + 3] = bytes[i];
+  } else {
+    for (let i = 3; i < bytes.length; i += 4) area += bytes[i];
+    area /= 255;
+  }
   canvas
     .getContext("2d")
     ?.putImageData(new ImageData(bytes, width, height), 0, 0);
-  return canvas;
+  return { canvas, area };
 }
 
 /** 元の絵の (left, top) にある絵を scale 倍し、画素の境目にそろえて置く。 */
@@ -62,15 +79,12 @@ function readMask(layer: Layer, scale: number): RenderLayer["mask"] {
   const showOutside = (mask.defaultColor ?? 0) > 127;
   const outside = { image: undefined, left: 0, top: 0, showOutside };
   if (mask.imageData == undefined) return outside;
-  const canvas = toCanvas(mask.imageData);
-  const context = canvas?.getContext("2d");
-  if (canvas == undefined || context == undefined) return outside;
-  // 濃淡の絵を、同じ濃さの不透明度に直す
-  const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
-  for (let i = 0; i < pixels.data.length; i += 4)
-    pixels.data[i + 3] = pixels.data[i];
-  context.putImageData(pixels, 0, 0);
-  const placed = place(canvas, mask.left ?? 0, mask.top ?? 0, scale);
+  const converted = toCanvas(mask.imageData, true);
+  if (converted == undefined) return outside;
+  const placed = place(converted.canvas, mask.left ?? 0, mask.top ?? 0, scale);
+  if (placed == undefined || placed.image !== converted.canvas) {
+    releaseCanvas(converted.canvas);
+  }
   return placed == undefined ? outside : { ...placed, showOutside };
 }
 
@@ -108,13 +122,19 @@ export async function loadPsd(
           : undefined;
       delete layer.imageData; // 変換し終えた元の絵は、すぐ手放す
       const placed =
-        source && place(source, layer.left ?? 0, layer.top ?? 0, scale);
+        source && place(source.canvas, layer.left ?? 0, layer.top ?? 0, scale);
+      if (source != undefined && placed?.image !== source.canvas) {
+        releaseCanvas(source.canvas);
+      }
+      const area =
+        source != undefined ? source.area * scale * scale : undefined;
       // 絵の無いレイヤー（調整レイヤーなど）は描けないが、切り抜きの順番のために残す
       result.push({
         node,
         image: isFolder
           ? undefined
           : (placed?.image ?? new OffscreenCanvas(1, 1)),
+        area,
         left: placed?.left ?? 0,
         top: placed?.top ?? 0,
         opacity: (layer.opacity ?? 1) * (layer.fillOpacity ?? 1),
@@ -193,7 +213,10 @@ export async function loadImageSet(
         if (y < top) top = y;
         if (y > bottom) bottom = y;
       }
-    if (right < 0) return undefined;
+    if (right < 0) {
+      releaseCanvas(canvas);
+      return undefined;
+    }
     // 薄い境目を残さないように、少し広く取る
     left = Math.max(0, left - 2);
     top = Math.max(0, top - 2);
@@ -202,6 +225,7 @@ export async function loadImageSet(
       Math.min(height, bottom + 3) - top,
     );
     image.getContext("2d")?.drawImage(canvas, -left, -top);
+    releaseCanvas(canvas);
     return { image, left, top };
   };
   const names: Record<string, string | undefined> = {
@@ -214,9 +238,13 @@ export async function loadImageSet(
     "*口_お": set.mouths?.o,
     "*目_閉じ": set.blink,
   };
-  const parts = new Map<string, Awaited<ReturnType<typeof difference>>>();
-  for (const [name, src] of Object.entries(names))
-    if (src != undefined) parts.set(name, await difference(src));
+  const entries = Object.entries(names).filter(
+    (entry): entry is [string, string] => entry[1] != undefined,
+  );
+  const decoded = await Promise.all(
+    entries.map(async ([name, src]) => [name, await difference(src)] as const),
+  );
+  const parts = new Map<string, Awaited<ReturnType<typeof difference>>>(decoded);
   const folder = (label: string, rest: string) => ({
     name: `!${label}`,
     children: [

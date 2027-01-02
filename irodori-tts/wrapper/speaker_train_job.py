@@ -145,14 +145,17 @@ class SpeakerTrainJob:
         return sorted(found, key=lambda r: str(r.get("created") or ""), reverse=True)
 
     @staticmethod
-    def record(name: str) -> dict:
+    def record(name: str, generation: str | None = None) -> dict:
         import speaker_train as st
 
         try:
             name = st.validate_name(name)
         except st.TrainError as exc:
             raise ValueError(str(exc)) from exc
-        candidates = [st.output_paths(name, "v5")[1], st.output_paths(name, "v4")[1]]
+        if generation in ("v4", "v5"):
+            candidates = [st.output_paths(name, generation)[1]]
+        else:
+            candidates = [st.output_paths(name, "v5")[1], st.output_paths(name, "v4")[1]]
         existing = [p for p in candidates if p.is_file()]
         if not existing:
             raise FileNotFoundError(f"「{name}」の学習の記録がありません")
@@ -256,7 +259,8 @@ class SpeakerTrainJob:
                 else:
                     self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                                  encoding="utf-8", errors="replace", env=env, cwd=str(HERE),
-                                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                                 start_new_session=(os.name != "nt"))
             if cancelled:
                 return self.status()
         except OSError as exc:
@@ -280,7 +284,13 @@ class SpeakerTrainJob:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         else:
-            proc.kill()
+            import signal
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.kill()
         return self.status()
 
     def stop(self) -> dict:

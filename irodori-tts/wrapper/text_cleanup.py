@@ -107,6 +107,11 @@ def _digits(number: str) -> str:
     return "".join(_DIGIT_READINGS[d] for d in number)
 
 
+_UNIT = None
+_DEDUP_COMMA = re.compile(r"、[ 、]*")
+_AFTER_PUNCT_COMMA = re.compile(r"(^|[。!?])、+")
+
+
 def _man(number: str) -> str:
     """4桁ずつ万・億・兆で区切る（1234567 → 123万4567、100000 → 10万）。
 
@@ -114,6 +119,8 @@ def _man(number: str) -> str:
     （100000人 → イチマンニン）。区切ると全部読めた（work/numbers/）。
     """
     n = int(number.replace(",", ""))
+    if n >= 10 ** 16:
+        return number.replace(",", "")
     out = ""
     for unit, name in ((10 ** 12, "兆"), (10 ** 8, "億"), (10 ** 4, "万")):
         if n // unit % 10000:
@@ -129,7 +136,7 @@ _COUNTERS = ("円|ドル|ユーロ|ポンド|元|ウォン|人|名|個|件|本|�
              "年間|か月|カ月|ヶ月|週間|万|億|兆|%|パーセント|ポイント|メートル|キロ|グラム|トン|リットル|"
              "カロリー|バイト")
 _QUANTITY = re.compile(
-    rf"(?<![0-9A-Za-z.,\-])([1-9][0-9]{{4,15}}|[1-9][0-9]{{0,2}}(?:,[0-9]{{3}})+)(?![0-9]|[.,\-][0-9])"
+    rf"(?<![0-9A-Za-z.,\-])([1-9][0-9]{{4,15}}|[1-9][0-9]{{0,2}}(?:,[0-9]{{3}}){{1,4}})(?![0-9]|[.,\-][0-9])"
     rf"(?=\s?(?:{_COUNTERS})|(?<=[0-9],[0-9]{{3}}))")
 
 
@@ -143,8 +150,8 @@ _RULES = [
     # 時刻（12:30 → 12時30分、9:05 → 9時5分）。比率の 16:9 などは分が2桁でないので当たらない
     (re.compile(r"(?<![0-9:])([01]?[0-9]|2[0-4]):([0-5][0-9])(?![0-9:])"),
      lambda m: f"{int(m[1])}時" + ("" if m[2] == "00" else f"{int(m[2])}分")),
-    # 日付（2024/10/11・2024-10-11 → 2024年10月11日）。年が4桁のものだけ
-    (re.compile(r"(?<![0-9])((?:19|20)[0-9]{2})[/\-.]([01]?[0-9])[/\-.]([0-3]?[0-9])(?![0-9])"),
+    # 日付（2024/10/11・2024-10-11 → 2024年10月11日）。年が4桁で月日が妥当なものだけ
+    (re.compile(r"(?<![0-9])((?:19|20)[0-9]{2})[/\-.](0?[1-9]|1[0-2])[/\-.](0?[1-9]|[12][0-9]|3[01])(?![0-9])"),
      lambda m: f"{m[1]}年{int(m[2])}月{int(m[3])}日"),
     # 郵便番号（〒100-0001 → 郵便番号 1 0 0 の 0 0 0 1）
     (re.compile(r"〒\s?([0-9]{3})-?([0-9]{4})"), lambda m: f"郵便番号、{_digits(m[1])}の{_digits(m[2])}、"),
@@ -164,10 +171,10 @@ _RULES = [
     # 序数（1st・2nd・3rd・4th）
     (re.compile(r"(?<![0-9A-Za-z])([0-9]{1,3})(?:st|nd|rd|th|ST|ND|RD|TH)(?![A-Za-z])"), _ordinal),
     # 敬称・ページ・巻の略記（英語の辞書に当たると Dr. → ドライブ、vol → ブイオーエル になる）
-    (re.compile(r"(?<![A-Za-z])Dr\.\s?(?=[A-Za-z])"), lambda m: "ドクター "),
-    (re.compile(r"(?<![A-Za-z])Mr\.\s?(?=[A-Za-z])"), lambda m: "ミスター "),
-    (re.compile(r"(?<![A-Za-z])Mrs\.\s?(?=[A-Za-z])"), lambda m: "ミセス "),
-    (re.compile(r"(?<![A-Za-z])Ms\.\s?(?=[A-Za-z])"), lambda m: "ミズ "),
+    (re.compile(r"(?<![A-Za-z])Dr\.\s?(?=[A-Za-zぁ-んァ-ヴ一-龯])"), lambda m: "ドクター "),
+    (re.compile(r"(?<![A-Za-z])Mr\.\s?(?=[A-Za-zぁ-んァ-ヴ一-龯])"), lambda m: "ミスター "),
+    (re.compile(r"(?<![A-Za-z])Mrs\.\s?(?=[A-Za-zぁ-んァ-ヴ一-龯])"), lambda m: "ミセス "),
+    (re.compile(r"(?<![A-Za-z])Ms\.\s?(?=[A-Za-zぁ-んァ-ヴ一-龯])"), lambda m: "ミズ "),
     (re.compile(r"(?<![A-Za-z])pp?\.\s?([0-9]+)(?:\s?[-〜~]\s?([0-9]+))?"),
      lambda m: f"{m[1]}ページ" + (f"から{m[2]}ページ" if m[2] else "")),
     (re.compile(r"(?<![A-Za-z])(?:vol|Vol|VOL)\.\s?(?=[0-9])"), lambda m: "ボリューム"),
@@ -264,9 +271,13 @@ def clean_pasted_text(text: str, acting_tags: bool = True, preserve_tags: bool =
     for pattern, replace in _RULES:
         text = pattern.sub(replace, text)
     text = _ARROWS.sub("、", text)
-    text = _line_breaks_to_pauses(text.strip(), extra_no_pause=marker_close)
-    text = re.sub(r"、[ 、]*", "、", text)
-    text = re.sub(r"(^|[。!?])、+", r"\1", text)
+    if "\n" in text:
+        text = _line_breaks_to_pauses(text.strip(), extra_no_pause=marker_close)
+    else:
+        text = text.strip()
+    if "、" in text:
+        text = _DEDUP_COMMA.sub("、", text)
+        text = _AFTER_PUNCT_COMMA.sub(r"\1", text)
     text = text.strip(" 、" + SPLIT_MARK)
     if tags:
         for index, token in enumerate(tags):

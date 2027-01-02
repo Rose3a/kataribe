@@ -198,9 +198,15 @@ async function cancel() {
 
 let pollTimer: number | undefined;
 let stopped = false;
+let missCount = 0;
+let lastEndpoint: string | undefined;
 
 async function poll() {
   const url = endpoint.value;
+  if (url !== lastEndpoint) {
+    lastEndpoint = url;
+    missCount = 0;
+  }
   let next: IrodoriWarmupStatus | undefined;
   if (url != undefined) {
     try {
@@ -209,6 +215,7 @@ async function poll() {
       next = undefined;
     }
   }
+  missCount = next == undefined ? Math.min(missCount + 1, 5) : 0;
   const prev = status.value;
   applyStatus(next);
   if (next != undefined && isNewIrodoriWarmupLoad(prev, next)) {
@@ -236,10 +243,12 @@ async function poll() {
     }
   }
   if (!stopped) {
-    pollTimer = window.setTimeout(
-      () => void poll(),
-      status.value?.running ? 500 : 2000,
-    );
+    const delay = status.value?.running
+      ? 500
+      : missCount > 0
+        ? Math.min(30000, 2000 * 2 ** missCount)
+        : 2000;
+    pollTimer = window.setTimeout(() => void poll(), delay);
   }
 }
 

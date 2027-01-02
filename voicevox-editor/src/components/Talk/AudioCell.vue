@@ -1173,10 +1173,12 @@ const canAppendTake = computed(() => {
   );
 });
 const isTakeContextStale = computed(() =>
-  isTakeGroupStaleForContext(
-    takeGroup.value,
-    currentPreviousLineContextId(store.state, props.audioKey),
-  ),
+  takeGroup.value?.contextId == undefined
+    ? false
+    : isTakeGroupStaleForContext(
+        takeGroup.value,
+        currentPreviousLineContextId(store.state, props.audioKey),
+      ),
 );
 const isTakePlaying = (takeId: string) =>
   playingTakeState.value?.audioKey === props.audioKey &&

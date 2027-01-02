@@ -143,6 +143,7 @@ const deferredProgressStart = () => {
   // 3秒待ってから表示する
   timeoutId = setTimeout(() => {
     isShowProgress.value = true;
+    startBackendPolling();
   }, 3000);
 };
 
@@ -156,7 +157,6 @@ watch(progress, (newValue, oldValue) => {
     // 非表示 → 処理中
     deferredProgressStart();
     isDeterminate.value = false;
-    startBackendPolling();
   } else if (oldValue !== -1 && 0 < newValue) {
     // 処理中 → 処理中(0%より大きな値)
     // 0 < value <= 1の間のみ進捗を%で表示する

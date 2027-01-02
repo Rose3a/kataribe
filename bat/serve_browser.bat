@@ -24,7 +24,9 @@ set "npm_package_name=voicevox-irodori"
 rem vite.config.ts reads the app version from npm_package_version, which only
 rem exists when pnpm/npm starts vite. Read it from package.json here for the
 rem direct node launch so the title always matches the package version.
-for /f "usebackq delims=" %%v in (`call "%NODE%" -p "require('./package.json').version"`) do set "npm_package_version=%%v"
+if not defined npm_package_version (
+  for /f "usebackq delims=" %%v in (`call "%NODE%" -p "require('./package.json').version"`) do set "npm_package_version=%%v"
+)
 if not defined npm_package_version (
   echo Could not read the version from voicevox-editor\package.json.
   exit /b 1

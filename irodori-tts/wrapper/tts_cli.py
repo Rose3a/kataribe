@@ -770,11 +770,17 @@ class TorchBackend:
         if self.codec is None and decoder_variant and decoder_variant != "full":
             import codec_decoder
             try:
-                if (self.device == "cuda"
-                        and codec_decoder.is_distilled_decoder(decoder_variant)
-                        and codec_fp16.install_distilled(self.runtime, decoder_variant)):
-                    print(f"[torch] codec decoder (FP16 fused): {decoder_variant}", file=sys.stderr, flush=True)
-                elif codec_decoder.install_torch_decoder(self.runtime, decoder_variant, triton=True):
+                installed_distilled = False
+                if self.device == "cuda" and codec_decoder.is_distilled_decoder(decoder_variant):
+                    try:
+                        import triton_codec
+                        installed_distilled = triton_codec.install_distilled(self.runtime, decoder_variant)
+                    except Exception:  # noqa: BLE001
+                        installed_distilled = False
+                    if not installed_distilled and codec_fp16.install_distilled(self.runtime, decoder_variant):
+                        installed_distilled = True
+                        print(f"[torch] codec decoder (FP16 fused): {decoder_variant}", file=sys.stderr, flush=True)
+                if not installed_distilled and codec_decoder.install_torch_decoder(self.runtime, decoder_variant, triton=True):
                     print(f"[torch] codec decoder: {decoder_variant}", file=sys.stderr, flush=True)
             except Exception as exc:  # noqa: BLE001 - fall back to the full PyTorch codec
                 print(f"[torch] distilled codec decoder ({decoder_variant}) unavailable, using full codec: {exc}",
@@ -800,6 +806,14 @@ class TorchBackend:
                     self.stream_decoder.before = velocity.release
             vram_trim.repack_storages(self.runtime.model, self.runtime.codec.model, self.stream_decoder,
                                       (getattr(self, "graphs", None) or {}).get("velocity"))
+            if (self.generation == "v5"
+                    and getattr(self, "graphs", None)
+                    and os.environ.get("IRODORI_CUDA_GRAPH_PREWARM", "1") != "0"):
+                import cuda_graphs
+                try:
+                    self._worker.run(lambda: cuda_graphs.prewarm_v5(self.runtime.model, buckets=(32,), log=None))
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _graphs_wanted(self) -> bool:
         choice = os.environ.get("IRODORI_CUDA_GRAPHS")
@@ -892,8 +906,14 @@ class TorchBackend:
                 window = str(vram_trim.codec_window(self.codec.engine))
             else:
                 import codec_fp16
-                # 蒸留版と 24kHz のデコーダは作業領域が小さく、24kHz は窓を縮めると音が少し変わるので 300 のまま
-                window = "240" if isinstance(self.stream_decoder.inner, (codec_fp16.Decoder, codec_fp16.DistilledDecoderFp16)) else "300"
+                # 蒸留版と 24kHz のデコーダは作業領域が小さい。triton_fast_decoder は O(T) なので分割しない
+                inner = self.stream_decoder.inner
+                if type(inner).__module__ == "triton_fast_decoder":
+                    window = "0"
+                elif isinstance(inner, (codec_fp16.Decoder, codec_fp16.DistilledDecoderFp16)):
+                    window = "240"
+                else:
+                    window = "300"
             self.stream_decoder.chunk_frames = int(os.environ.get("IRODORI_CODEC_CHUNK_FRAMES", window)) or None
         self.idle_release = vram_trim.IdleRelease(self.busy, delay=vram_trim.idle_delay(low_vram))
 
@@ -1050,8 +1070,11 @@ class TrtBackend:
             if self.engine.takes_mod:
                 # 表は覚えておくので、重み（約 80MB）は CPU に置いても遅くならない
                 on_cpu = low_vram or os.environ.get("IRODORI_TRT_LOW_VRAM", "1") != "0"
-                self.adaln = trt_v5.V5AdalnPrecompute(self.runtime.model, low_vram=on_cpu,
-                                                      checkpoint=checkpoint if self.engine.fp16 else None)
+                self.adaln = trt_v5.V5AdalnPrecompute(
+                    self.runtime.model, low_vram=on_cpu,
+                    checkpoint=checkpoint if self.engine.fp16 else None,
+                    target_dtype=torch.float16 if self.engine.fp16 else None,
+                )
                 trt_v5.install_v5_sample_hook(self.runtime.model, self.adaln)
                 print(f"[trt] v5 adaLN precompute: {self.adaln.bytes / 2**20:.0f} MB of weights on "
                       f"{'CPU' if self.adaln.low_vram else 'GPU'}", file=sys.stderr, flush=True)
@@ -1708,9 +1731,10 @@ class IrodoriTTS:
                 runtime.tokenizer = tokenizer
             install_split_encoding(tokenizer)
             self.split_encoding = True
-        # 同じ参照音声を毎回エンコードし直さない（v5 ランタイムには標準キャッシュあり）
-        if (self.generation == "v4"
-                and runtime is not None and hasattr(runtime, "_load_reference_latent")):
+        # 同じ参照音声を毎回エンコードし直さない（v4/v5 ともに内容の SHA-256 でキャッシュする）
+        if runtime is not None and (
+            hasattr(runtime, "_reference_wavs") or hasattr(runtime, "_load_reference_latent")
+        ):
             import reference_cache
             reference_cache.install(runtime)
         # Pick each speaker's embedding made for this model's width and generation.
@@ -2334,7 +2358,8 @@ def _run_serve(args: argparse.Namespace, tts: IrodoriTTS) -> int:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class Handler(BaseHTTPRequestHandler):
-        slots = threading.BoundedSemaphore(2)
+        slots = threading.BoundedSemaphore(1)
+        timeout = 15
         def log_message(self, fmt, *a):
             sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % a))
 
@@ -2404,7 +2429,7 @@ def _run_serve(args: argparse.Namespace, tts: IrodoriTTS) -> int:
                 self._send(400, json.dumps({"error": str(e)},
                                            ensure_ascii=False).encode("utf-8"))
                 return
-            payload = json.dumps(result, ensure_ascii=False).encode("utf-8")
+            payload = json.dumps({k: v for k, v in result.items() if k != "latent"}, ensure_ascii=False).encode("utf-8")
             self._send(200, payload)
 
         def _send(self, code: int, body: bytes) -> None:

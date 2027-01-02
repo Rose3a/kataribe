@@ -10,6 +10,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import struct
 import sys
 import tempfile
@@ -24,7 +25,7 @@ from urllib.parse import urlparse, parse_qs
 
 import console_ui
 import debug_metrics
-from voicevox_engine import (Handler, VoicevoxAdapter, ROOT, ENGINE_UUID_NAMESPACE,
+from voicevox_engine import (ALLOWED_ORIGINS, Handler, VoicevoxAdapter, ROOT, ENGINE_UUID_NAMESPACE,
                               TINY_PNG, SESSION_TOKEN, MAX_BODY_BYTES, MAX_TEXT_CHARS,
                               MAX_TEXT_CHARS_V5, DEFAULT_SPEAKER_NAME, ENGINE_VERSION, _speaker_resource_index,
                               _speaker_uuid_index)
@@ -208,6 +209,8 @@ class EditorAdapter:
             self.settings = saved
         except (OSError, ValueError, TypeError, KeyError):
             pass
+        self.resource_index = {}
+        self.resource_digests = {}
         self._apply_asr_settings(self.settings)
         self.refresh()
 
@@ -242,21 +245,33 @@ class EditorAdapter:
 
     def available_backends(self):
         result = {"cpu": True, "cuda": False, "triton": False, "trt": False, "radeon": False}
+        cuda_ver = None
         try:
             import torch
             result["cuda"] = bool(torch.cuda.is_available())
+            cuda_ver = getattr(torch.version, "cuda", None)
         except ImportError:
             pass
-        import importlib.util
-        result["triton"] = (
-            result["cuda"]
-            and importlib.util.find_spec("triton") is not None
-            and bool(torch.version.cuda)  # ROCm 版でも is_available は True。カーネルは NVIDIA 専用
-            and torch.cuda.get_device_capability()[0] >= 8
-        )
-        result["trt"] = (result["cuda"] and importlib.util.find_spec("tensorrt") is not None
-                         and torch.cuda.is_bf16_supported()
-                         and (ROOT / 'bf16-fallback/fallback_bf16.py').is_file())
+        key = (result["cuda"], cuda_ver)
+        cached = getattr(self, "_cached_gpu_caps", None)
+        if cached is not None and cached[0] == key:
+            result["triton"], result["trt"] = cached[1], cached[2]
+        else:
+            import importlib.util
+            triton_ok = (
+                result["cuda"]
+                and importlib.util.find_spec("triton") is not None
+                and bool(cuda_ver)  # ROCm 版でも is_available は True。カーネルは NVIDIA 専用
+                and torch.cuda.get_device_capability()[0] >= 8
+            )
+            trt_ok = (
+                result["cuda"]
+                and importlib.util.find_spec("tensorrt") is not None
+                and torch.cuda.is_bf16_supported()
+                and (ROOT / 'bf16-fallback/fallback_bf16.py').is_file()
+            )
+            self._cached_gpu_caps = (key, triton_ok, trt_ok)
+            result["triton"], result["trt"] = triton_ok, trt_ok
         result["radeon"] = (REPO_ROOT / "work" / "amd-dml-venv").is_dir() and (REPO_ROOT / "work" / "codec_decoder.onnx").is_file()
         return result
 
@@ -616,7 +631,7 @@ class EditorAdapter:
         cache_mb = value.get("audio_cache_mb", DEFAULT_AUDIO_CACHE_MB)
         if isinstance(cache_mb, bool) or not isinstance(cache_mb, int) or not 0 <= cache_mb <= 1024:
             raise ValueError("audio_cache_mb は0〜1024の整数で指定してください")
-        if not isinstance(value["seed"], int) or not 0 <= value["seed"] < 2**31:
+        if isinstance(value["seed"], bool) or not isinstance(value["seed"], int) or not 0 <= value["seed"] < 2**31:
             raise ValueError("seedは0〜2147483647です")
         try:
             sway_coeff = float(value.get("sway_coeff", -1.0))
@@ -1295,7 +1310,7 @@ class EditorAdapter:
                 os.environ.pop("IRODORI_TRT_CODEC_PLAN", None)
                 os.environ["IRODORI_TRT_CODEC"] = "0"
             delegate = VoicevoxAdapter(self.settings["backend"], 50125, resolve_embed_dirs(),
-                                       plan, self._progress_event)
+                                       plan, self._progress_event, build_catalog=False)
         finally:
             if prev_trt_codec is None:
                 os.environ.pop("IRODORI_TRT_CODEC", None)
@@ -1402,6 +1417,7 @@ class EditorAdapter:
             fallback = _fallback_icon()
             fallback_payload = fallback[1] if fallback else TINY_PNG
             speaker_sources = {}
+            dir_cache: dict[Path, set[str]] = {}
             for name in [""] + names:
                 uid = uuid.uuid5(ENGINE_UUID_NAMESPACE, name or "no-speaker")
                 sid = (uid.int % (2**31 - 1)) if name else 0
@@ -1415,10 +1431,10 @@ class EditorAdapter:
                 source = cassette.path_for(name) if name else None
                 if source:
                     speaker_sources[str(uid)] = Path(source)
-                portrait = portrait_for(source) if source else None
-                mouth = mouth_open_thumbnail_for(source) if source else None
-                blink = blink_thumbnail_for(source) if source else None
-                mouth_parts = mouth_parts_for(source) if source else None
+                portrait = portrait_for(source, dir_cache=dir_cache) if source else None
+                mouth = mouth_open_thumbnail_for(source, dir_cache=dir_cache) if source else None
+                blink = blink_thumbnail_for(source, dir_cache=dir_cache) if source else None
+                mouth_parts = mouth_parts_for(source, dir_cache=dir_cache) if source else None
                 credit = credit_for(source) if source else None
                 policy = policy_for(source) if source else None
                 folder = cassette.folder_for(name) if name else None
@@ -1455,17 +1471,21 @@ class EditorAdapter:
                 self.resource_digests = resource_digests
                 self.speaker_index = speaker_index
                 delegate = self.delegate
-            if delegate:
-                delegate.refresh()
+        if delegate:
+            delegate.refresh()
 
     def mix_speakers(self):
         speaker_dim = self._model_speaker_dim()
         cassette = SpeakerCassette(resolve_embed_dirs(), preferred_dim=speaker_dim,
                                    preferred_generation=self._model_generation())
-        # 声づくりの声は埋め込みを持たないので、マージには使えない
+        # 声づくりの声は埋め込みを持たないので、マージには使えない。
+        # compose_speaker_mix は 16x768 固定のため、非互換の話者（64トークンの v5 や 1280 次元）を除く。
+        tokens_fn = getattr(cassette, "tokens_for", lambda _name: None)
         return [dict(id=name, name=display_name_for(name))
                 for name in self._usable_speakers(cassette, speaker_dim)
-                if not getattr(cassette, "is_voice", lambda _name: False)(name)]
+                if not getattr(cassette, "is_voice", lambda _name: False)(name)
+                and cassette.dim_for(name) in (None, 768)
+                and tokens_fn(name) in (None, 16)]
 
     def mix_recipes(self):
         recipes = []
@@ -1708,10 +1728,21 @@ class EditorAdapter:
         icon = image[1] if image else TINY_PNG
         with self.speaker_lock, self.state_lock:
             speakers = [dict(s, icon=icon) if s["speaker_uuid"] == speaker_uuid else s for s in self.speakers_json]
-            resources = _speaker_resource_index(speakers)
+            resource_index = getattr(self, "resource_index", None)
+            resource_digests = getattr(self, "resource_digests", None)
+            if resource_index is None:
+                resource_index = {}
+                self.resource_index = resource_index
+            if resource_digests is None:
+                resource_digests = {value: d for d, value in resource_index.items()}
+                self.resource_digests = resource_digests
+            digest = resource_digests.get(icon)
+            if digest is None:
+                import hashlib
+                digest = hashlib.sha256(icon.encode("ascii")).hexdigest()
+                resource_index[digest] = icon
+                resource_digests[icon] = digest
             self.speakers_json = speakers
-            self.resource_index = resources
-            self.resource_digests = {value: digest for digest, value in resources.items()}
             self.speaker_index = _speaker_uuid_index(speakers)
 
     def tachie_save(self, payload):
@@ -1851,7 +1882,6 @@ class EditorAdapter:
         return name, sid
 
     def _synthesize(self, query, speaker_id):
-        self.validate(self.settings)
         if True:
             if speaker_id not in self.id_to_name:
                 raise ValueError("話者が見つかりません。話者一覧を更新してください")
@@ -2153,13 +2183,41 @@ class EditorHandler(Handler):
             if not self._authorized():
                 return self._json(403, {"detail": "invalid local origin/session"})
             try:
-                source = self.adapter.tachie_source(parse_qs(urlparse(self.path).query).get("speaker", [""])[0])
+                parsed_q = parse_qs(urlparse(self.path).query)
+                source = self.adapter.tachie_source(parsed_q.get("speaker", [""])[0])
                 if path == "/irodori/tachie":
                     return self._json(200, tachie_store.describe(source))
                 psd = tachie_store.find_psd(source)
                 if psd is None:
                     return self._json(404, {"detail": "PSD の立ち絵がありません"})
-                return self._send(200, psd.read_bytes(), "image/vnd.adobe.photoshop")
+                stat = psd.stat()
+                version = f"{stat.st_mtime_ns}-{stat.st_size}"
+                etag = f'"{version}"'
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    origin = self.headers.get("Origin")
+                    self.send_header("Vary", "Origin")
+                    if origin in ALLOWED_ORIGINS or self._compat_origin():
+                        self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return None
+                self.send_response(200)
+                origin = self.headers.get("Origin")
+                self.send_header("Vary", "Origin")
+                if origin in ALLOWED_ORIGINS or self._compat_origin():
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Content-Type", "image/vnd.adobe.photoshop")
+                self.send_header("Content-Length", str(stat.st_size))
+                self.send_header("ETag", etag)
+                if parsed_q.get("v", [""])[0] == version:
+                    self.send_header("Cache-Control", "private, max-age=31536000, immutable")
+                else:
+                    self.send_header("Cache-Control", "private, no-cache")
+                self.end_headers()
+                with psd.open("rb") as fh:
+                    shutil.copyfileobj(fh, self.wfile, length=1 << 20)
+                return None
             except FileNotFoundError as exc:
                 return self._json(404, {"detail": str(exc)})
         if path in ("/irodori/speaker-train", "/irodori/speaker-train/options", "/irodori/speaker-train/record"):
@@ -2224,10 +2282,15 @@ class EditorHandler(Handler):
             uploaded = Path(handle.name)
             try:
                 self._body_taken = True
-                with handle:
-                    while length > 0 and (chunk := self.rfile.read(min(1 << 20, length))):
-                        handle.write(chunk)
-                        length -= len(chunk)
+                prev_timeout = self.connection.gettimeout()
+                self.connection.settimeout(60.0)
+                try:
+                    with handle:
+                        while length > 0 and (chunk := self.rfile.read(min(1 << 20, length))):
+                            handle.write(chunk)
+                            length -= len(chunk)
+                finally:
+                    self.connection.settimeout(prev_timeout)
                 if length:
                     raise ValueError("ファイルを最後まで受け取れませんでした")
                 result = tachie_store.install(source, uploaded, query.get("name", [""])[0],
@@ -2247,7 +2310,8 @@ class EditorHandler(Handler):
     def do_POST(self):
         if not self._authorized():
             return self._json(403, {"detail": "invalid local origin/session"})
-        if urlparse(self.path).path == "/irodori/tachie/psd":
+        path = urlparse(self.path).path
+        if path == "/irodori/tachie/psd":
             return self._tachie_upload()
         voice_actions = {"/irodori/line-mix/save": self.adapter.line_mix_save,
                          "/irodori/voices/save": self.adapter.voice_save,
@@ -2256,7 +2320,7 @@ class EditorHandler(Handler):
                          "/irodori/tachie/save": self.adapter.tachie_save,
                          "/irodori/tachie/icon": self.adapter.tachie_icon,
                          "/irodori/tachie/delete": self.adapter.tachie_delete}
-        action = voice_actions.get(urlparse(self.path).path)
+        action = voice_actions.get(path)
         if action is not None:
             try:
                 return self._json(200, action(self._body_json()))
@@ -2270,7 +2334,7 @@ class EditorHandler(Handler):
                          "/irodori/pick-folder": self.adapter.pick_folder,
                          "/irodori/warmup": self.adapter.warmup_start,
                          "/irodori/warmup/cancel": self.adapter.warmup_cancel}
-        action = train_actions.get(urlparse(self.path).path)
+        action = train_actions.get(path)
         if action is not None:
             try:
                 return self._json(200, action(self._body_json()))
@@ -2280,17 +2344,17 @@ class EditorHandler(Handler):
                 return self._json(409, {"detail": str(exc)})
             except Exception as exc:
                 return self._json(500, {"detail": str(exc)})
-        if urlparse(self.path).path in ("/irodori/mix/preview", "/irodori/mix/save"):
+        if path in ("/irodori/mix/preview", "/irodori/mix/save"):
             try:
                 payload = self._body_json()
-                if self.path.endswith("/preview"):
+                if path.endswith("/preview"):
                     return self._send(200, self.adapter.mix_preview(payload), "audio/wav")
                 return self._json(200, self.adapter.mix_save(payload))
             except (ValueError, KeyError, TypeError, FileNotFoundError) as exc:
                 return self._json(400, {"detail": str(exc)})
             except Exception as exc:
                 return self._json(500, {"detail": str(exc)})
-        if urlparse(self.path).path == "/irodori/timeline":
+        if path == "/irodori/timeline":
             try:
                 return self._json(200, self.adapter.asr_timeline(self._body_json()))
             except KeyError as exc:
@@ -2299,7 +2363,7 @@ class EditorHandler(Handler):
                 return self._json(400, {"detail": str(exc)})
             except Exception as exc:
                 return self._json(500, {"detail": str(exc)})
-        if urlparse(self.path).path == "/irodori/storage/delete":
+        if path == "/irodori/storage/delete":
             try:
                 return self._json(200, self.adapter.storage_delete(self._body_json()))
             except ValueError as exc:
@@ -2308,7 +2372,7 @@ class EditorHandler(Handler):
                 return self._json(409, {"detail": str(exc)})
             except Exception as exc:
                 return self._json(500, {"detail": str(exc)})
-        if urlparse(self.path).path == "/irodori/shutdown":
+        if path == "/irodori/shutdown":
             # The server is bound to loopback, but keep this endpoint explicitly
             # local-only in case the bind configuration is changed later.
             if self.client_address[0] not in ("127.0.0.1", "::1", "localhost"):
@@ -2316,8 +2380,8 @@ class EditorHandler(Handler):
             self._json(200, {"shutdown": True})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
-        if urlparse(self.path).path in ("/irodori/open-models", "/irodori/open-speakers"):
-            folder = MODEL_DIR if self.path.endswith("open-models") else SPEAKER_DIR
+        if path in ("/irodori/open-models", "/irodori/open-speakers"):
+            folder = MODEL_DIR if path.endswith("open-models") else SPEAKER_DIR
             try:
                 folder.mkdir(exist_ok=True)
                 open_folder(folder)

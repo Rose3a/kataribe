@@ -78,6 +78,7 @@ import {
   tachieInfo,
 } from "@/helpers/tachie/library";
 import type { TachiePuppet } from "@/helpers/tachie/puppet";
+import type { TachieDocument } from "@/helpers/tachie/renderer";
 import { getAsrTimelineCached } from "@/helpers/asrTimelineCache";
 import { spokenText } from "@/helpers/spokenText";
 import { irodoriBackendInfo } from "@/domain/irodori";
@@ -196,6 +197,8 @@ function openTachieDialog() {
 }
 
 const puppet = shallowRef<TachiePuppet>();
+const puppetCache = new WeakMap<TachieDocument, Map<string, TachiePuppet>>();
+const MAX_PUPPETS_PER_DOC = 8;
 const tachieError = ref("");
 /** いま出している絵の元。読み込みを待つ間、別の話者の絵を残さないために見る。 */
 let shownSource = "";
@@ -226,9 +229,30 @@ watch(
             : undefined;
       if (id !== loadId) return;
       shownSource = source;
-      puppet.value =
-        document &&
-        makePuppet(document, psd != undefined ? own : undefined, name);
+      if (document == undefined) {
+        puppet.value = undefined;
+        return;
+      }
+      const configInfo = psd != undefined ? own : undefined;
+      const puppetKey = `${name ?? ""}\0${configInfo?.config?.state ?? ""}\0${JSON.stringify(configInfo?.config?.parts ?? null)}\0${configInfo?.pfv ?? ""}`;
+      let perDoc = puppetCache.get(document);
+      if (perDoc == undefined) {
+        perDoc = new Map();
+        puppetCache.set(document, perDoc);
+      }
+      let cached = perDoc.get(puppetKey);
+      if (cached != undefined) {
+        perDoc.delete(puppetKey);
+        perDoc.set(puppetKey, cached);
+      } else {
+        cached = makePuppet(document, configInfo, name);
+        perDoc.set(puppetKey, cached);
+        if (perDoc.size > MAX_PUPPETS_PER_DOC) {
+          const [oldest] = perDoc.keys();
+          perDoc.delete(oldest);
+        }
+      }
+      puppet.value = cached;
     } catch (error) {
       if (id !== loadId) return;
       puppet.value = undefined;

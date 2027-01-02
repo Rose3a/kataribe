@@ -177,13 +177,18 @@ async function remove(style: { id: number; name: string }) {
 }
 
 watch(
-  () => [props.engineId, props.activeAudioKey],
+  () => props.engineId,
   () => {
-    status.value = "";
     // 古いエンジンには /presets が無い。一覧が空のままになるだけ
     void load().catch(() => undefined);
   },
   { immediate: true },
+);
+watch(
+  () => props.activeAudioKey,
+  () => {
+    status.value = "";
+  },
 );
 </script>
 

@@ -127,42 +127,63 @@ def _attention(P, QNorm, KNorm, Cos, Sin, Out, T, WINDOW: tl.constexpr, HEADS: t
                H: tl.constexpr, WIDTH: tl.constexpr, M: tl.constexpr, L: tl.constexpr):
     """前後 WINDOW コマのアテンション。P の列は q（HEADS*H）・k（KV*H）・v（KV*H）・g（HEADS）の順。
 
-    回転は (x1, x2) → x*cos + (-x2, x1)*sin なので、q・k の内積は半分ずつ組み替えた 2 つの積の和になる。"""
+    Load each half of Q/K once, compute RMSNorm once, rotate (lo, hi) with half-width Cos/Sin,
+    and sum the two half-width dot products (halving global loads and RMSNorm reductions)."""
     pid = tl.program_id(0)
     head = pid % HEADS
     kv = head // (HEADS // KV)
     first = pid // HEADS * M
     row = first + tl.arange(0, M)
     col = first - WINDOW + tl.arange(0, L)
-    hh = tl.arange(0, H)
     HALF: tl.constexpr = H // 2
-    swap = (hh + HALF) % H
-    sign = tl.where(hh < HALF, -1.0, 1.0)
+    hh_lo = tl.arange(0, HALF)
+    hh_hi = hh_lo + HALF
     row_ok = row[:, None] < T
     col_ok = (col[:, None] >= 0) & (col[:, None] < T)
     q_at = P + row[:, None] * WIDTH + head * H
     k_at = P + col[:, None] * WIDTH + (HEADS + kv) * H
-    q = tl.load(q_at + hh[None, :], row_ok, 0.0)
-    q = q * tl.rsqrt(tl.sum(q * q, 1) / H + EPS)[:, None]
-    k = tl.load(k_at + hh[None, :], col_ok, 0.0)
-    k = k * tl.rsqrt(tl.sum(k * k, 1) / H + EPS)[:, None]
-    qs = tl.load(q_at + swap[None, :], row_ok, 0.0)
-    qs = qs * tl.rsqrt(tl.sum(qs * qs, 1) / H + EPS)[:, None] * (tl.load(QNorm + swap) * sign)[None, :]
-    ks = tl.load(k_at + swap[None, :], col_ok, 0.0)
-    ks = ks * tl.rsqrt(tl.sum(ks * ks, 1) / H + EPS)[:, None] * (tl.load(KNorm + swap) * sign)[None, :]
-    at_q = row[:, None] * H + hh[None, :]
-    at_k = col[:, None] * H + hh[None, :]
-    q = q * tl.load(QNorm + hh)[None, :] * tl.load(Cos + at_q, row_ok, 0.0) + qs * tl.load(Sin + at_q, row_ok, 0.0)
-    k = k * tl.load(KNorm + hh)[None, :] * tl.load(Cos + at_k, col_ok, 0.0) + ks * tl.load(Sin + at_k, col_ok, 0.0)
-    score = tl.dot(q, tl.trans(k), input_precision="ieee") * (H ** -0.5)
+
+    q_lo = tl.load(q_at + hh_lo[None, :], row_ok, 0.0)
+    q_hi = tl.load(q_at + hh_hi[None, :], row_ok, 0.0)
+    rstd_q = tl.rsqrt((tl.sum(q_lo * q_lo, 1) + tl.sum(q_hi * q_hi, 1)) / H + EPS)[:, None]
+    q_lo = q_lo * rstd_q * tl.load(QNorm + hh_lo)[None, :]
+    q_hi = q_hi * rstd_q * tl.load(QNorm + hh_hi)[None, :]
+
+    k_lo = tl.load(k_at + hh_lo[None, :], col_ok, 0.0)
+    k_hi = tl.load(k_at + hh_hi[None, :], col_ok, 0.0)
+    rstd_k = tl.rsqrt((tl.sum(k_lo * k_lo, 1) + tl.sum(k_hi * k_hi, 1)) / H + EPS)[:, None]
+    k_lo = k_lo * rstd_k * tl.load(KNorm + hh_lo)[None, :]
+    k_hi = k_hi * rstd_k * tl.load(KNorm + hh_hi)[None, :]
+
+    at_q = row[:, None] * H + hh_lo[None, :]
+    at_k = col[:, None] * H + hh_lo[None, :]
+    cos_q = tl.load(Cos + at_q, row_ok, 0.0)
+    sin_q = tl.load(Sin + at_q, row_ok, 0.0)
+    cos_k = tl.load(Cos + at_k, col_ok, 0.0)
+    sin_k = tl.load(Sin + at_k, col_ok, 0.0)
+
+    qr_lo = q_lo * cos_q - q_hi * sin_q
+    qr_hi = q_hi * cos_q + q_lo * sin_q
+    kr_lo = k_lo * cos_k - k_hi * sin_k
+    kr_hi = k_hi * cos_k + k_lo * sin_k
+
+    score = (
+        tl.dot(qr_lo, tl.trans(kr_lo), input_precision="ieee")
+        + tl.dot(qr_hi, tl.trans(kr_hi), input_precision="ieee")
+    ) * (H ** -0.5)
     far = tl.abs(row[:, None] - col[None, :]) > WINDOW
     score = tl.where(far | (col[None, :] < 0) | (col[None, :] >= T), -1.0e30, score)
     score = tl.exp(score - tl.max(score, 1)[:, None])
     score = score / tl.sum(score, 1)[:, None]
-    v = tl.load(P + col[:, None] * WIDTH + (HEADS + KV + kv) * H + hh[None, :], col_ok, 0.0)
-    gate = tl.load(P + row * WIDTH + (HEADS + 2 * KV) * H + head, row < T, 0.0)
-    out = tl.dot(score, v, input_precision="ieee") / (1.0 + tl.exp(-gate))[:, None]
-    tl.store(Out + row[:, None] * (HEADS * H) + head * H + hh[None, :], out, row_ok)
+    v_at = P + col[:, None] * WIDTH + (HEADS + KV + kv) * H
+    v_lo = tl.load(v_at + hh_lo[None, :], col_ok, 0.0)
+    v_hi = tl.load(v_at + hh_hi[None, :], col_ok, 0.0)
+    gate_s = 1.0 / (1.0 + tl.exp(-tl.load(P + row * WIDTH + (HEADS + 2 * KV) * H + head, row < T, 0.0)))[:, None]
+    out_lo = tl.dot(score, v_lo, input_precision="ieee") * gate_s
+    out_hi = tl.dot(score, v_hi, input_precision="ieee") * gate_s
+    o_at = Out + row[:, None] * (HEADS * H) + head * H
+    tl.store(o_at + hh_lo[None, :], out_lo, row_ok)
+    tl.store(o_at + hh_hi[None, :], out_hi, row_ok)
 
 
 @triton.jit(do_not_specialize=_PLAIN)

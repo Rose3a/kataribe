@@ -117,9 +117,10 @@ def sample_pdd(
     context = model.project_context(conditions) if use_context_kv_cache else None
     times = pdd_schedule(steps, device=x.device)
     t_all = times[:-1].to(model.dtype)
+    vel_input_dtype = getattr(model.velocity, "velocity_input_dtype", None) or model.dtype
     for i in range(steps):
         t = t_all[i].expand(bsz)
-        out = model.velocity(x.to(model.dtype), t, conditions, latent_mask, context_kv=context)
+        out = model.velocity(x.to(vel_input_dtype), t, conditions, latent_mask, context_kv=context)
         heads_dim = num_heads if num_heads > 0 else max(1, int(out.shape[-1]) // latent_dim)
         head_idx = i if steps == heads_dim else min(heads_dim - 1, (i * heads_dim) // steps)
         v = out.reshape(bsz, seq_len, heads_dim, latent_dim)[:, :, head_idx].float()

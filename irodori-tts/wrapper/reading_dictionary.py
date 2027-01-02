@@ -17,9 +17,12 @@ ENGLISH_READINGS = ("off", "katakana", "hiragana")
 ENGLISH_SPACINGS = ("keep", "join")
 
 
+_WIDTH_TABLE = str.maketrans({**{i: i - 0xFEE0 for i in range(0xFF01, 0xFF5F)}, 0x3000: 0x20})
+
+
 def normalize_width(text):
     # Keep Japanese punctuation and full-width kana intact.
-    return text.translate({**{i: i - 0xFEE0 for i in range(0xFF01, 0xFF5F)}, 0x3000: 0x20})
+    return text.translate(_WIDTH_TABLE)
 
 
 def make_word(surface, pronunciation, accent_type=0, priority=5):
@@ -163,6 +166,7 @@ class ReadingDictionary:
                 json.dump(words, stream, ensure_ascii=False, indent=2)
             os.replace(name, self.path)
             self.words = words
+            self._compiled = None
         finally:
             if os.path.exists(name):
                 os.unlink(name)
@@ -187,7 +191,7 @@ class ReadingDictionary:
             self._save({**self.words, **incoming} if override else {**incoming, **self.words})
 
     def convert(self, text, english="katakana", kana_style="katakana", spacing="keep",
-                preserve_tags=False):
+                preserve_tags=False, _compiled=None):
         """ユーザー辞書を当て、残った英語をカナ読みにする（builtin が渡されていれば先に当てる）。
 
         english は英語の読み方（off なら英字はそのまま残す、hiragana なら英語の
@@ -205,19 +209,22 @@ class ReadingDictionary:
         if spacing not in ENGLISH_SPACINGS:
             raise ValueError(f"spacing must be one of {ENGLISH_SPACINGS}")
         if preserve_tags and ("[" in text or "<" in text):
+            compiled = self._get_compiled()
             parts = []
             pos = 0
             for match in _V5_ANNOTATION_TAG.finditer(text):
                 if match.start() > pos:
                     parts.append(self.convert(
                         text[pos:match.start()], english=english,
-                        kana_style=kana_style, spacing=spacing, preserve_tags=False))
+                        kana_style=kana_style, spacing=spacing, preserve_tags=False,
+                        _compiled=compiled))
                 parts.append(match.group(0))
                 pos = match.end()
             if pos < len(text):
                 parts.append(self.convert(
                     text[pos:], english=english,
-                    kana_style=kana_style, spacing=spacing, preserve_tags=False))
+                    kana_style=kana_style, spacing=spacing, preserve_tags=False,
+                    _compiled=compiled))
             return "".join(parts)
         join = english != "off" and spacing == "join"
 
@@ -229,45 +236,51 @@ class ReadingDictionary:
             return convert_english(part, hiragana=english == "hiragana", join=join)
 
         out = []
-        for part, _from_user in self._apply_words(normalize_width(text), rest, join=join):
+        for part, _from_user in self._apply_words(normalize_width(text), rest, join=join,
+                                                  _compiled=_compiled):
             if kana_style == "hiragana":
                 part = to_hiragana(part)
             out.append(part)
         return "".join(out)
 
-    def _apply_words(self, text, rest, join=False):
+    def _get_compiled(self):
+        with self.lock:
+            cached = getattr(self, "_compiled", None)
+            if cached is not None:
+                return cached
+            from text_cleanup import clean_pasted_text
+
+            words = sorted(self.words.values(),
+                           key=lambda w: (-len(w["surface"]), -w["priority"]))
+            readings = {}
+            for word in words:
+                surface = normalize_width(word["surface"])
+                surface = clean_pasted_text(surface) or surface
+                variants = [surface]
+                if surface.isascii() and surface == surface.lower() and surface[:1].isalpha():
+                    variants.append(surface[:1].upper() + surface[1:])
+                for variant in variants:
+                    readings.setdefault(variant, word["pronunciation"])
+            if not readings:
+                cached = ({}, None, None)
+            else:
+                ordered = sorted(readings, key=len, reverse=True)
+                inner = "(" + "|".join(re.escape(k) for k in ordered) + ")"
+                pat_keep = re.compile(inner)
+                pat_join = re.compile(r"[ \t\u3000]*" + inner + r"[ \t\u3000]*")
+                cached = (readings, pat_keep, pat_join)
+            self._compiled = cached
+            return cached
+
+    def _apply_words(self, text, rest, join=False, _compiled=None):
         """(文字列, ユーザー辞書の読みか) の列を返す。
 
         ユーザー辞書に当たらなかった部分だけを rest で変換する（辞書の読みは再変換しない）。
         """
-        # 本文は合成の前に text_cleanup で整える（HUNTER×HUNTER → HUNTERHUNTER、¥100 → 100円）。
-        # 登録した表記も同じように整えてから比べないと、記号を含む語が当たらない。
-        from text_cleanup import clean_pasted_text
-
-        words = sorted(self.snapshot().values(),
-                       key=lambda w: (-len(w["surface"]), -w["priority"]))
-        readings = {}
-        for word in words:
-            surface = normalize_width(word["surface"])
-            surface = clean_pasted_text(surface) or surface
-            # 英字は大文字小文字を区別する（it を登録しても IT企業 には当てない）。
-            # 小文字だけで登録した語は、文頭の大文字始まり（It）にも当てる。
-            variants = [surface]
-            if surface.isascii() and surface == surface.lower() and surface[:1].isalpha():
-                variants.append(surface[:1].upper() + surface[1:])
-            for variant in variants:
-                # If the same surface is registered more than once, keep the
-                # highest-priority pronunciation (the list is already priority-sorted).
-                readings.setdefault(variant, word["pronunciation"])
+        readings, pat_keep, pat_join = _compiled if _compiled is not None else self._get_compiled()
         if not readings:
             return [(rest(text), False)]
-        # Longest key first: Python's alternation keeps the first match, so a
-        # shorter user entry would otherwise swallow a longer one.
-        ordered = sorted(readings, key=len, reverse=True)
-        pattern = '(' + '|'.join(re.escape(k) for k in ordered) + ')'
-        if join:
-            pattern = r'[ 	　]*' + pattern + r'[ 	　]*'
-        pattern = re.compile(pattern)
+        pattern = pat_join if join else pat_keep
         result, start = [], 0
         for match in pattern.finditer(text):
             word = match[1]

@@ -200,35 +200,15 @@ def normalize(text: str) -> str:
 
 def _align(reference: str, hypothesis: str) -> list[int | None]:
     """文字列の単調アラインメント。reference[i] に対応する hypothesis の位置を返す。"""
+    import difflib
     n, m = len(reference), len(hypothesis)
-    if n == 0 or m == 0:
-        return [None] * n
-    # Levenshtein のコスト表（メモリを抑えるため2行）＋バックトラック用に全行を保持
-    previous = list(range(m + 1))
-    rows = [previous]
-
-    for i in range(1, n + 1):
-        current = [i] + [0] * m
-        for j in range(1, m + 1):
-            cost = 0 if reference[i - 1] == hypothesis[j - 1] else 1
-            current[j] = min(
-                previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost
-            )
-        rows.append(current)
-        previous = current
     mapping: list[int | None] = [None] * n
-    i, j = n, m
-    while i > 0 and j > 0:
-        cost = 0 if reference[i - 1] == hypothesis[j - 1] else 1
-        if rows[i][j] == rows[i - 1][j - 1] + cost:
-            if cost == 0:
-                mapping[i - 1] = j - 1
-            i -= 1
-            j -= 1
-        elif rows[i][j] == rows[i - 1][j] + 1:
-            i -= 1
-        else:
-            j -= 1
+    if n == 0 or m == 0:
+        return mapping
+    matcher = difflib.SequenceMatcher(None, reference, hypothesis, autojunk=False)
+    for a, b, size in matcher.get_matching_blocks():
+        for k in range(size):
+            mapping[a + k] = b + k
     return mapping
 
 
@@ -304,26 +284,25 @@ def resample(samples: np.ndarray, source_rate: int, target_rate: int) -> np.ndar
 
 
 def pieces_with_times(detokenize, records: list[tuple[int, float]]) -> tuple[str, list[str], list[float]]:
-    """[(トークン id, 秒)] を、トークンごとの文字列と秒に直す。
-
-    Haas の語彙にはバイト単位のトークン（1 文字を数個に分けたもの）があるので、先頭から
-    つないだ文字列の差で、各トークンが足した文字を決める（文字にならないうちは何も足さない）。
-    `detokenize(ids)` はトークン列の文字列。"""
-    ids: list[int] = []
+    """[(トークン id, 秒)] を、トークンごとの文字列と秒に直す（O(T)）。"""
+    pending: list[int] = []
+    out_parts: list[str] = []
     tokens: list[str] = []
     stamps: list[float] = []
-    previous = ""
     for token, seconds in records:
-        ids.append(token)
-        text = detokenize(ids)
-        if text.endswith("\ufffd"):
+        pending.append(token)
+        added = detokenize(pending)
+        if not added or added.endswith("\ufffd"):
             continue  # 文字になりきっていないバイト（続くトークンで 1 文字になる）
-        added = text[len(previous):] if text.startswith(previous) or len(text) > len(previous) else ""
-        previous = text
-        if added:
-            tokens.append(added)
-            stamps.append(seconds)
-    return (detokenize(ids) if ids else ""), tokens, stamps
+        pending.clear()
+        out_parts.append(added)
+        tokens.append(added)
+        stamps.append(seconds)
+    if pending:
+        tail = detokenize(pending)
+        if tail:
+            out_parts.append(tail)
+    return "".join(out_parts), tokens, stamps
 
 
 def log_mel(frontend, audio: np.ndarray) -> np.ndarray:
@@ -422,6 +401,7 @@ class AsrTimeline:
         self._backend: str | None = None
         self._model = None
         self._lock = threading.Lock()
+        self._reload_needed = False
         self._error: str | None = None
         self.last_seconds: float | None = None
 
@@ -454,8 +434,12 @@ class AsrTimeline:
         return True
 
     def release(self) -> bool:
-        """読み込み済みのモデルを手放す（GPU 経路なら VRAM も返す）。"""
+        """読み込み済みのモデルを手放す（GPU 経路なら VRAM も返す）。処理中は終了後に手放す。"""
         with self._lock:
+            if self._busy > 0:
+                self._reload_needed = self._model is not None
+                return False
+            self._reload_needed = False
             released = self._release_locked()
         if released:
             import gc
@@ -468,22 +452,28 @@ class AsrTimeline:
         """設定 asr_threads（0 は自動）・asr_idle_minutes（0 は手放さない）・use_triton を反映する。
 
         onnxruntime のスレッド数や実行先は読み込むときに決まるので、変わったら読み込み済みのモデルを
-        手放し、次に使うときに新しい設定で読み直す。"""
+        手放し、次に使うときに新しい設定で読み直す。処理中は終了後に手放す。"""
         with self._lock:
             if threads is not None:
                 wanted = int(threads) or self.auto_threads()
                 if wanted != self.threads:
                     self.threads = wanted
                     if self._model is not None:
-                        self._release_locked()
-                        self._note(f"asr timeline: released the ASR model (threads -> {wanted})")
+                        if self._busy > 0:
+                            self._reload_needed = True
+                        else:
+                            self._release_locked()
+                            self._note(f"asr timeline: released the ASR model (threads -> {wanted})")
             if idle_minutes is not None:
                 self.idle_seconds = max(0.0, float(idle_minutes)) * 60.0
             if use_triton is not _UNSET and use_triton != self._use_triton:
                 self._use_triton = use_triton
                 if self._model is not None:
-                    self._release_locked()
-                    self._note(f"asr timeline: released the ASR model (use_triton -> {use_triton})")
+                    if self._busy > 0:
+                        self._reload_needed = True
+                    else:
+                        self._release_locked()
+                        self._note(f"asr timeline: released the ASR model (use_triton -> {use_triton})")
 
     def release_if_idle(self, now: float | None = None) -> bool:
         """使わない時間が idle_seconds を超えていたらモデルを手放す（測っている途中は手放さない）。"""
@@ -660,13 +650,16 @@ class AsrTimeline:
                     raise
                 self._note("asr timeline: GPU out of memory, falling back to CPU")
                 with self._lock:
-                    self._release_locked()
-                    try:
-                        import torch
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    if self._busy <= 1:
+                        self._release_locked()
+                        try:
+                            import torch
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    else:
+                        self._reload_needed = True
                     model = self._ensure_cpu_locked()
         config = model["config"]
         x = np.ascontiguousarray(samples, dtype=np.float32).ravel()
@@ -776,9 +769,17 @@ class AsrTimeline:
             asr = self.transcribe(samples)
             self.last_seconds = round(time.perf_counter() - started, 2)
         finally:
+            released = False
             with self._lock:
                 self._busy -= 1
                 self.last_used = time.monotonic()
+                if self._busy == 0 and self._reload_needed:
+                    self._reload_needed = False
+                    released = self._release_locked()
+            if released:
+                import gc
+
+                gc.collect()
 
         reference = normalize(text)
         # ASR トークンは複数文字を含むことがあるので、文字単位へ展開する

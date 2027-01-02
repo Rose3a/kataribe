@@ -216,7 +216,12 @@ def _loose(match: re.Match) -> str:
     return NOD if found is None else found  # Gemini の |reaction| は相槌
 
 
-def _join(text: str) -> str:
+_MARK_OPEN, _MARK_CLOSE = "\ue010", "\ue011"
+_MARKED = re.compile(rf"[ \t　]*{_MARK_OPEN}([^{_MARK_CLOSE}]*){_MARK_CLOSE}[ \t　]*")
+
+
+def _join(text: str, mark_open: str = _MARK_OPEN, mark_close: str = _MARK_CLOSE,
+          pattern: re.Pattern | None = None) -> str:
     """置き換えた所の前後の空白を詰める（英語の語どうしの間だけ1つ残す）。"""
     def squeeze(match: re.Match) -> str:
         before = text[match.start() - 1] if match.start() else ""
@@ -227,17 +232,20 @@ def _join(text: str) -> str:
         if not body and before and after and match[0] != match[0].strip():
             return " "  # 消したタグの両側の語を1つにつなげない（[S1] こんにちは [S2] やあ）
         return body
-    return _MARKED.sub(squeeze, text)
-
-
-_MARK_OPEN, _MARK_CLOSE = "", ""
-_MARKED = re.compile(rf"[ \t　]*{_MARK_OPEN}([^{_MARK_CLOSE}]*){_MARK_CLOSE}[ \t　]*")
+    return (pattern or _MARKED).sub(squeeze, text)
 
 
 def replace_acting_tags(text: str) -> str:
     if not any(c in text for c in "[]<>()（）［］＜＞|*"):
         return text
     changed = False
+    mark_open, mark_close, pattern = _MARK_OPEN, _MARK_CLOSE, _MARKED
+    if mark_open in text or mark_close in text:
+        code = 0xE210
+        while chr(code) in text or chr(code + 1) in text:
+            code += 2
+        mark_open, mark_close = chr(code), chr(code + 1)
+        pattern = re.compile(rf"[ \t　]*{mark_open}([^{mark_close}]*){mark_close}[ \t　]*")
 
     def mark(fn):
         def wrapped(match: re.Match) -> str:
@@ -246,10 +254,10 @@ def replace_acting_tags(text: str) -> str:
             if out == match[0]:
                 return out
             changed = True
-            return f"{_MARK_OPEN}{out}{_MARK_CLOSE}"
+            return f"{mark_open}{out}{mark_close}"
         return wrapped
 
     text = _BREAK.sub(mark(_break), text)
     text = _STRICT.sub(mark(_strict), text)
     text = _LOOSE.sub(mark(_loose), text)
-    return _join(text) if changed else text
+    return _join(text, mark_open, mark_close, pattern) if changed else text

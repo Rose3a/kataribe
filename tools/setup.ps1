@@ -23,12 +23,15 @@ function Test-FrontendInstall {
     # the browser imports the missing package.  Check an asset used by main.ts.
     return Test-Path -LiteralPath $frontendAsset -PathType Leaf
 }
-$gpu = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Parsec|Remote Display|Hyper-V' } | Select-Object -ExpandProperty Name)
 $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
 if (!$smi -and (Test-Path "$env:SystemRoot\System32\nvidia-smi.exe")) { $smi = Get-Command "$env:SystemRoot\System32\nvidia-smi.exe" }
+$gpu = @()
 if ($smi) {
     $names = @(& $smi.Source --query-gpu=name --format=csv,noheader 2>$null)
     if ($LASTEXITCODE -eq 0 -and $names.Count) { $gpu = $names }
+}
+if (!$gpu.Count) {
+    $gpu = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Parsec|Remote Display|Hyper-V' } | Select-Object -ExpandProperty Name)
 }
 if ($Backend -eq 'auto') {
     if (($gpu -join ' ') -match 'NVIDIA|GeForce|Quadro|Tesla') { $Backend='cuda' }
@@ -36,10 +39,7 @@ if ($Backend -eq 'auto') {
     else { $Backend='cpu' }
 }
 $identity = "$env:COMPUTERNAME|$box|$($gpu -join ',')|$Backend|setup-v2"
-# SilentCipher watermark for audio generated from reference audio. Pinned to the
-# commit upstream Irodori-TTS uses; installed without dependencies because its
-# requirements (Flask, unpinned torch, ...) would disturb the pinned stack.
-$silentcipherSpec = 'silentcipher @ https://github.com/SesameAILabs/silentcipher/archive/d46d7d0893a583d8968ab3a6626e2289faec9152.zip'
+# $silentcipherSpec is defined in dot-sourced components-lib.ps1.
 $uvInstallDir = Join-Path $stateDir 'bin'
 $uv = Join-Path $uvInstallDir 'uv.exe'
 $editorDir = Join-Path $box 'voicevox-editor'
@@ -64,12 +64,15 @@ try {
             # PyTorch was removed from the editor on purpose (Rust engine only): the Python-side checks below
             # need torch, so leave the environment as it is. Reinstall it from the editor's settings.
             if (Test-PytorchRemovedOnPurpose $stateDir) { exit 0 }
-            # Setups from before the bunsetsu token split option lack fugashi / unidic-lite
-            # (irodori-tts\wrapper\bunsetsu.py). Add them without rebuilding; if this fails,
-            # only that optional, off-by-default setting stays unavailable.
-            & $python -c "import importlib.util as u, sys; sys.exit(0 if u.find_spec('fugashi') and u.find_spec('unidic_lite') else 1)"
-            if ($LASTEXITCODE -ne 0 -and $Quick) { exit 3 }
-            if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath $uv -PathType Leaf)) {
+            # In -Quick mode, avoid spawning Python (importing torch via prepare.py takes 2-5s).
+            $sitePackages = Join-Path $stateDir 'venv\Lib\site-packages'
+            $hasMeCab = (Test-Path -LiteralPath (Join-Path $sitePackages 'fugashi') -PathType Container) -and (Test-Path -LiteralPath (Join-Path $sitePackages 'unidic_lite') -PathType Container)
+            $hasSilentCipher = Test-Path -LiteralPath (Join-Path $sitePackages 'silentcipher') -PathType Container
+            if ($Quick) {
+                if ($hasMeCab -and $hasSilentCipher -and $saved.watermarkReady -eq $true) { exit 0 }
+                exit 3
+            }
+            if (!$hasMeCab -and (Test-Path -LiteralPath $uv -PathType Leaf)) {
                 Write-Host '[MECAB] Installing fugashi and unidic-lite for the bunsetsu token split...' -ForegroundColor Cyan
                 $env:UV_CACHE_DIR = Join-Path $stateDir 'uv-cache'
                 & $uv pip install --python $python 'fugashi==1.5.2' 'unidic-lite==1.0.8'
@@ -79,7 +82,6 @@ try {
             # not the whole environment rebuilt.
             & $python (Join-Path $PSScriptRoot 'prepare.py') --backend $Backend --watermark-only --check | Out-Null
             if ($LASTEXITCODE -eq 0) { exit 0 }
-            if ($Quick) { exit 3 }
             if (Test-Path -LiteralPath $uv -PathType Leaf) {
                 Start-Transcript -Path (Join-Path $box 'logs\first-setup.log') -Append | Out-Null
                 Write-Host '[WATERMARK] Installing SilentCipher for reference-audio watermarking...' -ForegroundColor Cyan
@@ -139,6 +141,7 @@ try {
         New-Item -ItemType Directory -Force $nodeDir | Out-Null
         Get-ChildItem -LiteralPath $unpacked -Force | Move-Item -Destination $nodeDir -Force
         Remove-Item -LiteralPath $extractDir -Recurse -Force
+        Remove-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue
         return $nodeDir
     }
     $hadTorch = Test-Path -LiteralPath (Join-Path $stateDir 'venv\Lib\site-packages\torch\__init__.py')
@@ -205,8 +208,13 @@ try {
         & $python @licenseArgs
         if ($LASTEXITCODE -ne 0) { throw 'Runtime license collection failed.' }
     }
-    @{identity=$identity;backend=$Backend;gpu=$gpu;python=$python;completed=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -Encoding UTF8 ($stateFile + '.tmp')
+    $watermarkReady = $withPytorch
+    @{identity=$identity;backend=$Backend;gpu=$gpu;python=$python;watermarkReady=$watermarkReady;completed=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -Encoding UTF8 ($stateFile + '.tmp')
     Move-Item -LiteralPath ($stateFile + '.tmp') -Destination $stateFile -Force
+    $oldVenvs = @(Get-ChildItem -LiteralPath $stateDir -Directory -Filter 'venv.old-*' -ErrorAction SilentlyContinue)
+    if ($oldVenvs.Count) {
+        Write-Host "[NOTE] Old virtual environments remain ($($oldVenvs.Count) folder(s) under .local\venv.old-*). Delete them to reclaim disk space." -ForegroundColor Yellow
+    }
     # Foundation only: remember that PyTorch is absent on purpose, so the launcher's check leaves it alone.
     Set-ComponentStateValue $stateDir 'pytorch' @{ removed = (-not $withPytorch) }
     Write-Host 'Setup complete. Starting the editor.'
