@@ -5,7 +5,7 @@
 <template>
   <!-- NOTE: デザインしづらいからQBtnかdivの方が良い -->
   <QBtnToggle
-    :modelValue="openedEditor"
+    :modelValue="mixOpen ? null : openedEditor"
     unelevated
     :disable="uiLocked"
     dense
@@ -26,6 +26,8 @@
     flat
     label="話者マージ"
     class="mix-button"
+    :class="{ 'is-open': mixOpen }"
+    :aria-pressed="mixOpen"
     :disable="uiLocked || !mixEndpoint"
     @click="mixOpen = true"
   />
@@ -33,6 +35,7 @@
     v-if="isIrodori && mixEngineId && mixEndpoint"
     v-model="mixOpen"
     maximized
+    class="speaker-mix-dialog"
   >
     <SpeakerMixEditor
       v-if="mixOpen"
@@ -44,10 +47,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useStore } from "@/store";
 import type { EditorType } from "@/type/preload";
 import { createEngineUrl } from "@/domain/url";
+import { isIrodoriSpotlightActive } from "@/domain/irodoriTutorial";
 import SpeakerMixEditor from "@/components/SpeakerMixEditor.vue";
 
 const store = useStore();
@@ -70,7 +74,13 @@ const mixEndpoint = computed(() => {
   });
 });
 
+// 操作ガイドはトーク画面の中を指すので、話者マージが開いたままだと見えない
+watch(isIrodoriSpotlightActive, (active) => {
+  if (active) mixOpen.value = false;
+});
+
 const switchEditor = async (editor: EditorType) => {
+  mixOpen.value = false;
   await store.actions.SET_ROOT_MISC_SETTING({
     key: "openedEditor",
     value: editor,
@@ -79,7 +89,7 @@ const switchEditor = async (editor: EditorType) => {
 </script>
 
 <style scoped lang="scss">
-@use "@/styles/variables" as vars;
+@use "@/styles/v2/variables" as vars;
 @use "@/styles/colors" as colors;
 .q-btn-group {
   // タイトルバーが狭いときに「トーク」が潰れないようにする（縮むのはタイトルだけ）。
@@ -97,5 +107,17 @@ const switchEditor = async (editor: EditorType) => {
       color: colors.$display-on-primary !important;
     }
   }
+}
+
+// 開いている間は「トーク」の選択中と同じ見た目にする
+.mix-button.is-open {
+  background: colors.$primary;
+  color: colors.$display-on-primary !important;
+  font-weight: 700;
+}
+
+// 設定・辞書などと同じ段にして、あとから開いたほうを前に出す
+:global(.speaker-mix-dialog) {
+  z-index: vars.$z-index-fullscreen-dialog !important;
 }
 </style>
