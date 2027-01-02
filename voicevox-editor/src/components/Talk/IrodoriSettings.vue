@@ -350,11 +350,11 @@
                   <QBtn
                     v-for="tag in V5_SCOPED_TAGS"
                     :key="tag.name"
-                    outline
+                    flat
                     dense
                     noCaps
-                    size="sm"
-                    color="primary"
+                    size="0.75rem"
+                    class="v5-bracket-chip"
                     :label="`<${tag.name}> ${tag.label}`"
                     :title="tag.description"
                     :disable="locked"
@@ -370,11 +370,11 @@
                   <QBtn
                     v-for="preset in V5_SCOPED_PRESETS"
                     :key="preset.open + preset.close"
-                    outline
+                    flat
                     dense
                     noCaps
-                    size="sm"
-                    color="secondary"
+                    size="0.75rem"
+                    class="v5-bracket-chip"
                     :label="preset.label"
                     :title="preset.description"
                     :disable="locked"
@@ -394,7 +394,7 @@
                       flat
                       dense
                       noCaps
-                      size="sm"
+                      size="0.75rem"
                       class="v5-bracket-chip"
                       :label="`${item.tag} ${item.label}`"
                       :disable="locked"
@@ -2100,7 +2100,6 @@ const speedTargetCount = computed(() => selectedAudioKeys.value.length);
 .v5-bracket-chip {
   border: 1px solid rgba(128, 128, 128, 0.3);
   border-radius: 4px;
-  font-size: 0.72rem;
   padding: 1px 6px;
 }
 </style>
